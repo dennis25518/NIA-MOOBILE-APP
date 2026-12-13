@@ -1,0 +1,9 @@
+{
+  "platforms": ["apple", "android"],
+  "apple": {
+    "modules": ["NiaVideoTrimmerModule"]
+  },
+  "android": {
+    "modules": ["com.nia.videotrimmer.NiaVideoTrimmerModule"]
+  }
+}

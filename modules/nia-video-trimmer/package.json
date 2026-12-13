@@ -1,0 +1,7 @@
+{
+  "name": "nia-video-trimmer",
+  "version": "1.0.0",
+  "description": "Native video trimmer using Android Media3 Transformer and iOS AVFoundation",
+  "main": "index.ts",
+  "license": "MIT"
+}

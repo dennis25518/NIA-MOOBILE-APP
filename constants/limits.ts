@@ -1,0 +1,25 @@
+/**
+ * Fixed business rules, media constraints, and timing intervals.
+ */
+export const MEDIA_LIMITS = {
+  MAX_LISTING_PHOTOS: 6,
+  MIN_LISTING_PHOTOS: 1,
+  STORY_PHOTO_DURATION_MS: 5000,
+  STORY_MUSIC_DURATION_MS: 15000,
+  STORY_VIDEO_MAX_SECONDS: 30,
+  STORY_VIDEO_MAX_BYTES: 35 * 1024 * 1024,
+  POST_VIDEO_MAX_SECONDS: 60,
+  POST_VIDEO_MAX_BYTES: 60 * 1024 * 1024,
+} as const;
+
+export const AUTH_LIMITS = {
+  OTP_LENGTH: 6,
+  OTP_EXPIRY_MINUTES: 10,
+  OTP_RESEND_SECONDS: 45,
+  MIN_AGE_YEARS: 13,
+} as const;
+
+export const SYNC_LIMITS = {
+  CONTACT_AUTO_REFRESH_MS: 24 * 60 * 60 * 1000, // 24 hours
+  MIN_ONBOARDING_FOLLOWS: 3,
+} as const;

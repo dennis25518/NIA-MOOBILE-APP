@@ -1,0 +1,4195 @@
+import React, { useState, useRef, useEffect, useMemo, useCallback } from "react";
+import {
+  Modal,
+  View,
+  Text,
+  StyleSheet,
+  TouchableOpacity,
+  TouchableWithoutFeedback,
+  Pressable,
+  ScrollView,
+  TextInput,
+  Dimensions,
+  Platform,
+  Alert,
+  Share,
+  Linking,
+  ActivityIndicator,
+} from "react-native";
+import { KeyboardAvoidingView } from "react-native-keyboard-controller";
+import { useSafeAreaInsets } from "react-native-safe-area-context";
+import { StatusBar } from "expo-status-bar";
+import { Ionicons } from "@expo/vector-icons";
+import { Image } from "expo-image";
+import { LinearGradient } from "expo-linear-gradient";
+import * as Haptics from "expo-haptics";
+import * as Clipboard from "expo-clipboard";
+import * as MediaLibrary from "expo-media-library";
+import * as ImageManipulator from "expo-image-manipulator";
+import { supabase } from "../../lib/core/supabase";
+import { trackListingEvent } from "../../lib/commerce/analyticsService";
+import { sendPushNotification } from "../../lib/notifications/pushService";
+import { SkeletonImage } from "../common/SkeletonImage";
+import { CenteredConfirmDialog } from "../common/CenteredConfirmDialog";
+import { CenteredSuccessHud } from "../common/CenteredSuccessHud";
+import { StoryVideoLayer } from "../feed/StoryVideoLayer";
+import { DefaultUserAvatar } from "../common/DefaultUserAvatar";
+import { ListingDetailSkeleton } from "../skeletons/ListingDetailSkeleton";
+import { MusicTrack } from "../../lib/media/musicService";
+import { useAudioPlayer } from "../../hooks/useAudioPlayer";
+import { EditListingModal, EditListingPayload } from "./EditListingModal";
+import { BoostListingModal, BoostPlan } from "./BoostListingModal";
+import { CreateStoryModal } from "../feed/CreateStoryModal";
+import { StoryItem } from "../feed/StoryViewerModal";
+import { PublicProfileModal } from "../profile/PublicProfileModal";
+import { useTheme, ThemeColors } from "../../lib/core/themeContext";
+import { sanitizeDisplayName } from "../../lib/core/textNormalize";
+import {
+  MEDIA_MAX_VIDEO_RATIO,
+  clampMediaRatio,
+  getCachedMediaRatio,
+  setCachedMediaRatio,
+  getListingStoredMediaRatio,
+  getListingPrimaryMediaKey,
+  backfillListingMediaRatio,
+} from "../../lib/media/mediaRatioCache";
+import {
+  REPORT_REASONS,
+  RATING_TAG_OPTIONS,
+  RATING_LABELS,
+  SellerProfile,
+} from "../../types/marketplace";
+
+const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get("window");
+const DETAIL_MAX_PHOTO_HEIGHT = Math.round(SCREEN_HEIGHT * 0.60);
+const DETAIL_MAX_VIDEO_HEIGHT = Math.round(SCREEN_HEIGHT * 0.64);
+const listingReviewsCache = new Map<string, any[]>();
+
+const normalizePhoneKey = (phone?: string | null): string => {
+  const digits = String(phone || "").replace(/\D/g, "");
+  return digits.length >= 9 ? digits.slice(-9) : digits;
+};
+
+const RATING_TAG_SET = new Set(
+  RATING_TAG_OPTIONS.map((t) => String(t).toLowerCase().trim())
+);
+
+const parseReviewTagsAndBody = (
+  rawComment?: string | null,
+  existingTags?: any
+): { tags: string[]; body: string } => {
+  if (Array.isArray(existingTags) && existingTags.length > 0) {
+    return {
+      tags: existingTags.map((t) => String(t).trim()).filter(Boolean),
+      body: String(rawComment || "").trim(),
+    };
+  }
+  const text = String(rawComment || "").trim();
+  if (!text) return { tags: [], body: "" };
+
+  const lines = text.split("\n");
+  const firstLineParts = lines[0]
+    .split("·")
+    .map((p) => p.trim())
+    .filter(Boolean);
+
+  if (
+    firstLineParts.length > 0 &&
+    firstLineParts.every((p) => RATING_TAG_SET.has(p.toLowerCase()))
+  ) {
+    return {
+      tags: firstLineParts,
+      body: lines.slice(1).join("\n").trim(),
+    };
+  }
+
+  return { tags: [], body: text };
+};
+
+const triggerHaptic = (style = Haptics.ImpactFeedbackStyle.Light) => Haptics.impactAsync(style);
+
+const formatTzs = (amount: number | string | undefined | null) => {
+  if (amount === undefined || amount === null) return "0 TZS";
+  const num = typeof amount === "number" ? amount : parseInt(String(amount).replace(/[^0-9]/g, ""), 10);
+  if (isNaN(num)) return "0 TZS";
+  return num.toLocaleString() + " TZS";
+};
+
+const formatLocation = (loc: string | null | undefined) => {
+  if (!loc) return "Dar es Salaam, Tanzania";
+  const parts = loc.split(",").map((p) => p.trim()).filter(Boolean);
+  if (parts.length > 2) {
+    return parts.slice(0, 2).join(", ");
+  }
+  return loc;
+};
+
+interface ListingDetailModalProps {
+  visible: boolean;
+  listing: any | null;
+  onClose: () => void;
+  currentSeller: SellerProfile | null;
+  isListingBoostActive?: (listing: any) => boolean;
+  onBoostPress?: (listing: any) => void;
+  onEditPress?: (listing: any) => void;
+  savedListingIds?: string[];
+  onToggleSave?: (listingId: string) => void;
+  followedSellerIds?: string[];
+  onToggleFollow?: (sellerId: string, sellerName?: string) => void;
+  inline?: boolean;
+  // In-flow overlay support (keeps ListingDetailModal open underneath with zero flicker)
+  coinsBalance?: number;
+  walletCurrency?: 'TZS' | 'KES' | 'UGX' | 'RWF' | 'BIF' | 'NGN' | 'USD';
+  isSavingEdit?: boolean;
+  isBoosting?: boolean;
+  onSaveEdit?: (listing: any, payload: EditListingPayload) => Promise<boolean> | void;
+  onDeleteListing?: (listing: any) => Promise<void> | void;
+  onChangeStatus?: (listing: any, status: 'active' | 'sold') => Promise<boolean> | void;
+  onConfirmBoost?: (listing: any, plan: BoostPlan) => Promise<boolean> | void;
+  onOpenRecharge?: () => void;
+  onRefreshWallet?: () => Promise<void> | void;
+  onSellerPress?: (seller: any) => void;
+  onPublishStory?: (story: StoryItem) => void;
+  myListings?: any[];
+  allListings?: any[];
+}
+
+export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
+  visible,
+  listing: activeDetailListing,
+  onClose,
+  currentSeller,
+  isListingBoostActive = (l) => Boolean(l?.is_boosted),
+  onBoostPress,
+  onEditPress,
+  savedListingIds = [],
+  onToggleSave,
+  followedSellerIds = [],
+  onToggleFollow,
+  inline = false,
+  coinsBalance = 0,
+  walletCurrency = 'TZS',
+  isSavingEdit = false,
+  isBoosting = false,
+  onSaveEdit,
+  onDeleteListing,
+  onChangeStatus,
+  onConfirmBoost,
+  onOpenRecharge,
+  onRefreshWallet,
+  onSellerPress,
+  onPublishStory,
+  myListings = [],
+  allListings = [],
+}) => {
+  const insets = useSafeAreaInsets();
+  const { colors } = useTheme();
+  const styles = useMemo(() => createStyles(colors), [colors]);
+
+  // In-flow stacked overlays: never cut off & reopen — always layer smoothly on top
+  const [showInlineEdit, setShowInlineEdit] = useState(false);
+  const [showInlineBoost, setShowInlineBoost] = useState(false);
+  const [showMoreSheet, setShowMoreSheet] = useState(false);
+  const [showDeletePostConfirm, setShowDeletePostConfirm] = useState(false);
+  const [isUpdatingStatus, setIsUpdatingStatus] = useState(false);
+  const [isDeletingPost, setIsDeletingPost] = useState(false);
+  const [localStatusOverride, setLocalStatusOverride] = useState<'active' | 'sold' | null>(null);
+  const [copiedLink, setCopiedLink] = useState(false);
+  const [isDownloadingImage, setIsDownloadingImage] = useState(false);
+  const [downloadedImage, setDownloadedImage] = useState(false);
+  const [showInlineAddToStory, setShowInlineAddToStory] = useState(false);
+  const [inlineSellerProfile, setInlineSellerProfile] = useState<any | null>(null);
+  const [stackedDetailListing, setStackedDetailListing] = useState<any | null>(null);
+  const detailScrollRef = useRef<any>(null);
+
+  // Internal state
+  const [detailActiveImageIndex, setDetailActiveImageIndex] = useState(0);
+  const [isTaxonomyExpanded, setIsTaxonomyExpanded] = useState(false);
+  const [isDescriptionExpanded, setIsDescriptionExpanded] = useState(false);
+  const [detailActiveTab, setDetailActiveTab] = useState<"details" | "reviews">("details");
+  const [isDetailVideoPaused, setIsDetailVideoPaused] = useState(false);
+  const [isDetailVideoScrolledOut, setIsDetailVideoScrolledOut] = useState(false);
+  const [isFullscreenVideoOpen, setIsFullscreenVideoOpen] = useState(false);
+
+  const detailIsVideo = Boolean(
+    activeDetailListing?.media_type === 'video' && activeDetailListing?.video_url
+  );
+  const detailPrimaryMediaKey = getListingPrimaryMediaKey(activeDetailListing);
+  const detailStoredDbRatio = getListingStoredMediaRatio(activeDetailListing);
+  const detailCachedRatio = getCachedMediaRatio(detailPrimaryMediaKey);
+
+  const [resolvedDetailRatio, setResolvedDetailRatio] = useState<{ key: string; ratio: number } | null>(null);
+  const activeResolvedDetailRatio =
+    resolvedDetailRatio && resolvedDetailRatio.key === detailPrimaryMediaKey
+      ? resolvedDetailRatio.ratio
+      : null;
+
+  const detailMediaRatio =
+    detailStoredDbRatio ??
+    detailCachedRatio ??
+    activeResolvedDetailRatio ??
+    (detailIsVideo ? MEDIA_MAX_VIDEO_RATIO : 1.0);
+
+  const handleDetailMediaDimensions = useCallback(
+    (w: number, h: number) => {
+      const clamped = clampMediaRatio(w, h, detailIsVideo);
+      if (clamped == null) return;
+      if (detailPrimaryMediaKey) {
+        setCachedMediaRatio(detailPrimaryMediaKey, clamped);
+        setResolvedDetailRatio((prev) =>
+          prev && prev.key === detailPrimaryMediaKey && Math.abs(prev.ratio - clamped) <= 0.015
+            ? prev
+            : { key: detailPrimaryMediaKey, ratio: clamped }
+        );
+      }
+      if (detailStoredDbRatio == null && activeDetailListing?.id) {
+        backfillListingMediaRatio(activeDetailListing.id, clamped);
+      }
+    },
+    [detailPrimaryMediaKey, detailIsVideo, detailStoredDbRatio, activeDetailListing?.id]
+  );
+
+  // Reviews state
+  const [sellerReviews, setSellerReviews] = useState<any[]>([]);
+  const [showAllReviews, setShowAllReviews] = useState(false);
+  const [hasReportedThisListing, setHasReportedThisListing] = useState(false);
+  const allListingsRef = useRef<any[]>(allListings);
+  allListingsRef.current = allListings;
+
+  // Point 4: Screen Continuity - Shared Global Audio Controller
+  const { trackId: playingTrackId, isPlaying, isMuted, toggleMute, setActivePost } = useAudioPlayer();
+
+  const isDetailMusicPlaying = Boolean(
+    !isMuted &&
+    isPlaying &&
+    activeDetailListing &&
+    (playingTrackId === String(activeDetailListing.id) || playingTrackId === `feed_${activeDetailListing.id}`)
+  );
+
+  useEffect(() => {
+    if (!visible || !activeDetailListing) return;
+    if (activeDetailListing.media_type === 'video' && activeDetailListing.video_url) return;
+    const track =
+      activeDetailListing.music_track ||
+      activeDetailListing.attributes?.music_track ||
+      (activeDetailListing.music_url
+        ? {
+            id: String(activeDetailListing.id),
+            title: activeDetailListing.music_title || 'Soundtrack',
+            artist: activeDetailListing.music_artist || 'Artist',
+            previewUrl: activeDetailListing.music_url,
+            artwork: activeDetailListing.music_cover || '',
+            startTimeSec: activeDetailListing.music_start_time || 0,
+          }
+        : null);
+
+    if (track?.previewUrl) {
+      setActivePost({
+        id: String(activeDetailListing.id),
+        url: track.previewUrl,
+        startTimeSec: track.startTimeSec || 0,
+        title: track.title,
+        artist: track.artist,
+      });
+    }
+  }, [visible, activeDetailListing?.id]);
+
+  const handleToggleDetailSpeaker = () => {
+    triggerHaptic();
+    toggleMute();
+  };
+
+  // Report modal state
+  const [showReportModal, setShowReportModal] = useState(false);
+  const [selectedReportReason, setSelectedReportReason] = useState("");
+  const [reportDetails, setReportDetails] = useState("");
+  const [isSubmittingReport, setIsSubmittingReport] = useState(false);
+
+  // Rating modal state
+  const [showRatingModal, setShowRatingModal] = useState(false);
+  const [selectedRating, setSelectedRating] = useState(0);
+  const [selectedRatingTags, setSelectedRatingTags] = useState<string[]>([]);
+  const [ratingReview, setRatingReview] = useState("");
+  const [isSubmittingRating, setIsSubmittingRating] = useState(false);
+
+  // Order modal state
+  const [showOrderModal, setShowOrderModal] = useState(false);
+  const [orderBuyerName, setOrderBuyerName] = useState("");
+  const [orderBuyerPhone, setOrderBuyerPhone] = useState("");
+  const [orderLocation, setOrderLocation] = useState("");
+  const [orderNotes, setOrderNotes] = useState("");
+  const [isSubmittingOrder, setIsSubmittingOrder] = useState(false);
+
+  // Centered auto-dismissing success HUD state
+  const [successHud, setSuccessHud] = useState<{
+    title: string;
+    subtitle: string;
+    iconName: keyof typeof Ionicons.glyphMap;
+    iconColor: string;
+    iconBgColor: string;
+  } | null>(null);
+  const successHudDelayRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showSuccessHud = useCallback(
+    (payload: {
+      title: string;
+      subtitle: string;
+      iconName: keyof typeof Ionicons.glyphMap;
+      iconColor: string;
+      iconBgColor: string;
+    }) => {
+      if (successHudDelayRef.current) {
+        clearTimeout(successHudDelayRef.current);
+      }
+      successHudDelayRef.current = setTimeout(() => {
+        successHudDelayRef.current = null;
+        setSuccessHud(payload);
+      }, 180);
+    },
+    []
+  );
+
+  useEffect(() => {
+    return () => {
+      if (successHudDelayRef.current) {
+        clearTimeout(successHudDelayRef.current);
+        successHudDelayRef.current = null;
+      }
+    };
+  }, []);
+
+  useEffect(() => {
+    if (activeDetailListing) {
+      setDetailActiveImageIndex(0);
+      setIsTaxonomyExpanded(false);
+      setIsDescriptionExpanded(false);
+      setDetailActiveTab("details");
+      setShowAllReviews(false);
+      setHasReportedThisListing(false);
+      setIsDetailVideoPaused(false);
+      setIsDetailVideoScrolledOut(false);
+      setIsFullscreenVideoOpen(false);
+      setShowMoreSheet(false);
+      setShowDeletePostConfirm(false);
+      setLocalStatusOverride(null);
+      setIsUpdatingStatus(false);
+      setIsDeletingPost(false);
+      if (successHudDelayRef.current) {
+        clearTimeout(successHudDelayRef.current);
+        successHudDelayRef.current = null;
+      }
+      setSuccessHud(null);
+    }
+  }, [activeDetailListing?.id, visible]);
+
+  // Fetch public reviews for this listing from public.seller_reviews & resolve reviewer avatars
+  useEffect(() => {
+    if (!visible || !activeDetailListing?.id) return;
+    let isMounted = true;
+    const listingKey = String(activeDetailListing.id);
+    setSellerReviews(listingReviewsCache.get(listingKey) || []);
+
+    const loadReviews = async () => {
+      try {
+        const { data, error } = await supabase
+          .from("seller_reviews")
+          .select("*")
+          .eq("listing_id", listingKey)
+          .order("created_at", { ascending: false })
+          .limit(30);
+
+        if (error || !Array.isArray(data)) return;
+
+        // Build local avatar map by phone key & normalized name
+        const avatarByPhone = new Map<string, string>();
+        const addSellerToMap = (s: any) => {
+          if (!s?.avatar_url) return;
+          const p1 = normalizePhoneKey(s.phone);
+          const p2 = normalizePhoneKey(s.whatsapp_phone);
+          if (p1) avatarByPhone.set(p1, s.avatar_url);
+          if (p2) avatarByPhone.set(p2, s.avatar_url);
+        };
+        if (currentSeller) addSellerToMap(currentSeller);
+        allListingsRef.current.forEach((l) => addSellerToMap(l?.sellers));
+
+        // Fetch any missing reviewer avatars by last-9 phone digits
+        const unresolvedKeys = Array.from(
+          new Set(
+            data
+              .map((r: any) => normalizePhoneKey(r.reviewer_phone))
+              .filter((k: string) => k.length >= 9 && !avatarByPhone.has(k))
+          )
+        ).slice(0, 15);
+
+        if (unresolvedKeys.length > 0) {
+          try {
+            const orFilter = unresolvedKeys
+              .map((k) => `phone.ilike.%${k}%,whatsapp_phone.ilike.%${k}%`)
+              .join(",");
+            const { data: matchedSellers } = await supabase
+              .from("sellers")
+              .select("avatar_url, phone, whatsapp_phone")
+              .or(orFilter)
+              .limit(30);
+            if (Array.isArray(matchedSellers)) {
+              matchedSellers.forEach(addSellerToMap);
+            }
+          } catch {}
+        }
+
+        const enriched = data.map((r: any) => {
+          const pKey = normalizePhoneKey(r.reviewer_phone);
+          const resolvedAvatar =
+            r.reviewer_avatar || (pKey ? avatarByPhone.get(pKey) : null) || null;
+          return {
+            ...r,
+            _avatarUrl: resolvedAvatar,
+          };
+        });
+
+        if (isMounted) {
+          listingReviewsCache.set(listingKey, enriched);
+          setSellerReviews(enriched);
+        }
+      } catch {}
+    };
+
+    loadReviews();
+    return () => {
+      isMounted = false;
+    };
+  }, [visible, activeDetailListing?.id, currentSeller?.id, currentSeller?.avatar_url]);
+
+  const handleDetailImageScroll = (e: any) => {
+    const contentOffsetX = e.nativeEvent.contentOffset.x;
+    const index = Math.round(contentOffsetX / SCREEN_WIDTH);
+    if (index !== detailActiveImageIndex && index >= 0) {
+      setDetailActiveImageIndex(index);
+    }
+  };
+
+  const handleToggleSaveListing = () => {
+    if (!activeDetailListing) return;
+    triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+    onToggleSave?.(activeDetailListing.id);
+  };
+
+  const handleDetailCall = () => {
+    if (!activeDetailListing) return;
+    const seller = activeDetailListing.sellers || {};
+    const phone = seller.phone || seller.whatsapp_phone;
+    if (!phone) {
+      Alert.alert("Contact Seller", "Phone number not available for this seller.");
+      return;
+    }
+    triggerHaptic();
+    try {
+      supabase
+        .from("listings")
+        .update({ calls_count: (activeDetailListing.calls_count || 0) + 1 })
+        .eq("id", activeDetailListing.id)
+        .then(() => {});
+    } catch {}
+    Linking.openURL(`tel:${phone}`);
+  };
+
+  const handleOpenOrderModal = () => {
+    if (!activeDetailListing) return;
+    triggerHaptic();
+    setOrderBuyerName(currentSeller?.full_name || "");
+    setOrderBuyerPhone(currentSeller?.phone || currentSeller?.whatsapp_phone || "");
+    setOrderLocation(currentSeller?.location || "");
+    setOrderNotes("");
+    setShowOrderModal(true);
+  };
+
+  const handleCloseOrderModal = () => {
+    triggerHaptic();
+    setShowOrderModal(false);
+  };
+
+  const handleSubmitOrder = async () => {
+    if (!orderBuyerPhone.trim()) {
+      Alert.alert("Phone Required", "Please enter your contact phone number so the seller can arrange delivery.");
+      return;
+    }
+    if (!activeDetailListing) return;
+
+    triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+    setIsSubmittingOrder(true);
+
+    try {
+      const listing = activeDetailListing;
+      const targetSeller = listing.sellers || {};
+      const targetSellerId = listing.seller_id || targetSeller.id;
+      const priceRaw = listing.price_tzs || listing.price || 0;
+      const priceNum = typeof priceRaw === "number" 
+        ? priceRaw 
+        : parseInt(String(priceRaw).replace(/[^0-9]/g, ""), 10) || null;
+
+      const orderPayload: any = {
+        buyer_phone: orderBuyerPhone.trim(),
+        item_requested: listing.title || "Product Item",
+        category: listing.category || "general",
+        budget_tzs: priceNum,
+        location: orderLocation.trim() || "Dar es Salaam",
+        status: "direct_order",
+        source: "app-order",
+        seller_id: targetSellerId || null,
+        matched_listing_id: listing.id,
+        matched_at: new Date().toISOString(),
+        claimed_count: 1,
+        max_claims: 1,
+        claimed_seller_ids: targetSellerId ? [targetSellerId] : [],
+        notes: [
+          orderBuyerName.trim() ? `Buyer: ${orderBuyerName.trim()}` : "",
+          orderNotes.trim() ? `Notes: ${orderNotes.trim()}` : "",
+        ].filter(Boolean).join(" | ") || null,
+        created_at: new Date().toISOString(),
+        updated_at: new Date().toISOString(),
+        assigned_at: new Date().toISOString(),
+      };
+
+      const { error } = await supabase.from("buyer_leads").insert([orderPayload]);
+      if (error) throw error;
+
+      try {
+        await supabase
+          .from("listings")
+          .update({ texts_count: (listing.texts_count || 0) + 1 })
+          .eq("id", listing.id);
+      } catch {}
+
+      triggerHaptic(Haptics.ImpactFeedbackStyle.Heavy);
+      setShowOrderModal(false);
+      setOrderNotes("");
+      showSuccessHud({
+        title: "Order Sent",
+        subtitle: `Sent to ${sanitizeDisplayName(targetSeller.full_name, "the seller")}. They will contact you shortly to confirm delivery.`,
+        iconName: "bag-check",
+        iconColor: "#059669",
+        iconBgColor: "rgba(5, 150, 105, 0.14)",
+      });
+
+      if (targetSellerId) {
+        const buyerLabel = orderBuyerName.trim() || orderBuyerPhone.trim();
+        const priceLabel = priceNum ? `${priceNum.toLocaleString()} TZS` : '';
+        const coverImg =
+          listing.thumbnail_url ||
+          (Array.isArray(listing.images) && listing.images[0] ? listing.images[0] : listing.image_url) ||
+          null;
+        void sendPushNotification({
+          recipientSellerId: String(targetSellerId),
+          actorSellerId: currentSeller?.id ? String(currentSeller.id) : null,
+          type: 'order',
+          channelId: 'orders',
+          title: 'New Direct Order!',
+          body: `${buyerLabel} ordered "${listing.title || 'your product'}"${priceLabel ? ` (${priceLabel})` : ''}.`,
+          data: {
+            route: 'notifications',
+            listingId: String(listing.id),
+            listingTitle: listing.title || 'Product Item',
+            listingImage: coverImg,
+            buyerName: orderBuyerName.trim() || null,
+            buyerPhone: orderBuyerPhone.trim() || null,
+            priceTzs: priceNum,
+          },
+        });
+      }
+    } catch (err: any) {
+      console.error("Order submission error:", err);
+      Alert.alert("Order Failed", err?.message || "Could not place order. Please try again or call the seller directly.");
+    } finally {
+      setIsSubmittingOrder(false);
+    }
+  };
+
+  const handleDetailWhatsApp = () => {
+    if (!activeDetailListing) return;
+    const seller = activeDetailListing.sellers || {};
+    const phone = seller.whatsapp_phone || seller.phone;
+    if (!phone) {
+      Alert.alert("WhatsApp Unavailable", "Seller has not connected a WhatsApp phone number.");
+      return;
+    }
+    triggerHaptic();
+    const cleanPhone = phone.replace(/[^0-9]/g, "");
+    const message = `Habari ${seller.full_name || ""}, nimeona tangazo lako la "${activeDetailListing.title}" (${formatTzs(activeDetailListing.price_tzs || activeDetailListing.price)}) kwenye Nia.`;
+    const whatsappUrl = `whatsapp://send?phone=${cleanPhone}&text=${encodeURIComponent(message)}`;
+    Linking.openURL(whatsappUrl).catch(() => {
+      Linking.openURL(`tel:${cleanPhone}`);
+    });
+  };
+
+  const handleShareDetail = async () => {
+    if (!activeDetailListing) return;
+    triggerHaptic();
+    try {
+      await Share.share({
+        message: `Check out ${activeDetailListing.title} for ${formatTzs(activeDetailListing.price_tzs || activeDetailListing.price)} on Nia!\nhttps://nia.co.tz/p/${activeDetailListing.id}`,
+      });
+    } catch (e) {}
+  };
+
+  const handleOpenReportModal = () => {
+    triggerHaptic();
+    setSelectedReportReason("");
+    setReportDetails("");
+    setShowReportModal(true);
+  };
+
+  const handleCloseReportModal = () => {
+    triggerHaptic();
+    setShowReportModal(false);
+    setSelectedReportReason("");
+    setReportDetails("");
+  };
+
+  const handleSubmitReport = async () => {
+    if (!selectedReportReason) {
+      Alert.alert("Select Reason", "Please select a reason for reporting this product.");
+      return;
+    }
+    if (!activeDetailListing) return;
+
+    triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+    setIsSubmittingReport(true);
+    try {
+      const listingId = activeDetailListing.id;
+      const newReportsCount = (activeDetailListing.reports_count || 0) + 1;
+
+      try {
+        await supabase
+          .from("listings")
+          .update({
+            reports_count: newReportsCount,
+            updated_at: new Date().toISOString(),
+          })
+          .eq("id", listingId);
+      } catch (err) {
+        console.warn("Could not update reports_count:", err);
+      }
+
+      try {
+        await supabase.from("listing_reports").insert({
+          listing_id: listingId,
+          seller_id: activeDetailListing.seller_id,
+          reporter_id: currentSeller?.id || null,
+          reason: selectedReportReason,
+          details: reportDetails.trim() || null,
+          created_at: new Date().toISOString(),
+        });
+      } catch {
+        try {
+          await supabase.from("reports").insert({
+            listing_id: listingId,
+            seller_id: activeDetailListing.seller_id,
+            reason: selectedReportReason,
+            details: reportDetails.trim() || null,
+            created_at: new Date().toISOString(),
+          });
+        } catch {}
+      }
+
+      triggerHaptic(Haptics.ImpactFeedbackStyle.Heavy);
+      setHasReportedThisListing(true);
+      setShowReportModal(false);
+      setSelectedReportReason("");
+      setReportDetails("");
+      showSuccessHud({
+        title: "Report Received",
+        subtitle: "Thanks for helping keep Nia safe. Our team will review this listing shortly.",
+        iconName: "shield-checkmark",
+        iconColor: "#059669",
+        iconBgColor: "rgba(5, 150, 105, 0.14)",
+      });
+    } catch (err: any) {
+      Alert.alert("Submission Error", err?.message || "Could not submit report. Please try again.");
+    } finally {
+      setIsSubmittingReport(false);
+    }
+  };
+
+  const handleOpenRatingModal = () => {
+    triggerHaptic();
+    setSelectedRating(0);
+    setSelectedRatingTags([]);
+    setRatingReview("");
+    setShowRatingModal(true);
+  };
+
+  const handleCloseRatingModal = () => {
+    triggerHaptic();
+    setShowRatingModal(false);
+    setSelectedRating(0);
+    setSelectedRatingTags([]);
+    setRatingReview("");
+  };
+
+  const handleToggleRatingTag = (tag: string) => {
+    triggerHaptic();
+    setSelectedRatingTags((prev) =>
+      prev.includes(tag) ? prev.filter((t) => t !== tag) : [...prev, tag]
+    );
+  };
+
+  const handleSubmitRating = async () => {
+    if (!selectedRating) {
+      Alert.alert("Select Rating", "Please tap on a star to select a rating score.");
+      return;
+    }
+    if (!activeDetailListing) return;
+
+    triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+    setIsSubmittingRating(true);
+    try {
+      const sellerId = activeDetailListing.seller_id || activeDetailListing.sellers?.id;
+      const listingId = String(activeDetailListing.id);
+      if (!sellerId) {
+        throw new Error("Missing seller information for this listing.");
+      }
+
+      const tagText = selectedRatingTags.length > 0 ? selectedRatingTags.join(" · ") : "";
+      const noteText = ratingReview.trim();
+      const combinedComment =
+        tagText && noteText
+          ? `${tagText}\n${noteText}`
+          : noteText || tagText || null;
+
+      const reviewerDisplayName = sanitizeDisplayName(
+        currentSeller?.full_name,
+        "Verified Buyer"
+      );
+
+      const insertPayload = {
+        seller_id: sellerId,
+        listing_id: listingId,
+        rating: selectedRating,
+        comment: combinedComment,
+        reviewer_phone: currentSeller?.phone || currentSeller?.whatsapp_phone || null,
+        reviewer_name: reviewerDisplayName,
+      };
+
+      const { data: savedRow, error: insertError } = await supabase
+        .from("seller_reviews")
+        .insert(insertPayload)
+        .select("*")
+        .maybeSingle();
+
+      if (insertError) throw insertError;
+
+      const newReviewObj = {
+        ...(savedRow || {
+          id: `review-${Date.now()}`,
+          ...insertPayload,
+          created_at: new Date().toISOString(),
+        }),
+        _avatarUrl: currentSeller?.avatar_url || null,
+      };
+
+      setSellerReviews((prev) => {
+        const next = [newReviewObj, ...prev];
+        listingReviewsCache.set(listingId, next);
+        return next;
+      });
+
+      const submittedRating = selectedRating;
+      const submittedNote = ratingReview.trim();
+      const targetSellerName = sanitizeDisplayName(
+        activeDetailListing.sellers?.full_name,
+        "this seller"
+      );
+
+      triggerHaptic(Haptics.ImpactFeedbackStyle.Heavy);
+      setShowRatingModal(false);
+      setSelectedRating(0);
+      setSelectedRatingTags([]);
+      setRatingReview("");
+      showSuccessHud({
+        title: "Review Posted",
+        subtitle: `Thanks for rating ${targetSellerName}. Your review is now live.`,
+        iconName: "star",
+        iconColor: "#F59E0B",
+        iconBgColor: "rgba(245, 158, 11, 0.14)",
+      });
+
+      if (sellerId) {
+        const reviewerName = currentSeller?.full_name || 'A buyer';
+        const coverImg =
+          activeDetailListing.thumbnail_url ||
+          (Array.isArray(activeDetailListing.images) && activeDetailListing.images[0]
+            ? activeDetailListing.images[0]
+            : activeDetailListing.image_url) ||
+          null;
+        void sendPushNotification({
+          recipientSellerId: String(sellerId),
+          actorSellerId: currentSeller?.id ? String(currentSeller.id) : null,
+          type: 'review',
+          channelId: 'social',
+          title: `New ${submittedRating}★ Store Review`,
+          body: submittedNote
+            ? `${reviewerName}: "${submittedNote.slice(0, 90)}"`
+            : `${reviewerName} rated your store ${submittedRating} stars.`,
+          data: {
+            route: 'listing',
+            listingId: String(listingId),
+            actorName: reviewerName,
+            actorAvatar: currentSeller?.avatar_url || null,
+            actorPhone: currentSeller?.phone || currentSeller?.whatsapp_phone || null,
+            listingTitle: activeDetailListing.title || null,
+            listingImage: coverImg,
+            rating: submittedRating,
+          },
+        });
+      }
+    } catch (err: any) {
+      Alert.alert("Rating Error", err?.message || "Could not submit rating. Please try again.");
+    } finally {
+      setIsSubmittingRating(false);
+    }
+  };
+
+  if (!visible || !activeDetailListing) return null;
+
+  const modalContent = activeDetailListing ? (() => {
+          const seller = activeDetailListing.sellers || {
+            id: activeDetailListing.seller_id,
+            full_name: 'Nia Seller',
+            avatar_url: null,
+            is_verified: false,
+            phone: '+255',
+          };
+          const isMyPost = seller.id === currentSeller?.id;
+          const sellerLocation = formatLocation(seller.location || activeDetailListing.location);
+
+          // Extract category taxonomy fields (brand, model, color, condition, storage, etc.)
+          const getListingTaxonomyFields = (item: any) => {
+            if (!item) return [];
+            const fields: { label: string; value: string }[] = [];
+            const addedKeys = new Set<string>();
+
+            const addField = (label: string, val: any) => {
+              if (val === null || val === undefined) return;
+              const str = String(val).trim();
+              if (!str || str.toLowerCase() === 'null' || str.toLowerCase() === 'undefined') return;
+              const key = label.toLowerCase();
+              if (addedKeys.has(key)) return;
+              addedKeys.add(key);
+              fields.push({ label, value: str });
+            };
+
+            // 1. Check raw JSON attributes or metadata if provided
+            const rawAttrs = item.attributes || item.metadata || item.details || {};
+            if (typeof rawAttrs === 'object' && rawAttrs !== null && !Array.isArray(rawAttrs)) {
+              Object.entries(rawAttrs).forEach(([k, v]) => {
+                if (
+                  k === 'music_track' ||
+                  k === 'media_aspect_ratio' ||
+                  k === 'media_width' ||
+                  k === 'media_height' ||
+                  typeof v === 'object'
+                ) return;
+                const formattedKey = k.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+                addField(formattedKey, v);
+              });
+            }
+
+            // 2. Direct database columns
+            if (item.brand) addField('Brand', item.brand);
+            if (item.model) addField('Model', item.model);
+            if (item.color) addField('Color', item.color);
+            if (item.storage) addField('Storage', item.storage);
+            if (item.ram) addField('RAM', item.ram);
+            if (item.size) addField('Size', item.size);
+            if (item.year) addField('Year', item.year);
+            if (item.transmission) addField('Gearbox', item.transmission);
+
+            // 3. Condition
+            const conditionStr = item.condition
+              ? item.condition.replace(/_/g, ' ').replace(/\b\w/g, (c: string) => c.toUpperCase())
+              : 'Used - Good';
+            addField('Condition', conditionStr);
+
+            // 4. Category
+            if (item.category) {
+              const catFormatted = item.category
+                .replace(/_/g, ' ')
+                .replace(/\b\w/g, (c: string) => c.toUpperCase());
+              addField('Category', catFormatted);
+            }
+
+            // 5. Smart category-specific field deduction from Title / Category / Description
+            const title = (item.title || '').toUpperCase();
+            const desc = (item.description || '').toUpperCase();
+
+            // Brand deduction
+            if (!addedKeys.has('brand')) {
+              if (title.includes('IPHONE') || title.includes('APPLE') || title.includes('MACBOOK') || title.includes('IPAD')) {
+                addField('Brand', 'Apple');
+              } else if (title.includes('SAMSUNG') || title.includes('GALAXY')) {
+                addField('Brand', 'Samsung');
+              } else if (title.includes('TOYOTA')) {
+                addField('Brand', 'Toyota');
+              } else if (title.includes('NISSAN')) {
+                addField('Brand', 'Nissan');
+              } else if (title.includes('SONY') || title.includes('PLAYSTATION') || title.includes('PS5')) {
+                addField('Brand', 'Sony');
+              } else if (title.includes('HP')) {
+                addField('Brand', 'HP');
+              } else if (title.includes('DELL')) {
+                addField('Brand', 'Dell');
+              } else if (title.includes('NIKE')) {
+                addField('Brand', 'Nike');
+              } else if (title.includes('TECNO')) {
+                addField('Brand', 'Tecno');
+              } else if (title.includes('INFINIX')) {
+                addField('Brand', 'Infinix');
+              }
+            }
+
+            // Model deduction
+            if (!addedKeys.has('model')) {
+              const iphoneMatch = title.match(/IPHONE\s+([0-9]{1,2}(?:\s*(?:PRO\s*MAX|PRO|PLUS|MINI))?)/i);
+              const galaxyMatch = title.match(/(?:GALAXY|SAMSUNG)\s+([A-Z0-9]+(?:\s*(?:ULTRA|PLUS|FE))?)/i);
+              if (iphoneMatch && iphoneMatch[0]) {
+                addField('Model', iphoneMatch[0]);
+              } else if (galaxyMatch && galaxyMatch[0]) {
+                addField('Model', galaxyMatch[0]);
+              }
+            }
+
+            // Storage deduction
+            if (!addedKeys.has('storage')) {
+              const storageMatch = (title + ' ' + desc).match(/\b(32GB|64GB|128GB|256GB|512GB|1TB)\b/i);
+              if (storageMatch && storageMatch[1]) {
+                addField('Storage', storageMatch[1].toUpperCase());
+              }
+            }
+
+            // Color deduction
+            if (!addedKeys.has('color')) {
+              const colorMatch = (title + ' ' + desc).match(/\b(BLACK|WHITE|BLUE|RED|GOLD|SILVER|GREY|GRAY|GREEN|PURPLE|MIDNIGHT)\b/i);
+              if (colorMatch && colorMatch[1]) {
+                addField('Color', colorMatch[1].charAt(0).toUpperCase() + colorMatch[1].slice(1).toLowerCase());
+              }
+            }
+
+            // Location
+            const loc = item.sellers?.location || item.location;
+            if (loc) {
+              const locParts = loc.split(',').map((p: string) => p.trim()).filter(Boolean);
+              addField('Location', locParts[0] || 'Tanzania');
+            }
+
+            return fields;
+          };
+
+          const taxonomyFields = getListingTaxonomyFields(activeDetailListing);
+          const visibleTaxonomy = isTaxonomyExpanded ? taxonomyFields : taxonomyFields.slice(0, 6);
+          const images: string[] =
+            Array.isArray(activeDetailListing.images) && activeDetailListing.images.length > 0
+              ? activeDetailListing.images
+              : activeDetailListing.image_url
+              ? [activeDetailListing.image_url]
+              : [
+                  'https://eoifowuzoskxbsjejqek.supabase.co/storage/v1/object/public/NIA-ASSETS/listing_images/listing-photos/1794419974080-55gg3.webp',
+                ];
+
+          const isSaved = savedListingIds.includes(activeDetailListing.id);
+          const effectiveStatus: 'active' | 'sold' =
+            localStatusOverride || (activeDetailListing.status === 'sold' ? 'sold' : 'active');
+          const isVideoListing = Boolean(
+            activeDetailListing?.media_type === 'video' && activeDetailListing?.video_url
+          );
+          const maxDetailHeroHeight = isVideoListing
+            ? DETAIL_MAX_VIDEO_HEIGHT
+            : DETAIL_MAX_PHOTO_HEIGHT;
+          const mediaHeroHeight = Math.min(
+            Math.round(SCREEN_WIDTH * detailMediaRatio),
+            maxDetailHeroHeight
+          );
+          const shouldPauseDetailVideo =
+            !visible ||
+            isDetailVideoPaused ||
+            isDetailVideoScrolledOut ||
+            showInlineEdit ||
+            showInlineBoost ||
+            showInlineAddToStory ||
+            Boolean(inlineSellerProfile) ||
+            Boolean(stackedDetailListing);
+          const shouldPauseFullscreenVideo =
+            !visible ||
+            isDetailVideoPaused ||
+            showInlineEdit ||
+            showInlineBoost ||
+            showInlineAddToStory ||
+            Boolean(inlineSellerProfile) ||
+            Boolean(stackedDetailListing);
+
+          const musicTrack: MusicTrack | null =
+            activeDetailListing.music_track ||
+            activeDetailListing.attributes?.music_track ||
+            (activeDetailListing.music_url
+              ? {
+                  id: `detail_track_${activeDetailListing.id}`,
+                  title: activeDetailListing.music_title || 'Soundtrack',
+                  artist: activeDetailListing.music_artist || 'Artist',
+                  previewUrl: activeDetailListing.music_url,
+                  artwork: activeDetailListing.music_cover || images[0],
+                }
+              : null);
+
+          return (
+            <View style={styles.detailContainer}>
+              <StatusBar style={isVideoListing || isFullscreenVideoOpen ? 'light' : colors.statusBar} />
+
+              {/* MAIN SCROLLABLE CONTENT */}
+              <ScrollView
+                ref={detailScrollRef}
+                style={styles.detailScroll}
+                contentContainerStyle={{ paddingBottom: 110 + insets.bottom }}
+                showsVerticalScrollIndicator={false}
+                bounces={true}
+                scrollEventThrottle={32}
+                onScroll={(e) => {
+                  if (!isVideoListing) return;
+                  const scrolledPast = e.nativeEvent.contentOffset.y > mediaHeroHeight * 0.72;
+                  setIsDetailVideoScrolledOut((prev) => (prev !== scrolledPast ? scrolledPast : prev));
+                }}
+              >
+                {/* 1. TOP IMAGE / VIDEO PLAYER */}
+                <View style={[styles.detailImageWrapper, { height: mediaHeroHeight }]}>
+                  {isVideoListing ? (
+                    <Pressable
+                      style={{ width: SCREEN_WIDTH, height: mediaHeroHeight }}
+                      onPress={() => {
+                        triggerHaptic();
+                        setIsDetailVideoPaused((p) => !p);
+                      }}
+                    >
+                      {isFullscreenVideoOpen ? (
+                        <Image
+                          source={{ uri: activeDetailListing.thumbnail_url || images[0] }}
+                          style={{ width: SCREEN_WIDTH, height: mediaHeroHeight, backgroundColor: '#000000' }}
+                          contentFit="cover"
+                          cachePolicy="memory-disk"
+                        />
+                      ) : (
+                        <StoryVideoLayer
+                          uri={activeDetailListing.video_url}
+                          posterUri={activeDetailListing.thumbnail_url || images[0]}
+                          style={{ width: SCREEN_WIDTH, height: mediaHeroHeight }}
+                          contentFit="cover"
+                          surfaceType="textureView"
+                          paused={shouldPauseDetailVideo}
+                          muted={isMuted}
+                          loop={true}
+                          onMediaDimensions={handleDetailMediaDimensions}
+                        />
+                      )}
+                      {isDetailVideoPaused && (
+                        <View style={styles.detailVideoPlayOverlay} pointerEvents="none">
+                          <View style={styles.detailVideoPlayCircle}>
+                            <Ionicons name="play" size={26} color="#FFFFFF" style={{ marginLeft: 3 }} />
+                          </View>
+                        </View>
+                      )}
+                    </Pressable>
+                  ) : (
+                    <ScrollView
+                      horizontal
+                      pagingEnabled
+                      showsHorizontalScrollIndicator={false}
+                      onScroll={handleDetailImageScroll}
+                      scrollEventThrottle={16}
+                      bounces={false}
+                      style={{ width: SCREEN_WIDTH, height: mediaHeroHeight }}
+                    >
+                      {images.map((imgUri: string, idx: number) => (
+                        <SkeletonImage
+                          key={idx}
+                          source={{ uri: imgUri }}
+                          style={{ width: SCREEN_WIDTH, height: mediaHeroHeight }}
+                          contentFit="cover"
+                          onLoad={
+                            idx === 0
+                              ? (event) => {
+                                  const w = event?.source?.width;
+                                  const h = event?.source?.height;
+                                  if (w && h) handleDetailMediaDimensions(w, h);
+                                }
+                              : undefined
+                          }
+                        />
+                      ))}
+                    </ScrollView>
+                  )}
+
+                  {/* FLOATING TOP HEADER OVERLAY */}
+                  <View
+                    style={[
+                      styles.detailTopFloatingNav,
+                      { top: Math.max(insets.top, Platform.OS === 'android' ? 36 : 48) },
+                    ]}
+                  >
+                    <TouchableOpacity
+                      style={styles.detailFloatingBtn}
+                      onPress={() => {
+                        triggerHaptic();
+                        onClose();
+                      }}
+                      activeOpacity={0.8}
+                    >
+                      <Ionicons name="chevron-back" size={22} color="#FFFFFF" />
+                    </TouchableOpacity>
+
+                    {/* Instagram-Style Image Counter (e.g. 1/3) */}
+                    {!isVideoListing && images.length > 1 && (
+                      <View style={styles.detailImageCounterBadge}>
+                        <Text style={styles.detailImageCounterText}>
+                          {detailActiveImageIndex + 1}/{images.length}
+                        </Text>
+                      </View>
+                    )}
+                  </View>
+
+                  {/* Bottom Left Expand + Bottom Right Mute for Video, or Bottom Right Speaker for Photo Music */}
+                  {isVideoListing ? (
+                    <>
+                      <TouchableOpacity
+                        style={[styles.detailVideoControlBtn, styles.detailVideoExpandPos]}
+                        onPress={() => {
+                          triggerHaptic();
+                          setIsFullscreenVideoOpen(true);
+                        }}
+                        activeOpacity={0.8}
+                        hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                      >
+                        <Ionicons name="expand-outline" size={16} color="#FFFFFF" />
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={[styles.detailVideoControlBtn, styles.detailVideoMutePos]}
+                        onPress={handleToggleDetailSpeaker}
+                        activeOpacity={0.8}
+                        hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                      >
+                        <Ionicons
+                          name={isMuted ? 'volume-mute' : 'volume-high'}
+                          size={16}
+                          color="#FFFFFF"
+                        />
+                      </TouchableOpacity>
+                    </>
+                  ) : (
+                    Boolean(musicTrack) && (
+                      <TouchableOpacity
+                        style={styles.detailFloatingSpeakerBtn}
+                        onPress={handleToggleDetailSpeaker}
+                        activeOpacity={0.8}
+                        hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                      >
+                        <Ionicons
+                          name={isDetailMusicPlaying ? 'volume-high' : 'volume-mute'}
+                          size={16}
+                          color="#FFFFFF"
+                        />
+                      </TouchableOpacity>
+                    )
+                  )}
+                </View>
+
+                {/* 2. OVERLAPPING PRODUCT CARD SHEET */}
+                <View style={styles.detailContentSheet}>
+                  {/* Row 1: Product Name */}
+                  <View style={styles.detailTitleRow}>
+                    <Text style={styles.detailProductTitle}>
+                      {activeDetailListing.title || 'Product Item'}
+                    </Text>
+                  </View>
+
+                  {/* Row 2: Product Price (+ SOLD badge if sold) */}
+                  <View style={[styles.detailPriceRow, { flexDirection: 'row', alignItems: 'center', gap: 10 }]}>
+                    <Text style={styles.detailPriceText}>
+                      {formatTzs(activeDetailListing.price_tzs || activeDetailListing.price)}
+                    </Text>
+                    {effectiveStatus === 'sold' && (
+                      <View
+                        style={{
+                          paddingHorizontal: 9,
+                          paddingVertical: 3,
+                          borderRadius: 6,
+                          backgroundColor: 'rgba(220, 38, 38, 0.14)',
+                        }}
+                      >
+                        <Text style={{ fontSize: 11, fontWeight: '800', color: '#DC2626', letterSpacing: 0.5 }}>
+                          SOLD
+                        </Text>
+                      </View>
+                    )}
+                  </View>
+
+                  {/* Row 3: Product Description (Three lines max with Show More) */}
+                  <View style={styles.detailDescriptionRow}>
+                    <Text
+                      style={styles.detailDescriptionText}
+                      numberOfLines={isDescriptionExpanded ? undefined : 3}
+                    >
+                      {activeDetailListing.description ||
+                        `${activeDetailListing.title}. Available now on Nia Rails marketplace. Contact seller directly for quick pickup and inspection.`}
+                    </Text>
+                    {((activeDetailListing.description || activeDetailListing.title || '').length > 95) && (
+                      <TouchableOpacity
+                        onPress={() => {
+                          triggerHaptic();
+                          setIsDescriptionExpanded((prev) => !prev);
+                        }}
+                        activeOpacity={0.7}
+                        style={styles.detailShowMoreBtn}
+                      >
+                        <Text style={styles.detailShowMoreText}>
+                          {isDescriptionExpanded ? 'Show less' : 'Show more'}
+                        </Text>
+                      </TouchableOpacity>
+                    )}
+                  </View>
+
+                  {/* Row 4: Details Section (Category Taxonomy Grid in 2-Column Flow) */}
+                  {taxonomyFields.length > 0 && (
+                    <View style={styles.detailDetailsSection}>
+                      <View style={styles.detailTaxonomyGrid}>
+                        {visibleTaxonomy.map((f, idx) => (
+                          <View key={idx} style={styles.detailTaxonomyItem}>
+                            <Text style={styles.detailTaxonomyLabel} numberOfLines={1}>
+                              {f.label}
+                            </Text>
+                            <Text style={styles.detailTaxonomyValue} numberOfLines={1}>
+                              {f.value}
+                            </Text>
+                          </View>
+                        ))}
+                      </View>
+
+                      {taxonomyFields.length > 6 && (
+                        <TouchableOpacity
+                          style={styles.detailTaxonomyToggleBtn}
+                          onPress={() => {
+                            triggerHaptic();
+                            setIsTaxonomyExpanded((prev) => !prev);
+                          }}
+                          activeOpacity={0.7}
+                        >
+                          <Text style={styles.detailTaxonomyToggleText}>
+                            {isTaxonomyExpanded ? 'Show less' : `Show all details (${taxonomyFields.length})`}
+                          </Text>
+                          <Ionicons
+                            name={isTaxonomyExpanded ? 'chevron-up' : 'chevron-down'}
+                            size={14}
+                            color={colors.textPrimary}
+                            style={{ marginLeft: 4 }}
+                          />
+                        </TouchableOpacity>
+                      )}
+                    </View>
+                  )}
+
+                  {/* Activity Stats Bar (Below Taxonomy, Before Contacting) */}
+                  <View style={styles.detailActivityBar}>
+                    <View style={styles.detailStatItem}>
+                      <Ionicons name="eye-outline" size={15} color={colors.textPrimary} style={{ marginRight: 6 }} />
+                      <Text style={styles.detailStatText}>{activeDetailListing.views_count || 0} Views</Text>
+                    </View>
+                    <View style={styles.detailStatDivider} />
+                    <View style={styles.detailStatItem}>
+                      <Ionicons name="call-outline" size={14} color={colors.textPrimary} style={{ marginRight: 6 }} />
+                      <Text style={styles.detailStatText}>{activeDetailListing.calls_count || 0} Calls</Text>
+                    </View>
+                    <View style={styles.detailStatDivider} />
+                    <View style={styles.detailStatItem}>
+                      <Ionicons name="bag-handle-outline" size={14} color={colors.textPrimary} style={{ marginRight: 6 }} />
+                      <Text style={styles.detailStatText}>{activeDetailListing.orders_count || activeDetailListing.texts_count || 0} Orders</Text>
+                    </View>
+                  </View>
+
+                  {/* 5. SELLER PROFILE CARD (Opens Seller Profile smoothly ON TOP — no cut-off) */}
+                  <View style={styles.detailSellerCard}>
+                    <TouchableOpacity
+                      style={styles.detailSellerCardMainTouch}
+                      onPress={() => {
+                        triggerHaptic();
+                        setInlineSellerProfile(seller);
+                      }}
+                      activeOpacity={0.72}
+                    >
+                      {seller.avatar_url ? (
+                        <Image source={{ uri: seller.avatar_url }} style={styles.detailSellerCardAvatar} />
+                      ) : (
+                        <DefaultUserAvatar size={46} />
+                      )}
+                      <View style={styles.detailSellerCardInfo}>
+                        <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                          <Text style={styles.detailSellerCardName} numberOfLines={1}>
+                            {seller.full_name || 'Nia Seller'}
+                          </Text>
+                          {Boolean(seller.is_verified) && (
+                            <Image
+                              source={require('../../assets/black-badge.png')}
+                              style={styles.detailVerifiedBadge}
+                              contentFit="contain"
+                              tintColor={colors.logoTint}
+                            />
+                          )}
+                        </View>
+                        {sellerLocation ? (
+                          <Text style={styles.detailSellerCardSub} numberOfLines={1}>
+                            {sellerLocation}
+                          </Text>
+                        ) : null}
+                      </View>
+                      {isMyPost && (
+                        <Ionicons name="chevron-forward" size={18} color="#94A3B8" style={{ marginLeft: 4 }} />
+                      )}
+                    </TouchableOpacity>
+
+                    {!isMyPost && (
+                      <TouchableOpacity
+                        style={[
+                          styles.detailFollowSellerBtn,
+                          followedSellerIds.includes(seller.id) && styles.detailFollowSellerBtnActive,
+                        ]}
+                        onPress={() => onToggleFollow?.(seller.id, seller.full_name)}
+                        activeOpacity={0.8}
+                      >
+                        <Text
+                          style={[
+                            styles.detailFollowSellerBtnText,
+                            followedSellerIds.includes(seller.id) && styles.detailFollowSellerBtnTextActive,
+                          ]}
+                        >
+                          {followedSellerIds.includes(seller.id) ? 'Following' : 'Follow'}
+                        </Text>
+                      </TouchableOpacity>
+                    )}
+                  </View>
+
+                  {/* Rating & Report Buttons Row (Hidden on own listings so sellers can't self-rate/report) */}
+                  {!isMyPost && (
+                    <View style={styles.detailAuxButtonsRow}>
+                      <TouchableOpacity
+                        style={styles.detailRatingBtn}
+                        onPress={handleOpenRatingModal}
+                        activeOpacity={0.8}
+                      >
+                        <Ionicons name="star" size={15} color="#EAB308" style={{ marginRight: 6 }} />
+                        <Text style={styles.detailRatingBtnText}>Ratings</Text>
+                      </TouchableOpacity>
+
+                      <TouchableOpacity
+                        style={styles.detailReportBtn}
+                        onPress={handleOpenReportModal}
+                        activeOpacity={0.8}
+                      >
+                        <Ionicons name="flag-outline" size={14} color="#DC2626" style={{ marginRight: 6 }} />
+                        <Text style={styles.detailReportBtnText}>Report</Text>
+                      </TouchableOpacity>
+                    </View>
+                  )}
+
+                  {/* Private Reporter Confirmation Notice (Only visible to the user who reported) */}
+                  {hasReportedThisListing && (
+                    <View style={styles.detailPrivateReportNotice}>
+                      <Ionicons name="shield-checkmark-outline" size={15} color="#64748B" style={{ marginRight: 7 }} />
+                      <Text style={styles.detailPrivateReportNoticeText}>
+                        You reported this listing · Under review
+                      </Text>
+                    </View>
+                  )}
+
+                  {/* Public Buyer Reviews (Style A: Soft Surface Cards, Gold Stars, Real Avatars) */}
+                  {sellerReviews.length > 0 && (() => {
+                    const visibleReviews = showAllReviews ? sellerReviews : sellerReviews.slice(0, 3);
+                    const SHORT_MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+                    const formatReviewTime = (iso?: string) => {
+                      if (!iso) return 'Recently';
+                      const d = new Date(iso);
+                      const diffMs = Date.now() - d.getTime();
+                      const mins = Math.floor(diffMs / 60000);
+                      if (mins < 1) return 'Just now';
+                      if (mins < 60) return `${mins}m ago`;
+                      const hrs = Math.floor(mins / 60);
+                      if (hrs < 24) return `${hrs}h ago`;
+                      const days = Math.floor(hrs / 24);
+                      if (days < 7) return `${days}d ago`;
+                      return `${d.getDate()} ${SHORT_MONTHS[d.getMonth()] || ''}`;
+                    };
+
+                    return (
+                      <View style={styles.detailReviewsSection}>
+                        <View style={styles.detailReviewsHeader}>
+                          <Text style={styles.detailReviewsTitle}>Reviews</Text>
+                        </View>
+
+                        {visibleReviews.map((rev, idx) => {
+                          const reviewerName = sanitizeDisplayName(
+                            rev.reviewer_name,
+                            'Verified Buyer'
+                          );
+                          const ratingVal = Math.max(1, Math.min(5, Math.round(Number(rev.rating) || 5)));
+                          const { tags: reviewTags, body: reviewBody } = parseReviewTagsAndBody(
+                            rev.comment || rev.review,
+                            rev.tags
+                          );
+                          const reviewerAvatar = rev._avatarUrl || rev.reviewer_avatar || null;
+
+                          return (
+                            <View key={rev.id || idx} style={styles.detailReviewCard}>
+                              <View style={styles.detailReviewTopRow}>
+                                <View style={styles.detailReviewAuthorLeft}>
+                                  {reviewerAvatar ? (
+                                    <Image
+                                      source={{ uri: reviewerAvatar }}
+                                      style={styles.detailReviewAvatarImg}
+                                      contentFit="cover"
+                                      cachePolicy="memory-disk"
+                                    />
+                                  ) : (
+                                    <DefaultUserAvatar size={36} style={{ marginRight: 10 }} />
+                                  )}
+                                  <View style={{ flex: 1 }}>
+                                    <Text style={styles.detailReviewAuthorName} numberOfLines={1}>
+                                      {reviewerName}
+                                    </Text>
+                                    <Text style={styles.detailReviewTime}>
+                                      {formatReviewTime(rev.created_at)}
+                                    </Text>
+                                  </View>
+                                </View>
+
+                                <View style={styles.detailReviewStarsRow}>
+                                  {[1, 2, 3, 4, 5].map((s) => (
+                                    <Ionicons
+                                      key={s}
+                                      name={s <= ratingVal ? 'star' : 'star-outline'}
+                                      size={13}
+                                      color={s <= ratingVal ? '#F59E0B' : colors.border}
+                                      style={{ marginLeft: 2 }}
+                                    />
+                                  ))}
+                                </View>
+                              </View>
+
+                              {reviewTags.length > 0 && (
+                                <View style={styles.detailReviewTagsWrap}>
+                                  {reviewTags.map((tag, tIdx) => (
+                                    <View key={`${tag}-${tIdx}`} style={styles.detailReviewTagPill}>
+                                      <Text style={styles.detailReviewTagText}>{tag}</Text>
+                                    </View>
+                                  ))}
+                                </View>
+                              )}
+
+                              {Boolean(reviewBody) && (
+                                <Text style={styles.detailReviewBodyText}>{reviewBody}</Text>
+                              )}
+                            </View>
+                          );
+                        })}
+
+                        {sellerReviews.length > 3 && (
+                          <TouchableOpacity
+                            style={styles.detailReviewsToggleBtn}
+                            onPress={() => {
+                              triggerHaptic();
+                              setShowAllReviews((prev) => !prev);
+                            }}
+                            activeOpacity={0.75}
+                          >
+                            <Text style={styles.detailReviewsToggleText}>
+                              {showAllReviews
+                                ? 'Show fewer reviews'
+                                : `Show all ${sellerReviews.length} reviews`}
+                            </Text>
+                            <Ionicons
+                              name={showAllReviews ? 'chevron-up' : 'chevron-down'}
+                              size={14}
+                              color={colors.textPrimary}
+                              style={{ marginLeft: 4 }}
+                            />
+                          </TouchableOpacity>
+                        )}
+                      </View>
+                    );
+                  })()}
+
+                  {/* MORE FROM THIS SELLER (Keeps buyers shopping if sold or comparing) */}
+                  {(() => {
+                    const sellerOtherListings = allListings
+                      .filter(
+                        (item) =>
+                          item &&
+                          String(item.id) !== String(activeDetailListing.id) &&
+                          String(item.seller_id || item.sellers?.id) === String(seller.id || activeDetailListing.seller_id) &&
+                          item.status !== 'sold'
+                      )
+                      .slice(0, 6);
+
+                    if (sellerOtherListings.length === 0) return null;
+
+                    return (
+                      <View style={{ marginTop: 22 }}>
+                        <View
+                          style={{
+                            flexDirection: 'row',
+                            alignItems: 'center',
+                            justifyContent: 'space-between',
+                            marginBottom: 12,
+                          }}
+                        >
+                          <Text style={{ fontSize: 15, fontWeight: '800', color: colors.textPrimary }}>
+                            More from {seller.full_name || 'this seller'}
+                          </Text>
+                          <TouchableOpacity
+                            onPress={() => {
+                              triggerHaptic();
+                              setInlineSellerProfile(seller);
+                            }}
+                            activeOpacity={0.75}
+                          >
+                            <Text style={{ fontSize: 12.5, fontWeight: '700', color: colors.textSecondary }}>
+                              See all
+                            </Text>
+                          </TouchableOpacity>
+                        </View>
+
+                        <ScrollView
+                          horizontal
+                          showsHorizontalScrollIndicator={false}
+                          contentContainerStyle={{ gap: 10, paddingRight: 8 }}
+                        >
+                          {sellerOtherListings.map((rel) => {
+                            const thumb =
+                              Array.isArray(rel.images) && rel.images[0]
+                                ? rel.images[0]
+                                : rel.image_url ||
+                                  'https://eoifowuzoskxbsjejqek.supabase.co/storage/v1/object/public/NIA-ASSETS/listing_images/listing-photos/1794419974080-55gg3.webp';
+                            return (
+                              <TouchableOpacity
+                                key={rel.id}
+                                style={{
+                                  width: 142,
+                                  borderRadius: 14,
+                                  backgroundColor: colors.cardBg,
+                                  borderWidth: 1,
+                                  borderColor: colors.border,
+                                  overflow: 'hidden',
+                                }}
+                                onPress={() => {
+                                  triggerHaptic();
+                                  setStackedDetailListing(rel);
+                                }}
+                                activeOpacity={0.85}
+                              >
+                                <Image
+                                  source={{ uri: thumb }}
+                                  style={{ width: '100%', height: 112 }}
+                                  contentFit="cover"
+                                />
+                                <View style={{ padding: 8 }}>
+                                  <Text
+                                    style={{ fontSize: 12.5, fontWeight: '700', color: colors.textPrimary }}
+                                    numberOfLines={1}
+                                  >
+                                    {rel.title || 'Item'}
+                                  </Text>
+                                  <Text
+                                    style={{ fontSize: 12, fontWeight: '800', color: colors.textSecondary, marginTop: 2 }}
+                                    numberOfLines={1}
+                                  >
+                                    {formatTzs(rel.price_tzs || rel.price)}
+                                  </Text>
+                                </View>
+                              </TouchableOpacity>
+                            );
+                          })}
+                        </ScrollView>
+                      </View>
+                    );
+                  })()}
+                </View>
+              </ScrollView>
+
+              {/* 8. STICKY BOTTOM ACTION BAR */}
+              <View style={[styles.detailBottomBar, { paddingBottom: Math.max(insets.bottom, 16) }]}>
+                {isMyPost ? (
+                  <View style={styles.detailBottomActionsRow}>
+                    {/* Left: Primary Boost Button (Inverted with strip when already Boosted) */}
+                    <TouchableOpacity
+                      style={[
+                        styles.detailPrimaryActionBtn,
+                        isListingBoostActive(activeDetailListing) && {
+                          backgroundColor: colors.secondaryBg,
+                          borderWidth: 2,
+                          borderColor: colors.outlineStroke,
+                          shadowOpacity: 0,
+                          elevation: 0,
+                        },
+                      ]}
+                      onPress={() => {
+                        const targetListing = activeDetailListing;
+                        if (onConfirmBoost) {
+                          setShowInlineBoost(true);
+                        } else {
+                          onClose();
+                          onBoostPress?.(targetListing);
+                        }
+                      }}
+                      activeOpacity={0.85}
+                    >
+                      <Ionicons
+                        name="flash"
+                        size={16}
+                        color={isListingBoostActive(activeDetailListing) ? colors.secondaryText : colors.primaryText}
+                        style={{ marginRight: 6 }}
+                      />
+                      <Text
+                        style={[
+                          styles.detailPrimaryActionText,
+                          isListingBoostActive(activeDetailListing) && { color: colors.secondaryText },
+                        ]}
+                      >
+                        {isListingBoostActive(activeDetailListing) ? 'Boosted' : 'Boost'}
+                      </Text>
+                    </TouchableOpacity>
+
+                    {/* Middle/Right (Next to 3 dots): Edit Ad Button */}
+                    <TouchableOpacity
+                      style={styles.detailSecondaryActionBtn}
+                      onPress={() => {
+                        const targetListing = activeDetailListing;
+                        if (onSaveEdit) {
+                          setShowInlineEdit(true);
+                        } else {
+                          onClose();
+                          onEditPress?.(targetListing);
+                        }
+                      }}
+                      activeOpacity={0.85}
+                    >
+                      <Ionicons name="create-outline" size={17} color={colors.secondaryText} style={{ marginRight: 6 }} />
+                      <Text style={styles.detailSecondaryActionText}>Edit Ad</Text>
+                    </TouchableOpacity>
+
+                    {/* Third Circular Button: Three Vertical Dots (Share / Add to Story) */}
+                    <TouchableOpacity
+                      style={styles.detailMoreCircleBtn}
+                      onPress={() => {
+                        triggerHaptic();
+                        setCopiedLink(false);
+                        setShowMoreSheet(true);
+                      }}
+                      activeOpacity={0.8}
+                      accessibilityLabel="More options"
+                    >
+                      <Ionicons name="ellipsis-vertical" size={19} color={colors.secondaryText} />
+                    </TouchableOpacity>
+                  </View>
+                ) : effectiveStatus === 'sold' ? (
+                  <View style={styles.detailBottomActionsRow}>
+                    <TouchableOpacity
+                      style={[
+                        styles.detailCallActionBtn,
+                        { backgroundColor: colors.surfaceElevated, borderWidth: 1, borderColor: colors.border },
+                      ]}
+                      onPress={() => {
+                        triggerHaptic();
+                        setInlineSellerProfile(seller);
+                      }}
+                      activeOpacity={0.85}
+                    >
+                      <Ionicons name="storefront-outline" size={16} color={colors.textPrimary} style={{ marginRight: 8 }} />
+                      <Text style={[styles.detailCallActionText, { color: colors.textPrimary }]}>
+                        Item Sold · View Seller&apos;s Shop
+                      </Text>
+                    </TouchableOpacity>
+                  </View>
+                ) : (
+                  <View style={styles.detailBottomActionsRow}>
+                    {/* Left: Call Button */}
+                    <TouchableOpacity
+                      style={styles.detailCallActionBtn}
+                      onPress={handleDetailCall}
+                      activeOpacity={0.85}
+                    >
+                      <Ionicons name="call" size={16} color={colors.primaryText} style={{ marginRight: 8 }} />
+                      <Text style={styles.detailCallActionText}>Call</Text>
+                    </TouchableOpacity>
+
+                    {/* Right: Order Button */}
+                    <TouchableOpacity
+                      style={styles.detailOrderActionBtn}
+                      onPress={handleOpenOrderModal}
+                      activeOpacity={0.85}
+                    >
+                      <Ionicons name="bag-handle-outline" size={17} color={colors.secondaryText} style={{ marginRight: 8 }} />
+                      <Text style={styles.detailOrderActionText}>Order</Text>
+                    </TouchableOpacity>
+                  </View>
+                )}
+              </View>
+
+              {/* DEDICATED FULL-SCREEN REPORT MODAL */}
+              <Modal
+                visible={showReportModal}
+                animationType="slide"
+                presentationStyle="fullScreen"
+                onRequestClose={handleCloseReportModal}
+              >
+                <View style={styles.reportPageContainer}>
+                  <StatusBar style={colors.statusBar} />
+
+                  {/* Top Navigation Bar with Back Chevron */}
+                  <View
+                    style={[
+                      styles.reportPageHeader,
+                      { paddingTop: Math.max(insets.top, Platform.OS === 'android' ? 36 : 48) },
+                    ]}
+                  >
+                    <TouchableOpacity
+                      style={styles.reportPageBackBtn}
+                      onPress={handleCloseReportModal}
+                      activeOpacity={0.7}
+                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                      disabled={isSubmittingReport}
+                    >
+                      <Ionicons name="arrow-back" size={24} color={colors.textPrimary} />
+                    </TouchableOpacity>
+                    <Text style={styles.reportPageTitle}>Report a Product</Text>
+                    <View style={{ width: 40 }} />
+                  </View>
+
+                  <KeyboardAvoidingView
+                    behavior="padding"
+                    style={{ flex: 1 }}
+                  >
+                    <ScrollView
+                      style={{ flex: 1 }}
+                      showsVerticalScrollIndicator={false}
+                      keyboardShouldPersistTaps="handled"
+                      contentContainerStyle={[
+                        styles.reportPageScroll,
+                        { paddingBottom: Math.max(insets.bottom, 24) + 20 },
+                      ]}
+                    >
+                        {/* Subtext */}
+                        <Text style={styles.reportSubTitle}>
+                          Select a reason to report this Product
+                        </Text>
+
+                        {/* Product Preview Card */}
+                        <View style={styles.reportListingPreview}>
+                          <Image
+                            source={{
+                              uri:
+                                Array.isArray(activeDetailListing.images) && activeDetailListing.images[0]
+                                  ? activeDetailListing.images[0]
+                                  : activeDetailListing.image_url ||
+                                    'https://eoifowuzoskxbsjejqek.supabase.co/storage/v1/object/public/NIA-ASSETS/listing_images/listing-photos/1794419974080-55gg3.webp',
+                            }}
+                            style={styles.reportListingThumb}
+                            contentFit="cover"
+                          />
+                          <View style={styles.reportListingInfo}>
+                            <Text style={styles.reportListingTitle} numberOfLines={1}>
+                              {activeDetailListing.title || 'Product Item'}
+                            </Text>
+                            <Text style={styles.reportListingPrice}>
+                              {formatTzs(activeDetailListing.price_tzs || activeDetailListing.price)}
+                            </Text>
+                            <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 1 }}>
+                              <Text style={styles.reportListingSeller} numberOfLines={1}>
+                                Seller: {seller.full_name || 'Nia Seller'}
+                              </Text>
+                              {Boolean(seller.is_verified) && (
+                                <Image
+                                  source={require('../../assets/black-badge.png')}
+                                  style={[styles.detailVerifiedBadge, { width: 14, height: 14, marginLeft: 4 }]}
+                                  contentFit="contain"
+                                  tintColor={colors.logoTint}
+                                />
+                              )}
+                            </View>
+                          </View>
+                        </View>
+
+                        {/* Reason Selector */}
+                        <Text style={styles.reportSectionLabel}>WHAT IS THE ISSUE?</Text>
+                        <View style={styles.reportReasonsList}>
+                          {REPORT_REASONS.map((reason) => {
+                            const isSelected = selectedReportReason === reason.label;
+                            return (
+                              <TouchableOpacity
+                                key={reason.id}
+                                style={[
+                                  styles.reportReasonItem,
+                                  isSelected && styles.reportReasonItemSelected,
+                                ]}
+                                onPress={() => {
+                                  triggerHaptic();
+                                  setSelectedReportReason(reason.label);
+                                }}
+                                activeOpacity={0.75}
+                              >
+                                <View style={styles.reportReasonLeft}>
+                                  <Ionicons
+                                    name={reason.icon as any}
+                                    size={18}
+                                    color={isSelected ? '#DC2626' : '#64748B'}
+                                    style={{ marginRight: 10 }}
+                                  />
+                                  <Text
+                                    style={[
+                                      styles.reportReasonLabel,
+                                      isSelected && styles.reportReasonLabelSelected,
+                                    ]}
+                                  >
+                                    {reason.label}
+                                  </Text>
+                                </View>
+                                <View
+                                  style={[
+                                    styles.reportRadioCircle,
+                                    isSelected && styles.reportRadioCircleSelected,
+                                  ]}
+                                >
+                                  {isSelected && <View style={styles.reportRadioDot} />}
+                                </View>
+                              </TouchableOpacity>
+                            );
+                          })}
+                        </View>
+
+                        {/* Additional Context Note */}
+                        <Text style={styles.reportSectionLabel}>ADDITIONAL DETAILS (OPTIONAL)</Text>
+                        <TextInput
+                          style={styles.reportTextInput}
+                          placeholder="Explain the problem or provide context to help us review..."
+                          placeholderTextColor="#94A3B8"
+                          value={reportDetails}
+                          onChangeText={setReportDetails}
+                          multiline
+                          numberOfLines={3}
+                          maxLength={300}
+                        />
+                        <Text style={styles.reportCharCount}>{reportDetails.length}/300</Text>
+
+                        {/* Actions */}
+                        <View style={styles.reportActionsRow}>
+                          <TouchableOpacity
+                            style={styles.reportCancelButton}
+                            onPress={handleCloseReportModal}
+                            activeOpacity={0.8}
+                            disabled={isSubmittingReport}
+                          >
+                            <Text style={styles.reportCancelButtonText}>Cancel</Text>
+                          </TouchableOpacity>
+
+                          <TouchableOpacity
+                            style={[
+                              styles.reportSubmitButton,
+                              (!selectedReportReason || isSubmittingReport) && styles.reportSubmitButtonDisabled,
+                            ]}
+                            onPress={handleSubmitReport}
+                            disabled={!selectedReportReason || isSubmittingReport}
+                            activeOpacity={0.88}
+                          >
+                            {isSubmittingReport ? (
+                              <ActivityIndicator color="#FFFFFF" size="small" />
+                            ) : (
+                              <Text style={styles.reportSubmitButtonText}>Submit</Text>
+                            )}
+                          </TouchableOpacity>
+                        </View>
+                      </ScrollView>
+                  </KeyboardAvoidingView>
+                </View>
+              </Modal>
+
+              {/* DEDICATED FULL-SCREEN REVIEW MODAL */}
+              <Modal
+                visible={showRatingModal}
+                animationType="slide"
+                presentationStyle="fullScreen"
+                onRequestClose={handleCloseRatingModal}
+              >
+                <View style={styles.ratingPageContainer}>
+                  <StatusBar style={colors.statusBar} />
+
+                  {/* Top Navigation Bar with Back Chevron */}
+                  <View
+                    style={[
+                      styles.ratingPageHeader,
+                      { paddingTop: Math.max(insets.top, Platform.OS === 'android' ? 36 : 48) },
+                    ]}
+                  >
+                    <TouchableOpacity
+                      style={styles.ratingPageBackBtn}
+                      onPress={handleCloseRatingModal}
+                      activeOpacity={0.7}
+                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                      disabled={isSubmittingRating}
+                    >
+                      <Ionicons name="arrow-back" size={24} color={colors.textPrimary} />
+                    </TouchableOpacity>
+                    <Text style={styles.ratingPageTitle}>Review a Product</Text>
+                    <View style={{ width: 40 }} />
+                  </View>
+
+                  <KeyboardAvoidingView
+                    behavior="padding"
+                    style={{ flex: 1 }}
+                  >
+                    <ScrollView
+                      style={{ flex: 1 }}
+                      showsVerticalScrollIndicator={false}
+                      keyboardShouldPersistTaps="handled"
+                      contentContainerStyle={[
+                        styles.ratingPageScroll,
+                        { paddingBottom: Math.max(insets.bottom, 24) + 20 },
+                      ]}
+                    >
+                        {/* Subtitle */}
+                        <Text style={styles.ratingSubTitle}>
+                          Share your feedback on {seller.full_name || 'this seller'}
+                        </Text>
+
+                        {/* Product & Seller Preview Card */}
+                        <View style={styles.reportListingPreview}>
+                          <Image
+                            source={{
+                              uri:
+                                Array.isArray(activeDetailListing.images) && activeDetailListing.images[0]
+                                  ? activeDetailListing.images[0]
+                                  : activeDetailListing.image_url ||
+                                    'https://eoifowuzoskxbsjejqek.supabase.co/storage/v1/object/public/NIA-ASSETS/listing_images/listing-photos/1794419974080-55gg3.webp',
+                            }}
+                            style={styles.reportListingThumb}
+                            contentFit="cover"
+                          />
+                          <View style={styles.reportListingInfo}>
+                            <Text style={styles.reportListingTitle} numberOfLines={1}>
+                              {activeDetailListing.title || 'Product Item'}
+                            </Text>
+                            <Text style={styles.reportListingPrice}>
+                              {formatTzs(activeDetailListing.price_tzs || activeDetailListing.price)}
+                            </Text>
+                            <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 1 }}>
+                              <Text style={styles.reportListingSeller} numberOfLines={1}>
+                                Seller: {seller.full_name || 'Nia Seller'}
+                              </Text>
+                              {Boolean(seller.is_verified) && (
+                                <Image
+                                  source={require('../../assets/black-badge.png')}
+                                  style={[styles.detailVerifiedBadge, { width: 14, height: 14, marginLeft: 4 }]}
+                                  contentFit="contain"
+                                  tintColor={colors.logoTint}
+                                />
+                              )}
+                            </View>
+                          </View>
+                          <View style={[styles.ratingScorePill, { marginLeft: 8 }]}>
+                            <Ionicons name="star" size={13} color="#EAB308" style={{ marginRight: 3 }} />
+                            <Text style={styles.ratingScorePillText}>
+                              {seller.rating_score ? Number(seller.rating_score).toFixed(1) : '0.0'}
+                            </Text>
+                          </View>
+                        </View>
+
+                        {/* Star Rating Section */}
+                        <View style={styles.ratingStarsContainer}>
+                          <Text style={styles.ratingStarsTitle}>HOW WAS YOUR EXPERIENCE?</Text>
+                          <View style={styles.ratingStarsRow}>
+                            {[1, 2, 3, 4, 5].map((starVal) => {
+                              const isFilled = selectedRating > 0 && starVal <= selectedRating;
+                              return (
+                                <TouchableOpacity
+                                  key={starVal}
+                                  onPress={() => {
+                                    triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+                                    setSelectedRating(starVal);
+                                  }}
+                                  activeOpacity={0.7}
+                                  style={styles.ratingStarTouch}
+                                >
+                                  <Ionicons
+                                    name={isFilled ? 'star' : 'star-outline'}
+                                    size={38}
+                                    color={isFilled ? '#EAB308' : '#CBD5E1'}
+                                  />
+                                </TouchableOpacity>
+                              );
+                            })}
+                          </View>
+                          <Text style={styles.ratingQualityLabel}>
+                            {selectedRating > 0 ? (RATING_LABELS[selectedRating] || '') : 'Tap a star to rate'}
+                          </Text>
+                        </View>
+
+                        {/* Quick Experience Tags */}
+                        <Text style={styles.ratingSectionLabel}>HIGHLIGHTS (SELECT ALL THAT APPLY)</Text>
+                        <View style={styles.ratingTagsWrap}>
+                          {RATING_TAG_OPTIONS.map((tag) => {
+                            const isSelected = selectedRatingTags.includes(tag);
+                            return (
+                              <TouchableOpacity
+                                key={tag}
+                                onPress={() => handleToggleRatingTag(tag)}
+                                style={[
+                                  styles.ratingTagPill,
+                                  isSelected && styles.ratingTagPillSelected,
+                                ]}
+                                activeOpacity={0.75}
+                              >
+                                <Text
+                                  style={[
+                                    styles.ratingTagText,
+                                    isSelected && styles.ratingTagTextSelected,
+                                  ]}
+                                >
+                                  {tag}
+                                </Text>
+                              </TouchableOpacity>
+                            );
+                          })}
+                        </View>
+
+                        {/* Written Review Input */}
+                        <Text style={styles.ratingSectionLabel}>WRITE A REVIEW (OPTIONAL)</Text>
+                        <TextInput
+                          style={styles.ratingTextInput}
+                          placeholder="Tell other buyers about product condition, communication, delivery..."
+                          placeholderTextColor="#94A3B8"
+                          value={ratingReview}
+                          onChangeText={setRatingReview}
+                          multiline
+                          numberOfLines={3}
+                          maxLength={300}
+                        />
+                        <Text style={styles.ratingCharCount}>{ratingReview.length}/300</Text>
+
+                        {/* Action Buttons */}
+                        <View style={styles.ratingActionsRow}>
+                          <TouchableOpacity
+                            style={styles.ratingCancelButton}
+                            onPress={handleCloseRatingModal}
+                            activeOpacity={0.8}
+                            disabled={isSubmittingRating}
+                          >
+                            <Text style={styles.ratingCancelButtonText}>Cancel</Text>
+                          </TouchableOpacity>
+
+                          <TouchableOpacity
+                            style={[
+                              styles.ratingSubmitButton,
+                              (!selectedRating || selectedRating === 0 || isSubmittingRating) && styles.ratingSubmitButtonDisabled,
+                            ]}
+                            onPress={handleSubmitRating}
+                            disabled={!selectedRating || selectedRating === 0 || isSubmittingRating}
+                            activeOpacity={0.88}
+                          >
+                            {isSubmittingRating ? (
+                              <ActivityIndicator color="#FFFFFF" size="small" />
+                            ) : (
+                              <Text style={styles.ratingSubmitButtonText}>Submit</Text>
+                            )}
+                          </TouchableOpacity>
+                        </View>
+                      </ScrollView>
+                  </KeyboardAvoidingView>
+                </View>
+              </Modal>
+
+              {/* DEDICATED FULL-SCREEN ORDER MODAL */}
+              <Modal
+                visible={showOrderModal}
+                animationType="slide"
+                presentationStyle="fullScreen"
+                onRequestClose={handleCloseOrderModal}
+              >
+                <View style={styles.orderPageContainer}>
+                  <StatusBar style={colors.statusBar} />
+
+                  {/* Top Navigation Bar with Back Chevron */}
+                  <View
+                    style={[
+                      styles.orderPageHeader,
+                      { paddingTop: Math.max(insets.top, Platform.OS === 'android' ? 36 : 48) },
+                    ]}
+                  >
+                    <TouchableOpacity
+                      style={styles.orderPageBackBtn}
+                      onPress={handleCloseOrderModal}
+                      activeOpacity={0.7}
+                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                      disabled={isSubmittingOrder}
+                    >
+                      <Ionicons name="arrow-back" size={24} color={colors.textPrimary} />
+                    </TouchableOpacity>
+                    <Text style={styles.orderPageTitle}>Place an Order</Text>
+                    <View style={{ width: 40 }} />
+                  </View>
+
+                  <KeyboardAvoidingView
+                    behavior="padding"
+                    style={{ flex: 1 }}
+                  >
+                    <ScrollView
+                      style={{ flex: 1 }}
+                      showsVerticalScrollIndicator={false}
+                      keyboardShouldPersistTaps="handled"
+                      contentContainerStyle={[
+                        styles.orderPageScroll,
+                        { paddingBottom: Math.max(insets.bottom, 24) + 20 },
+                      ]}
+                    >
+                        {/* Subtitle */}
+                        <Text style={styles.orderSubTitle}>
+                          Send a direct purchase order to {seller.full_name || 'this seller'}.
+                        </Text>
+
+                        {/* Product & Seller Preview Card */}
+                        <View style={styles.reportListingPreview}>
+                          <Image
+                            source={{
+                              uri:
+                                Array.isArray(activeDetailListing.images) && activeDetailListing.images[0]
+                                  ? activeDetailListing.images[0]
+                                  : activeDetailListing.image_url ||
+                                    'https://eoifowuzoskxbsjejqek.supabase.co/storage/v1/object/public/NIA-ASSETS/listing_images/listing-photos/1794419974080-55gg3.webp',
+                            }}
+                            style={styles.reportListingThumb}
+                            contentFit="cover"
+                          />
+                          <View style={styles.reportListingInfo}>
+                            <Text style={styles.reportListingTitle} numberOfLines={1}>
+                              {activeDetailListing.title || 'Product Item'}
+                            </Text>
+                            <Text style={styles.reportListingPrice}>
+                              {formatTzs(activeDetailListing.price_tzs || activeDetailListing.price)}
+                            </Text>
+                            <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 1 }}>
+                              <Text style={styles.reportListingSeller} numberOfLines={1}>
+                                Seller: {seller.full_name || 'Nia Seller'}
+                              </Text>
+                              {Boolean(seller.is_verified) && (
+                                <Image
+                                  source={require('../../assets/black-badge.png')}
+                                  style={[styles.detailVerifiedBadge, { width: 14, height: 14, marginLeft: 4 }]}
+                                  contentFit="contain"
+                                  tintColor={colors.logoTint}
+                                />
+                              )}
+                            </View>
+                          </View>
+                        </View>
+
+                        {/* Buyer Information Section */}
+                        <Text style={styles.orderSectionLabel}>YOUR CONTACT & DELIVERY INFO</Text>
+
+                        {/* Full Name */}
+                        <Text style={styles.orderFieldLabel}>Full Name</Text>
+                        <TextInput
+                          style={styles.orderTextInput}
+                          placeholder="e.g. Juma Hamisi"
+                          placeholderTextColor="#94A3B8"
+                          value={orderBuyerName}
+                          onChangeText={setOrderBuyerName}
+                          autoCapitalize="words"
+                        />
+
+                        {/* Phone Number */}
+                        <Text style={styles.orderFieldLabel}>
+                          Phone Number <Text style={{ color: '#DC2626' }}>*</Text>
+                        </Text>
+                        <TextInput
+                          style={styles.orderTextInput}
+                          placeholder="e.g. 0712 345 678"
+                          placeholderTextColor="#94A3B8"
+                          value={orderBuyerPhone}
+                          onChangeText={setOrderBuyerPhone}
+                          keyboardType="phone-pad"
+                        />
+
+                        {/* Delivery Location / Address */}
+                        <Text style={styles.orderFieldLabel}>Delivery Location / Address</Text>
+                        <TextInput
+                          style={styles.orderTextInput}
+                          placeholder="e.g. Kariakoo, Msimbazi Street"
+                          placeholderTextColor="#94A3B8"
+                          value={orderLocation}
+                          onChangeText={setOrderLocation}
+                        />
+
+                        {/* Notes / Special Instructions */}
+                        <Text style={styles.orderFieldLabel}>Special Instructions / Notes (Optional)</Text>
+                        <TextInput
+                          style={[styles.orderTextInput, { minHeight: 74, textAlignVertical: 'top' }]}
+                          placeholder="e.g. Deliver before 4 PM, call when arriving..."
+                          placeholderTextColor="#94A3B8"
+                          value={orderNotes}
+                          onChangeText={setOrderNotes}
+                          multiline
+                          numberOfLines={3}
+                          maxLength={300}
+                        />
+                        <Text style={styles.orderCharCount}>{orderNotes.length}/300</Text>
+
+                        {/* Action Buttons */}
+                        <View style={styles.orderActionsRow}>
+                          <TouchableOpacity
+                            style={styles.orderCancelButton}
+                            onPress={handleCloseOrderModal}
+                            activeOpacity={0.8}
+                            disabled={isSubmittingOrder}
+                          >
+                            <Text style={styles.orderCancelButtonText}>Cancel</Text>
+                          </TouchableOpacity>
+
+                          <TouchableOpacity
+                            style={[
+                              styles.orderSubmitButton,
+                              (!orderBuyerPhone.trim() || isSubmittingOrder) && styles.orderSubmitButtonDisabled,
+                            ]}
+                            onPress={handleSubmitOrder}
+                            disabled={!orderBuyerPhone.trim() || isSubmittingOrder}
+                            activeOpacity={0.88}
+                          >
+                            {isSubmittingOrder ? (
+                              <ActivityIndicator color="#FFFFFF" size="small" />
+                            ) : (
+                              <Text style={styles.orderSubmitButtonText}>Submit Order</Text>
+                            )}
+                          </TouchableOpacity>
+                        </View>
+                      </ScrollView>
+                  </KeyboardAvoidingView>
+                </View>
+              </Modal>
+
+              {/* IN-FLOW OVERLAYS: Edit Ad & Boost Ad open directly on top of Listing Details */}
+              {showInlineEdit && onSaveEdit && (
+                <EditListingModal
+                  inline={true}
+                  visible={showInlineEdit}
+                  listing={activeDetailListing}
+                  onClose={() => setShowInlineEdit(false)}
+                  isSaving={isSavingEdit}
+                  onSave={(payload) => onSaveEdit(activeDetailListing, payload)}
+                  onDelete={
+                    onDeleteListing
+                      ? (target) => {
+                          setShowInlineEdit(false);
+                          onDeleteListing(target);
+                          onClose();
+                        }
+                      : undefined
+                  }
+                />
+              )}
+
+              {showInlineBoost && onConfirmBoost && (
+                <BoostListingModal
+                  inline={true}
+                  visible={showInlineBoost}
+                  listing={activeDetailListing}
+                  sellerId={currentSeller?.id}
+                  coinsBalance={coinsBalance}
+                  walletCurrency={walletCurrency}
+                  isBoosting={isBoosting}
+                  onClose={() => setShowInlineBoost(false)}
+                  onConfirmBoost={(plan) => onConfirmBoost(activeDetailListing, plan)}
+                  onRefreshWallet={onRefreshWallet}
+                  formatTzs={formatTzs}
+                />
+              )}
+
+              {/* MORE ACTIONS POPUP SHEET (Add to Story, Copy Link, Download + Owner Availability & Delete) */}
+              {(() => {
+                const listingThumb =
+                  activeDetailListing.thumbnail_url ||
+                  (Array.isArray(activeDetailListing.images) && activeDetailListing.images[0]
+                    ? activeDetailListing.images[0]
+                    : activeDetailListing.image_url ||
+                      'https://eoifowuzoskxbsjejqek.supabase.co/storage/v1/object/public/NIA-ASSETS/listing_images/listing-photos/1794419974080-55gg3.webp');
+                const listingUrl = `https://nia.co.tz/p/${activeDetailListing.id}`;
+
+                const handleQuickAvailabilityChange = async (nextStatus: 'active' | 'sold') => {
+                  if (isUpdatingStatus || effectiveStatus === nextStatus) return;
+                  triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+                  setIsUpdatingStatus(true);
+                  setLocalStatusOverride(nextStatus);
+                  try {
+                    if (onChangeStatus) {
+                      const ok = await onChangeStatus(activeDetailListing, nextStatus);
+                      if (ok === false) {
+                        setLocalStatusOverride(null);
+                      }
+                    } else {
+                      const { error } = await supabase
+                        .from('listings')
+                        .update({ status: nextStatus, updated_at: new Date().toISOString() })
+                        .eq('id', activeDetailListing.id);
+                      if (error) throw error;
+                    }
+                  } catch (err: any) {
+                    setLocalStatusOverride(null);
+                    Alert.alert('Update Failed', err?.message || 'Could not update listing availability.');
+                  } finally {
+                    setIsUpdatingStatus(false);
+                  }
+                };
+
+                const handleConfirmDeletePost = async () => {
+                  if (isDeletingPost) return;
+                  triggerHaptic(Haptics.ImpactFeedbackStyle.Heavy);
+                  setIsDeletingPost(true);
+                  try {
+                    if (onDeleteListing) {
+                      await onDeleteListing(activeDetailListing);
+                    } else {
+                      const { error } = await supabase
+                        .from('listings')
+                        .delete()
+                        .eq('id', activeDetailListing.id);
+                      if (error) throw error;
+                    }
+                    setShowDeletePostConfirm(false);
+                    setShowMoreSheet(false);
+                    onClose();
+                  } catch (err: any) {
+                    Alert.alert('Delete Failed', err?.message || 'Could not delete this post.');
+                  } finally {
+                    setIsDeletingPost(false);
+                  }
+                };
+
+                const handleCopyListingLink = async () => {
+                  triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+                  try {
+                    await Clipboard.setStringAsync(listingUrl);
+                    setCopiedLink(true);
+                    setTimeout(() => setCopiedLink(false), 2200);
+                  } catch {}
+                };
+
+                const handleDownloadListingImage = async () => {
+                  if (isDownloadingImage) return;
+                  triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+                  setIsDownloadingImage(true);
+                  try {
+                    const { status } = await MediaLibrary.requestPermissionsAsync();
+                    if (status !== 'granted') {
+                      Alert.alert(
+                        'Permission Required',
+                        'Please allow photo library access to save listing images.'
+                      );
+                      return;
+                    }
+                    const manipulated = await ImageManipulator.manipulateAsync(
+                      listingThumb,
+                      [],
+                      { compress: 0.95, format: ImageManipulator.SaveFormat.JPEG }
+                    );
+                    await MediaLibrary.saveToLibraryAsync(manipulated.uri);
+                    triggerHaptic(Haptics.ImpactFeedbackStyle.Heavy);
+                    setDownloadedImage(true);
+                    setTimeout(() => setDownloadedImage(false), 2400);
+                  } catch {
+                    Alert.alert('Download Failed', 'Could not save the image. Please try again.');
+                  } finally {
+                    setIsDownloadingImage(false);
+                  }
+                };
+
+                return (
+                  <>
+                    {showMoreSheet && (
+                      <View style={styles.moreSheetInlineRoot}>
+                        <TouchableWithoutFeedback onPress={() => setShowMoreSheet(false)}>
+                          <View style={styles.moreSheetBackdrop}>
+                            <TouchableWithoutFeedback>
+                              <View
+                                style={[
+                                  styles.moreSheetCard,
+                                  { paddingBottom: Math.max(insets.bottom, 22) + 6 },
+                                ]}
+                              >
+                                {/* Drag Handle */}
+                                <View style={styles.moreSheetHandle} />
+
+                                {/* Compact Product Header Strip */}
+                                <View style={styles.moreSheetProductRow}>
+                                  <Image
+                                    source={{ uri: listingThumb }}
+                                    style={styles.moreSheetThumb}
+                                    contentFit="cover"
+                                  />
+                                  <View style={{ flex: 1, marginLeft: 12 }}>
+                                    <Text style={styles.moreSheetProductTitle} numberOfLines={1}>
+                                      {activeDetailListing.title || 'Listing'}
+                                    </Text>
+                                    <Text style={styles.moreSheetProductPrice}>
+                                      {formatTzs(activeDetailListing.price_tzs || activeDetailListing.price)}
+                                    </Text>
+                                  </View>
+                                  <TouchableOpacity
+                                    style={styles.moreSheetCloseBtn}
+                                    onPress={() => {
+                                      triggerHaptic();
+                                      setShowMoreSheet(false);
+                                    }}
+                                    activeOpacity={0.7}
+                                  >
+                                    <Ionicons name="close" size={19} color="#64748B" />
+                                  </TouchableOpacity>
+                                </View>
+
+                                {/* Top 3 Circular Actions: Add To Story, Copy Link, Download */}
+                                <View style={styles.moreSheetTopCircularRow}>
+                                  <TouchableOpacity
+                                    style={styles.moreSheetTopCircularItem}
+                                    onPress={() => {
+                                      triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+                                      setShowMoreSheet(false);
+                                      setTimeout(() => setShowInlineAddToStory(true), 120);
+                                    }}
+                                    activeOpacity={0.78}
+                                  >
+                                    <View style={styles.moreSheetTopCirclePrimary}>
+                                      <Ionicons name="add-circle-outline" size={26} color={colors.primaryText} />
+                                    </View>
+                                    <Text style={styles.moreSheetTopCircularLabel}>Add To Story</Text>
+                                  </TouchableOpacity>
+
+                                  <TouchableOpacity
+                                    style={styles.moreSheetTopCircularItem}
+                                    onPress={handleCopyListingLink}
+                                    activeOpacity={0.78}
+                                  >
+                                    <View
+                                      style={[
+                                        styles.moreSheetTopCircleSecondary,
+                                        copiedLink && styles.moreSheetTopCircleActive,
+                                      ]}
+                                    >
+                                      <Ionicons
+                                        name={copiedLink ? 'checkmark' : 'link-outline'}
+                                        size={24}
+                                        color={copiedLink ? colors.primaryText : colors.textPrimary}
+                                      />
+                                    </View>
+                                    <Text style={styles.moreSheetTopCircularLabel}>
+                                      {copiedLink ? 'Copied!' : 'Copy Link'}
+                                    </Text>
+                                  </TouchableOpacity>
+
+                                  <TouchableOpacity
+                                    style={styles.moreSheetTopCircularItem}
+                                    onPress={handleDownloadListingImage}
+                                    activeOpacity={0.78}
+                                    disabled={isDownloadingImage}
+                                  >
+                                    <View
+                                      style={[
+                                        styles.moreSheetTopCircleSecondary,
+                                        downloadedImage && styles.moreSheetTopCircleActive,
+                                      ]}
+                                    >
+                                      {isDownloadingImage ? (
+                                        <ActivityIndicator size="small" color={colors.textPrimary} />
+                                      ) : (
+                                        <Ionicons
+                                          name={downloadedImage ? 'checkmark' : 'download-outline'}
+                                          size={24}
+                                          color={downloadedImage ? colors.primaryText : colors.textPrimary}
+                                        />
+                                      )}
+                                    </View>
+                                    <Text style={styles.moreSheetTopCircularLabel}>
+                                      {downloadedImage ? 'Saved!' : 'Download'}
+                                    </Text>
+                                  </TouchableOpacity>
+                                </View>
+
+                                {isMyPost && (
+                                  <>
+                                    <View style={styles.moreSheetDivider} />
+
+                                    {/* Owner Control: 1-Tap Availability Switch */}
+                                    <View style={styles.moreSheetSectionHeader}>
+                                      <Text style={styles.moreSheetSectionLabel}>Availability</Text>
+                                      {isUpdatingStatus && (
+                                        <ActivityIndicator size="small" color={colors.textMuted} />
+                                      )}
+                                    </View>
+                                    <View style={styles.moreSheetAvailabilityRow}>
+                                      <TouchableOpacity
+                                        style={[
+                                          styles.moreSheetAvailabilityBtn,
+                                          effectiveStatus === 'active' &&
+                                            styles.moreSheetAvailabilityBtnActive,
+                                        ]}
+                                        onPress={() => handleQuickAvailabilityChange('active')}
+                                        disabled={isUpdatingStatus}
+                                        activeOpacity={0.85}
+                                      >
+                                        <Ionicons
+                                          name="checkmark-circle-outline"
+                                          size={17}
+                                          color={
+                                            effectiveStatus === 'active'
+                                              ? colors.primaryText
+                                              : colors.textSecondary
+                                          }
+                                          style={{ marginRight: 6 }}
+                                        />
+                                        <Text
+                                          style={[
+                                            styles.moreSheetAvailabilityText,
+                                            effectiveStatus === 'active' &&
+                                              styles.moreSheetAvailabilityTextActive,
+                                          ]}
+                                        >
+                                          Available
+                                        </Text>
+                                      </TouchableOpacity>
+
+                                      <TouchableOpacity
+                                        style={[
+                                          styles.moreSheetAvailabilityBtn,
+                                          effectiveStatus === 'sold' && styles.moreSheetAvailabilityBtnSold,
+                                        ]}
+                                        onPress={() => handleQuickAvailabilityChange('sold')}
+                                        disabled={isUpdatingStatus}
+                                        activeOpacity={0.85}
+                                      >
+                                        <Ionicons
+                                          name="close-circle-outline"
+                                          size={17}
+                                          color={
+                                            effectiveStatus === 'sold' ? '#FFFFFF' : colors.textSecondary
+                                          }
+                                          style={{ marginRight: 6 }}
+                                        />
+                                        <Text
+                                          style={[
+                                            styles.moreSheetAvailabilityText,
+                                            effectiveStatus === 'sold' && {
+                                              color: '#FFFFFF',
+                                              fontWeight: '800',
+                                            },
+                                          ]}
+                                        >
+                                          Sold
+                                        </Text>
+                                      </TouchableOpacity>
+                                    </View>
+
+                                    {/* Owner Control: Delete Post */}
+                                    <TouchableOpacity
+                                      style={styles.moreSheetDeleteBtn}
+                                      onPress={() => {
+                                        triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+                                        setShowMoreSheet(false);
+                                        setShowDeletePostConfirm(true);
+                                      }}
+                                      activeOpacity={0.82}
+                                    >
+                                      <Ionicons
+                                        name="trash-outline"
+                                        size={18}
+                                        color="#DC2626"
+                                        style={{ marginRight: 8 }}
+                                      />
+                                      <Text style={styles.moreSheetDeleteText}>Delete Post</Text>
+                                    </TouchableOpacity>
+                                  </>
+                                )}
+                              </View>
+                            </TouchableWithoutFeedback>
+                          </View>
+                        </TouchableWithoutFeedback>
+                      </View>
+                    )}
+
+                    <CenteredConfirmDialog
+                      inline={true}
+                      visible={showDeletePostConfirm}
+                      title="Delete this post?"
+                      message="This will permanently remove your listing from the feed and your profile."
+                      iconName="trash-outline"
+                      iconColor="#EF4444"
+                      cancelText="Cancel"
+                      confirmText={isDeletingPost ? 'Deleting...' : 'Delete'}
+                      isDestructive={true}
+                      onCancel={() => {
+                        if (!isDeletingPost) setShowDeletePostConfirm(false);
+                      }}
+                      onConfirm={handleConfirmDeletePost}
+                    />
+
+                    <CenteredSuccessHud
+                      inline={true}
+                      visible={Boolean(successHud)}
+                      title={successHud?.title || ''}
+                      subtitle={successHud?.subtitle}
+                      iconName={successHud?.iconName}
+                      iconColor={successHud?.iconColor}
+                      iconBgColor={successHud?.iconBgColor}
+                      buttonText="Done"
+                      onDismiss={() => setSuccessHud(null)}
+                    />
+
+                    {/* IN-FLOW ADD TO NIA STORY COMPOSER (Full-screen overlay on top of Listing Details) */}
+                    {showInlineAddToStory && (
+                      <CreateStoryModal
+                        inline={true}
+                        visible={showInlineAddToStory}
+                        onClose={() => setShowInlineAddToStory(false)}
+                        currentSeller={currentSeller}
+                        sellerListings={
+                          myListings.length > 0 ? myListings : [activeDetailListing]
+                        }
+                        initialMediaUri={listingThumb}
+                        initialLinkedListing={activeDetailListing}
+                        repostMode={true}
+                        onPublishStory={(story) => {
+                          onPublishStory?.(story);
+                          setShowInlineAddToStory(false);
+                        }}
+                      />
+                    )}
+
+                    {/* IN-FLOW STACKED SELLER PROFILE (Opens smoothly ON TOP of Listing Details — zero cut-off) */}
+                    {inlineSellerProfile && (
+                      <PublicProfileModal
+                        inline={true}
+                        visible={!!inlineSellerProfile}
+                        onClose={() => setInlineSellerProfile(null)}
+                        seller={inlineSellerProfile}
+                        currentSeller={currentSeller}
+                        allListings={allListings}
+                        sellerListings={
+                          allListings.length > 0
+                            ? allListings.filter(
+                                (item) =>
+                                  (item.seller_id || item.sellers?.id) === inlineSellerProfile.id
+                              )
+                            : [activeDetailListing]
+                        }
+                        isFollowing={followedSellerIds.includes(inlineSellerProfile.id)}
+                        followedSellerIds={followedSellerIds}
+                        onToggleFollow={(sid, sname) => onToggleFollow?.(sid, sname)}
+                        onOpenListingDetail={(nextItem) => {
+                          setStackedDetailListing(nextItem);
+                        }}
+                        onSelectSeller={(nextSeller) => {
+                          setInlineSellerProfile(nextSeller);
+                        }}
+                        onSellerBlocked={() => {
+                          setInlineSellerProfile(null);
+                          onClose();
+                        }}
+                      />
+                    )}
+
+                    {/* IN-FLOW STACKED LISTING DETAIL (When tapping another product inside the Seller Profile) */}
+                    {stackedDetailListing && (
+                      <ListingDetailModal
+                        inline={true}
+                        visible={!!stackedDetailListing}
+                        listing={stackedDetailListing}
+                        onClose={() => setStackedDetailListing(null)}
+                        currentSeller={currentSeller}
+                        isListingBoostActive={isListingBoostActive}
+                        savedListingIds={savedListingIds}
+                        onToggleSave={onToggleSave}
+                        followedSellerIds={followedSellerIds}
+                        onToggleFollow={onToggleFollow}
+                        coinsBalance={coinsBalance}
+                        isSavingEdit={isSavingEdit}
+                        isBoosting={isBoosting}
+                        onSaveEdit={onSaveEdit}
+                        onDeleteListing={onDeleteListing}
+                        onChangeStatus={onChangeStatus}
+                        onConfirmBoost={onConfirmBoost}
+                        onOpenRecharge={onOpenRecharge}
+                        onPublishStory={onPublishStory}
+                        myListings={myListings}
+                        allListings={allListings}
+                      />
+                    )}
+
+                    {/* FULLSCREEN UN-CROPPED VIDEO OVERLAY */}
+                    {isFullscreenVideoOpen && isVideoListing && (
+                      <View style={styles.fullscreenVideoOverlay}>
+                        <Pressable
+                          style={{ flex: 1 }}
+                          onPress={() => {
+                            triggerHaptic();
+                            setIsDetailVideoPaused((p) => !p);
+                          }}
+                        >
+                          <StoryVideoLayer
+                            uri={activeDetailListing.video_url}
+                            posterUri={activeDetailListing.thumbnail_url || images[0]}
+                            style={{ flex: 1 }}
+                            contentFit="contain"
+                            surfaceType="textureView"
+                            paused={shouldPauseFullscreenVideo}
+                            muted={isMuted}
+                            loop={true}
+                          />
+                          {isDetailVideoPaused && (
+                            <View style={styles.detailVideoPlayOverlay} pointerEvents="none">
+                              <View style={styles.detailVideoPlayCircle}>
+                                <Ionicons name="play" size={30} color="#FFFFFF" style={{ marginLeft: 3 }} />
+                              </View>
+                            </View>
+                          )}
+                        </Pressable>
+
+                        <View
+                          style={[
+                            styles.fullscreenTopBar,
+                            { top: Math.max(insets.top + 8, Platform.OS === 'android' ? 24 : 48) },
+                          ]}
+                          pointerEvents="box-none"
+                        >
+                          <TouchableOpacity
+                            style={styles.detailFloatingBtn}
+                            onPress={() => {
+                              triggerHaptic();
+                              setIsFullscreenVideoOpen(false);
+                            }}
+                            activeOpacity={0.8}
+                          >
+                            <Ionicons name="close" size={22} color="#FFFFFF" />
+                          </TouchableOpacity>
+
+                          <TouchableOpacity
+                            style={styles.detailFloatingBtn}
+                            onPress={handleToggleDetailSpeaker}
+                            activeOpacity={0.8}
+                          >
+                            <Ionicons
+                              name={isMuted ? 'volume-mute' : 'volume-high'}
+                              size={19}
+                              color="#FFFFFF"
+                            />
+                          </TouchableOpacity>
+                        </View>
+                      </View>
+                    )}
+                  </>
+                );
+              })()}
+            </View>
+          );
+        })() : (
+          <ListingDetailSkeleton />
+        );
+
+  if (inline) {
+    return (
+      <View style={[StyleSheet.absoluteFill, { backgroundColor: colors.bg, zIndex: 280 }]}>
+        {modalContent}
+      </View>
+    );
+  }
+
+  return (
+    <Modal
+      visible={!!activeDetailListing}
+      animationType="slide"
+      presentationStyle="fullScreen"
+      onRequestClose={() => {
+        if (showDeletePostConfirm) {
+          if (!isDeletingPost) setShowDeletePostConfirm(false);
+        } else if (showMoreSheet) {
+          setShowMoreSheet(false);
+        } else if (isFullscreenVideoOpen) {
+          setIsFullscreenVideoOpen(false);
+        } else {
+          onClose();
+        }
+      }}
+    >
+      {modalContent}
+    </Modal>
+  );
+};
+
+const createStyles = (colors: ThemeColors) =>
+  StyleSheet.create({
+  detailContainer: {
+    flex: 1,
+    backgroundColor: colors.bg,
+  },
+  detailScroll: {
+    flex: 1,
+    backgroundColor: colors.bg,
+  },
+  detailImageWrapper: {
+    width: SCREEN_WIDTH,
+    position: 'relative',
+    backgroundColor: colors.surface,
+    overflow: 'hidden',
+  },
+  detailTopFloatingNav: {
+    position: 'absolute',
+    left: 16,
+    right: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    zIndex: 20,
+  },
+  detailFloatingBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    backgroundColor: 'rgba(15, 23, 42, 0.72)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  detailImageCounterBadge: {
+    backgroundColor: 'rgba(15, 23, 42, 0.72)',
+    paddingHorizontal: 11,
+    paddingVertical: 5,
+    borderRadius: 14,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  detailImageCounterText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: '#FFFFFF',
+    letterSpacing: 0.5,
+  },
+  detailFloatingSpeakerBtn: {
+    position: 'absolute',
+    bottom: 34,
+    right: 16,
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: 'rgba(0, 0, 0, 0.65)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 20,
+  },
+  detailVideoPlayOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 15,
+  },
+  detailVideoPlayCircle: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    backgroundColor: 'rgba(0, 0, 0, 0.55)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  detailVideoControlBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: 'rgba(0, 0, 0, 0.65)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    zIndex: 20,
+  },
+  detailVideoExpandPos: {
+    position: 'absolute',
+    bottom: 18,
+    left: 14,
+  },
+  detailVideoMutePos: {
+    position: 'absolute',
+    bottom: 18,
+    right: 14,
+  },
+  fullscreenVideoOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: '#000000',
+    zIndex: 320,
+  },
+  fullscreenTopBar: {
+    position: 'absolute',
+    left: 16,
+    right: 16,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    zIndex: 330,
+  },
+  detailContentSheet: {
+    marginTop: 0,
+    backgroundColor: colors.bg,
+    paddingTop: 18,
+    paddingHorizontal: 20,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.borderSubtle,
+  },
+  detailActivityBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-around',
+    backgroundColor: colors.surface,
+    borderRadius: 14,
+    paddingVertical: 12,
+    paddingHorizontal: 16,
+    marginTop: 14,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  detailStatItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  detailStatText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: colors.textPrimary,
+  },
+  detailStatDivider: {
+    width: 1,
+    height: 16,
+    backgroundColor: colors.border,
+  },
+  detailAuxButtonsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    marginTop: 10,
+  },
+  detailRatingBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.cardBg,
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  detailRatingBtnText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: colors.textPrimary,
+  },
+  detailReportBtn: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.cardBg,
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  detailReportBtnText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: colors.danger,
+  },
+  detailTitleRow: {
+    marginBottom: 6,
+  },
+  detailProductTitle: {
+    fontSize: 22,
+    fontWeight: '800',
+    color: colors.textPrimary,
+    lineHeight: 28,
+  },
+  detailPriceRow: {
+    marginBottom: 4,
+  },
+  detailPriceText: {
+    fontSize: 22,
+    fontWeight: '800',
+    color: colors.textPrimary,
+  },
+  detailDescriptionRow: {
+    marginTop: 6,
+    marginBottom: 6,
+  },
+  detailDescriptionText: {
+    fontSize: 14,
+    color: colors.textSecondary,
+    lineHeight: 21,
+  },
+  detailShowMoreBtn: {
+    marginTop: 4,
+    alignSelf: 'flex-start',
+  },
+  detailShowMoreText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: colors.textPrimary,
+  },
+  detailDetailsSection: {
+    marginTop: 10,
+    marginBottom: 6,
+  },
+  detailTaxonomyGrid: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 10,
+  },
+  detailTaxonomyItem: {
+    width: Math.floor((SCREEN_WIDTH - 40 - 10) / 2),
+    backgroundColor: colors.surface,
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderWidth: 1,
+    borderColor: colors.border,
+    justifyContent: 'center',
+  },
+  detailTaxonomyLabel: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: colors.textMuted,
+    textTransform: 'uppercase',
+    marginBottom: 3,
+  },
+  detailTaxonomyValue: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: colors.textPrimary,
+  },
+  detailTaxonomyToggleBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'flex-start',
+    alignSelf: 'flex-start',
+    paddingVertical: 8,
+    marginTop: 4,
+  },
+  detailTaxonomyToggleText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: colors.textPrimary,
+  },
+  detailSellerCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.surface,
+    borderRadius: 16,
+    padding: 14,
+    marginTop: 20,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  detailSellerCardAvatar: {
+    width: 46,
+    height: 46,
+    borderRadius: 23,
+    borderWidth: 1.5,
+    borderColor: colors.border,
+  },
+  detailSellerCardAvatarPlaceholder: {
+    width: 46,
+    height: 46,
+    borderRadius: 23,
+    backgroundColor: colors.iconBg,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  detailSellerCardAvatarText: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: colors.textPrimary,
+  },
+  detailSellerCardInfo: {
+    flex: 1,
+    marginLeft: 12,
+  },
+  detailSellerCardName: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: colors.textPrimary,
+  },
+  detailVerifiedBadge: {
+    width: 16,
+    height: 16,
+    marginLeft: 5,
+  },
+  detailSellerCardSub: {
+    fontSize: 12,
+    color: colors.textSecondary,
+    marginTop: 2,
+  },
+  detailFollowSellerBtn: {
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 20,
+    backgroundColor: colors.primaryBg,
+  },
+  detailFollowSellerBtnActive: {
+    backgroundColor: colors.surfaceElevated,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  detailFollowSellerBtnText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: colors.primaryText,
+  },
+  detailFollowSellerBtnTextActive: {
+    color: colors.textPrimary,
+  },
+  detailBottomBar: {
+    position: 'absolute',
+    bottom: 0,
+    left: 0,
+    right: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.navBg,
+    borderTopWidth: 1,
+    borderTopColor: colors.navBorder,
+    paddingHorizontal: 20,
+    paddingTop: 12,
+  },
+  detailBottomSellerBox: {
+    alignItems: 'center',
+    marginRight: 16,
+  },
+  detailBottomAvatar: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    borderWidth: 1.5,
+    borderColor: colors.border,
+  },
+  detailBottomAvatarPlaceholder: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    backgroundColor: colors.iconBg,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderWidth: 1.5,
+    borderColor: colors.border,
+  },
+  detailBottomAvatarText: {
+    fontSize: 16,
+    fontWeight: '800',
+    color: colors.textPrimary,
+  },
+  detailBottomSellerLabel: {
+    fontSize: 10,
+    fontWeight: '600',
+    color: colors.textSecondary,
+    marginTop: 2,
+  },
+  detailBottomActionsRow: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+  },
+  detailSecondaryActionBtn: {
+    flex: 1,
+    height: 48,
+    borderRadius: 24,
+    borderWidth: 2,
+    borderColor: colors.outlineStroke,
+    backgroundColor: colors.secondaryBg,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  detailSecondaryActionText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.secondaryText,
+  },
+  detailPrimaryActionBtn: {
+    flex: 1.25,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: colors.primaryBg,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  detailPrimaryActionText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.primaryText,
+  },
+  detailCallActionBtn: {
+    flex: 1,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: colors.primaryBg,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  detailCallActionText: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: colors.primaryText,
+    letterSpacing: 0.2,
+  },
+  detailOrderActionBtn: {
+    flex: 1,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: colors.secondaryBg,
+    borderWidth: 2,
+    borderColor: colors.outlineStroke,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  detailOrderActionText: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: colors.secondaryText,
+    letterSpacing: 0.2,
+  },
+  detailSellerCardMainTouch: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginRight: 10,
+  },
+  detailPrivateReportNotice: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 12,
+    paddingVertical: 10,
+    paddingHorizontal: 14,
+    marginTop: 10,
+  },
+  detailPrivateReportNoticeText: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    color: colors.textSecondary,
+  },
+  detailReviewsSection: {
+    marginTop: 18,
+    paddingTop: 16,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.border,
+  },
+  detailReviewsHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'flex-start',
+    marginBottom: 12,
+  },
+  detailReviewsTitle: {
+    fontSize: 16,
+    fontWeight: '800',
+    color: colors.textPrimary,
+    letterSpacing: -0.2,
+  },
+  detailReviewCard: {
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+    borderRadius: 14,
+    padding: 13,
+    marginBottom: 10,
+  },
+  detailReviewTopRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  detailReviewAuthorLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flex: 1,
+    marginRight: 10,
+  },
+  detailReviewAvatarImg: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    backgroundColor: colors.surfaceElevated,
+    marginRight: 10,
+  },
+  detailReviewAuthorName: {
+    fontSize: 13.5,
+    fontWeight: '700',
+    color: colors.textPrimary,
+  },
+  detailReviewTime: {
+    fontSize: 11.5,
+    color: colors.textMuted,
+    marginTop: 1,
+  },
+  detailReviewStarsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  detailReviewTagsWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 6,
+    marginTop: 10,
+  },
+  detailReviewTagPill: {
+    backgroundColor: colors.cardBg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 999,
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+  },
+  detailReviewTagText: {
+    fontSize: 11,
+    fontWeight: '600',
+    color: colors.textSecondary,
+  },
+  detailReviewBodyText: {
+    fontSize: 13.5,
+    lineHeight: 20,
+    color: colors.textPrimary,
+    marginTop: 8,
+  },
+  detailReviewsToggleBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingVertical: 10,
+    marginTop: 4,
+    borderRadius: 12,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  detailReviewsToggleText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: colors.textPrimary,
+  },
+  detailMoreCircleBtn: {
+    width: 48,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: colors.secondaryBg,
+    borderWidth: 2,
+    borderColor: colors.outlineStroke,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  moreSheetInlineRoot: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 310,
+  },
+  moreSheetBackdrop: {
+    flex: 1,
+    backgroundColor: colors.backdrop,
+    justifyContent: 'flex-end',
+  },
+  moreSheetCard: {
+    backgroundColor: colors.surfaceElevated,
+    borderTopLeftRadius: 24,
+    borderTopRightRadius: 24,
+    paddingTop: 10,
+    paddingHorizontal: 20,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: -4 },
+    shadowOpacity: 0.12,
+    shadowRadius: 16,
+    elevation: 16,
+  },
+  moreSheetHandle: {
+    width: 38,
+    height: 4,
+    borderRadius: 2,
+    backgroundColor: colors.border,
+    alignSelf: 'center',
+    marginBottom: 16,
+  },
+  moreSheetProductRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingBottom: 14,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: colors.border,
+    marginBottom: 14,
+  },
+  moreSheetThumb: {
+    width: 44,
+    height: 44,
+    borderRadius: 10,
+    backgroundColor: colors.surface,
+  },
+  moreSheetProductTitle: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.textPrimary,
+  },
+  moreSheetProductPrice: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: colors.textSecondary,
+    marginTop: 2,
+  },
+  moreSheetCloseBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: colors.iconBg,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginLeft: 8,
+  },
+  moreSheetTopCircularRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-around',
+    paddingVertical: 10,
+  },
+  moreSheetTopCircularItem: {
+    alignItems: 'center',
+    width: 92,
+  },
+  moreSheetTopCirclePrimary: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    backgroundColor: colors.primaryBg,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 8,
+  },
+  moreSheetTopCircleSecondary: {
+    width: 56,
+    height: 56,
+    borderRadius: 28,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 8,
+  },
+  moreSheetTopCircleActive: {
+    backgroundColor: colors.primaryBg,
+    borderColor: colors.primaryBg,
+  },
+  moreSheetTopCircularLabel: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: colors.textPrimary,
+    textAlign: 'center',
+  },
+  moreSheetDivider: {
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: colors.border,
+    marginTop: 10,
+    marginBottom: 14,
+  },
+  moreSheetSectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 10,
+  },
+  moreSheetSectionLabel: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: colors.textSecondary,
+    textTransform: 'uppercase',
+    letterSpacing: 0.5,
+  },
+  moreSheetAvailabilityRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginBottom: 12,
+  },
+  moreSheetAvailabilityBtn: {
+    flex: 1,
+    height: 44,
+    borderRadius: 12,
+    borderWidth: 1.5,
+    borderColor: colors.border,
+    backgroundColor: colors.surface,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  moreSheetAvailabilityBtnActive: {
+    backgroundColor: colors.primaryBg,
+    borderColor: colors.primaryBg,
+  },
+  moreSheetAvailabilityBtnSold: {
+    backgroundColor: '#DC2626',
+    borderColor: '#DC2626',
+  },
+  moreSheetAvailabilityText: {
+    fontSize: 13.5,
+    fontWeight: '700',
+    color: colors.textSecondary,
+  },
+  moreSheetAvailabilityTextActive: {
+    color: colors.primaryText,
+    fontWeight: '800',
+  },
+  moreSheetDeleteBtn: {
+    height: 46,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: 'rgba(220, 38, 38, 0.3)',
+    backgroundColor: 'rgba(220, 38, 38, 0.08)',
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginTop: 2,
+  },
+  moreSheetDeleteText: {
+    fontSize: 14,
+    fontWeight: '800',
+    color: '#DC2626',
+  },
+  moreSheetShareHeading: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: colors.textPrimary,
+    marginBottom: 12,
+  },
+  moreSheetSocialRailScroll: {
+    gap: 14,
+    paddingRight: 8,
+    paddingBottom: 4,
+  },
+  moreSheetSocialItem: {
+    alignItems: 'center',
+    width: 60,
+  },
+  moreSheetSocialCircle: {
+    width: 52,
+    height: 52,
+    borderRadius: 26,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 6,
+  },
+  moreSheetThreadsOuterRing: {
+    width: 52,
+    height: 52,
+    borderRadius: 26,
+    backgroundColor: '#000000',
+    padding: 3,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 6,
+  },
+  moreSheetThreadsInnerCircle: {
+    width: '100%',
+    height: '100%',
+    borderRadius: 23,
+    backgroundColor: '#000000',
+    borderWidth: 1.8,
+    borderColor: '#FFFFFF',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  moreSheetXGlyph: {
+    fontSize: 21,
+    fontWeight: '800',
+    color: '#FFFFFF',
+  },
+  moreSheetSocialLabel: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    color: colors.textSecondary,
+    textAlign: 'center',
+  },
+
+  // -------------------------------------------------------------
+  // DEDICATED FULL-SCREEN REPORT PAGE
+  // -------------------------------------------------------------
+  reportPageContainer: {
+    flex: 1,
+    backgroundColor: colors.bg,
+  },
+  reportPageHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingBottom: 14,
+    backgroundColor: colors.bg,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.borderSubtle,
+  },
+  reportPageBackBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  reportPageTitle: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: colors.textPrimary,
+  },
+  reportPageScroll: {
+    paddingHorizontal: 20,
+    paddingTop: 16,
+  },
+  reportSubTitle: {
+    fontSize: 13,
+    color: colors.textSecondary,
+    marginBottom: 14,
+  },
+  reportListingPreview: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.surface,
+    borderRadius: 14,
+    padding: 10,
+    marginBottom: 16,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+  },
+  reportListingThumb: {
+    width: 48,
+    height: 48,
+    borderRadius: 10,
+    backgroundColor: colors.border,
+  },
+  reportListingInfo: {
+    flex: 1,
+    marginLeft: 12,
+  },
+  reportListingTitle: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.textPrimary,
+  },
+  reportListingPrice: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: colors.textPrimary,
+    marginTop: 1,
+  },
+  reportListingSeller: {
+    fontSize: 11,
+    color: colors.textSecondary,
+    marginTop: 1,
+  },
+  reportSectionLabel: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: colors.textMuted,
+    letterSpacing: 0.6,
+    marginBottom: 8,
+  },
+  reportReasonsList: {
+    marginBottom: 16,
+    gap: 8,
+  },
+  reportReasonItem: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    backgroundColor: colors.cardBg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 12,
+    paddingVertical: 12,
+    paddingHorizontal: 14,
+  },
+  reportReasonItemSelected: {
+    borderColor: colors.danger,
+    backgroundColor: colors.dangerBg,
+  },
+  reportReasonLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flex: 1,
+    marginRight: 10,
+  },
+  reportReasonLabel: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: colors.textPrimary,
+    flex: 1,
+  },
+  reportReasonLabelSelected: {
+    color: colors.danger,
+    fontWeight: '700',
+  },
+  reportRadioCircle: {
+    width: 20,
+    height: 20,
+    borderRadius: 10,
+    borderWidth: 1.5,
+    borderColor: colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  reportRadioCircleSelected: {
+    borderColor: colors.danger,
+  },
+  reportRadioDot: {
+    width: 10,
+    height: 10,
+    borderRadius: 5,
+    backgroundColor: colors.danger,
+  },
+  reportTextInput: {
+    backgroundColor: colors.inputBg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 12,
+    padding: 12,
+    fontSize: 13,
+    color: colors.textPrimary,
+    minHeight: 74,
+    textAlignVertical: 'top',
+  },
+  reportCharCount: {
+    fontSize: 11,
+    color: colors.textMuted,
+    textAlign: 'right',
+    marginTop: 4,
+    marginBottom: 16,
+  },
+  reportActionsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingTop: 8,
+    marginBottom: 10,
+  },
+  reportCancelButton: {
+    flex: 1,
+    height: 48,
+    borderRadius: 24,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.surface,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  reportCancelButtonText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.textSecondary,
+  },
+  reportSubmitButton: {
+    flex: 1.5,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: colors.primaryBg,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.2,
+    shadowRadius: 6,
+    elevation: 3,
+  },
+  reportSubmitButtonDisabled: {
+    backgroundColor: colors.textMuted,
+    shadowOpacity: 0,
+    elevation: 0,
+  },
+  reportSubmitButtonText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.primaryText,
+  },
+
+  // -------------------------------------------------------------
+  // DEDICATED FULL-SCREEN REVIEW PAGE
+  // -------------------------------------------------------------
+  ratingPageContainer: {
+    flex: 1,
+    backgroundColor: colors.bg,
+  },
+  ratingPageHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingBottom: 14,
+    backgroundColor: colors.bg,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.borderSubtle,
+  },
+  ratingPageBackBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  ratingPageTitle: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: colors.textPrimary,
+  },
+  ratingPageScroll: {
+    paddingHorizontal: 20,
+    paddingTop: 16,
+  },
+  ratingSubTitle: {
+    fontSize: 13,
+    color: colors.textSecondary,
+    marginBottom: 14,
+  },
+  ratingCloseBtn: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    backgroundColor: colors.iconBg,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  ratingSellerCard: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.surface,
+    borderRadius: 14,
+    padding: 12,
+    marginBottom: 16,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+  },
+  ratingSellerAvatar: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    borderWidth: 1.5,
+    borderColor: colors.border,
+  },
+  ratingSellerAvatarPlaceholder: {
+    width: 44,
+    height: 44,
+    borderRadius: 22,
+    backgroundColor: colors.surfaceElevated,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  ratingSellerAvatarText: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: colors.textPrimary,
+  },
+  ratingSellerInfo: {
+    flex: 1,
+    marginLeft: 12,
+  },
+  ratingSellerName: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.textPrimary,
+  },
+  ratingSellerItem: {
+    fontSize: 12,
+    color: colors.textSecondary,
+    marginTop: 2,
+  },
+  ratingScorePill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(234, 179, 8, 0.16)',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: 'rgba(234, 179, 8, 0.35)',
+  },
+  ratingScorePillText: {
+    fontSize: 12,
+    fontWeight: '800',
+    color: '#EAB308',
+  },
+  ratingStarsContainer: {
+    alignItems: 'center',
+    paddingVertical: 14,
+    backgroundColor: colors.surface,
+    borderRadius: 16,
+    marginBottom: 16,
+    borderWidth: 1,
+    borderColor: colors.borderSubtle,
+  },
+  ratingStarsTitle: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: colors.textMuted,
+    letterSpacing: 0.6,
+    marginBottom: 10,
+  },
+  ratingStarsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 12,
+    marginBottom: 8,
+  },
+  ratingStarTouch: {
+    padding: 4,
+  },
+  ratingQualityLabel: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: colors.textPrimary,
+    marginTop: 2,
+  },
+  ratingSectionLabel: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: colors.textMuted,
+    letterSpacing: 0.6,
+    marginBottom: 8,
+  },
+  ratingTagsWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 8,
+    marginBottom: 16,
+  },
+  ratingTagPill: {
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 20,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  ratingTagPillSelected: {
+    backgroundColor: colors.primaryBg,
+    borderColor: colors.primaryBg,
+  },
+  ratingTagText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: colors.textSecondary,
+  },
+  ratingTagTextSelected: {
+    color: colors.primaryText,
+    fontWeight: '700',
+  },
+  ratingTextInput: {
+    backgroundColor: colors.inputBg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 12,
+    padding: 12,
+    fontSize: 13,
+    color: colors.textPrimary,
+    minHeight: 74,
+    textAlignVertical: 'top',
+  },
+  ratingCharCount: {
+    fontSize: 11,
+    color: colors.textMuted,
+    textAlign: 'right',
+    marginTop: 4,
+    marginBottom: 16,
+  },
+  ratingActionsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingTop: 8,
+    marginBottom: 10,
+  },
+  ratingCancelButton: {
+    flex: 1,
+    height: 48,
+    borderRadius: 24,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.surface,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  ratingCancelButtonText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.textSecondary,
+  },
+  ratingSubmitButton: {
+    flex: 1.5,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: colors.primaryBg,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.2,
+    shadowRadius: 6,
+    elevation: 3,
+  },
+  ratingSubmitButtonDisabled: {
+    backgroundColor: colors.textMuted,
+    shadowOpacity: 0,
+    elevation: 0,
+  },
+  ratingSubmitButtonText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.primaryText,
+  },
+
+  // -------------------------------------------------------------
+  // DEDICATED FULL-SCREEN PLACE AN ORDER PAGE
+  // -------------------------------------------------------------
+  orderPageContainer: {
+    flex: 1,
+    backgroundColor: colors.bg,
+  },
+  orderPageHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingBottom: 14,
+    backgroundColor: colors.bg,
+    borderBottomWidth: 1,
+    borderBottomColor: colors.borderSubtle,
+  },
+  orderPageBackBtn: {
+    width: 40,
+    height: 40,
+    borderRadius: 20,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  orderPageTitle: {
+    fontSize: 18,
+    fontWeight: '800',
+    color: colors.textPrimary,
+  },
+  orderPageScroll: {
+    paddingHorizontal: 20,
+    paddingTop: 16,
+  },
+  orderSubTitle: {
+    fontSize: 13,
+    color: colors.textSecondary,
+    marginBottom: 14,
+  },
+  orderSectionLabel: {
+    fontSize: 11,
+    fontWeight: '700',
+    color: colors.textMuted,
+    letterSpacing: 0.6,
+    marginBottom: 12,
+    marginTop: 4,
+  },
+  orderFieldLabel: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: colors.textPrimary,
+    marginBottom: 6,
+  },
+  orderTextInput: {
+    backgroundColor: colors.inputBg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    fontSize: 14,
+    color: colors.textPrimary,
+    marginBottom: 14,
+  },
+  orderCharCount: {
+    fontSize: 11,
+    color: colors.textMuted,
+    textAlign: 'right',
+    marginTop: -10,
+    marginBottom: 16,
+  },
+  orderActionsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    paddingTop: 8,
+    marginBottom: 10,
+  },
+  orderCancelButton: {
+    flex: 1,
+    height: 48,
+    borderRadius: 24,
+    borderWidth: 1,
+    borderColor: colors.border,
+    backgroundColor: colors.surface,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  orderCancelButtonText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.textSecondary,
+  },
+  orderSubmitButton: {
+    flex: 1.5,
+    height: 48,
+    borderRadius: 24,
+    backgroundColor: colors.primaryBg,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    shadowColor: '#000000',
+    shadowOffset: { width: 0, height: 3 },
+    shadowOpacity: 0.2,
+    shadowRadius: 6,
+    elevation: 3,
+  },
+  orderSubmitButtonDisabled: {
+    backgroundColor: colors.textMuted,
+    shadowOpacity: 0,
+    elevation: 0,
+  },
+  orderSubmitButtonText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.primaryText,
+  },
+});
