@@ -3,6 +3,7 @@ import {
   ActivityIndicator,
   Alert,
   Animated,
+  BackHandler,
   Dimensions,
   Easing,
   Keyboard,
@@ -118,11 +119,41 @@ function computeAgeFromParts(yearStr: string, monthNum: number, dayStr: string):
 interface SellerOnboardingScreenProps {
   onAuthenticated: (seller: any) => void;
   initialView?: 'onboarding' | 'phone';
+  isAddAccountMode?: boolean;
+  addAccountIntent?: 'existing' | 'create';
+  onCancel?: () => void;
+  prefillPhone?: string | null;
+}
+
+function resolveCountryAndLocalPhone(prefill?: string | null): {
+  country: CountryConfig;
+  localPhone: string;
+} {
+  const defaultCountry = SUPPORTED_COUNTRIES[0];
+  const raw = String(prefill || '').trim();
+  if (!raw) {
+    return { country: defaultCountry, localPhone: '' };
+  }
+  const digitsOnly = raw.replace(/\D/g, '');
+  for (const c of SUPPORTED_COUNTRIES) {
+    const codeDigits = c.code.replace(/\D/g, '');
+    if (digitsOnly.startsWith(codeDigits)) {
+      return {
+        country: c,
+        localPhone: digitsOnly.slice(codeDigits.length),
+      };
+    }
+  }
+  return { country: defaultCountry, localPhone: raw };
 }
 
 export const SellerOnboardingScreen: React.FC<SellerOnboardingScreenProps> = ({
   onAuthenticated,
   initialView = 'onboarding',
+  isAddAccountMode = false,
+  addAccountIntent,
+  onCancel,
+  prefillPhone = null,
 }) => {
   const { colors, isDark } = useTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
@@ -177,16 +208,32 @@ export const SellerOnboardingScreen: React.FC<SellerOnboardingScreenProps> = ({
     ]).start();
   }, [viewState, textFade, textSlide, ctaFade, ctaSlide]);
 
+  const initialResolvedPhone = useMemo(
+    () => resolveCountryAndLocalPhone(prefillPhone),
+    [prefillPhone]
+  );
+
   // Country selection (Tanzania default)
-  const [selectedCountry, setSelectedCountry] = useState<CountryConfig>(SUPPORTED_COUNTRIES[0]);
+  const [selectedCountry, setSelectedCountry] = useState<CountryConfig>(
+    initialResolvedPhone.country
+  );
   const [showCountryModal, setShowCountryModal] = useState(false);
 
   // Help modal
   const [showHelpModal, setShowHelpModal] = useState(false);
 
   // Phone input state
-  const [phone, setPhone] = useState('');
+  const [phone, setPhone] = useState(initialResolvedPhone.localPhone);
   const [loading, setLoading] = useState(false);
+
+  useEffect(() => {
+    if (!isAddAccountMode || viewState !== 'phone' || !onCancel) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      onCancel();
+      return true;
+    });
+    return () => sub.remove();
+  }, [isAddAccountMode, viewState, onCancel]);
 
   // OTP state
   const [otpDigits, setOtpDigits] = useState(['', '', '', '', '', '']);
@@ -768,7 +815,18 @@ export const SellerOnboardingScreen: React.FC<SellerOnboardingScreenProps> = ({
           <StatusBar style={colors.statusBar} />
 
           <View style={styles.topHeaderBar}>
-            {initialView === 'phone' ? (
+            {isAddAccountMode && onCancel ? (
+              <TouchableOpacity
+                onPress={() => {
+                  triggerHaptic();
+                  onCancel();
+                }}
+                style={styles.navBackButton}
+                hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+              >
+                <Ionicons name="chevron-back" size={24} color={colors.textPrimary} />
+              </TouchableOpacity>
+            ) : initialView === 'phone' ? (
               <View style={styles.navBackButton} />
             ) : (
               <TouchableOpacity
@@ -805,9 +863,23 @@ export const SellerOnboardingScreen: React.FC<SellerOnboardingScreenProps> = ({
               keyboardShouldPersistTaps="handled"
               showsVerticalScrollIndicator={false}
             >
-              <Text style={styles.mobileScreenTitle}>Enter your phone</Text>
+              <Text style={styles.mobileScreenTitle}>
+                {isAddAccountMode
+                  ? addAccountIntent === 'existing'
+                    ? 'Log in to existing account'
+                    : addAccountIntent === 'create'
+                    ? 'Create new account'
+                    : 'Add another account'
+                  : 'Enter your phone'}
+              </Text>
               <Text style={styles.mobileScreenSubtitle}>
-                We will send an SMS verification code to sign in or create your Nia account.
+                {isAddAccountMode
+                  ? addAccountIntent === 'existing'
+                    ? 'Enter the phone number linked to your existing Nia account.'
+                    : addAccountIntent === 'create'
+                    ? 'Enter a phone number to create a new Nia account.'
+                    : 'Sign in with another phone number to switch between up to 5 Nia accounts.'
+                  : 'We will send an SMS verification code to sign in or create your Nia account.'}
               </Text>
 
               <Text style={styles.inputFieldHeaderLabel}>Enter Your Phone Number</Text>

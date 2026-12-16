@@ -1,6 +1,11 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
-  Modal,
+  Animated,
+  BackHandler,
+  Dimensions,
+  Easing,
+  Keyboard,
+  PanResponder,
   View,
   Text,
   StyleSheet,
@@ -10,6 +15,8 @@ import {
   Switch,
   ActivityIndicator,
 } from 'react-native';
+
+const { width: SCREEN_WIDTH } = Dimensions.get('window');
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
 import { Ionicons, FontAwesome5 } from '@expo/vector-icons';
@@ -67,6 +74,9 @@ interface ProfileSettingsModalProps {
   onCoinsRecharged?: (addedCoins: number) => void;
   onOpenRecharge?: () => void;
   onOpenWallet?: () => void;
+  hasOverlayAbove?: boolean;
+  onOpenAccountSwitcher?: () => void;
+  savedAccountsCount?: number;
 }
 
 export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
@@ -88,6 +98,9 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
   onCoinsRecharged,
   onOpenRecharge,
   onOpenWallet,
+  hasOverlayAbove = false,
+  onOpenAccountSwitcher,
+  savedAccountsCount = 1,
 }) => {
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useTheme();
@@ -95,7 +108,16 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
   const [activeSubView, setActiveSubView] = useState<SettingsSubView>('main');
   const [verificationFlowStep, setVerificationFlowStep] = useState<number | null>(null);
   const [algorithmFlowStep, setAlgorithmFlowStep] = useState<number>(0);
+  const [hasSavedAlgorithm, setHasSavedAlgorithm] = useState<boolean>(() =>
+    Boolean(
+      (currentSeller as any)?.algorithm_location ||
+        (Array.isArray((currentSeller as any)?.algorithm_subcategories) &&
+          (currentSeller as any).algorithm_subcategories.length > 0)
+    )
+  );
   const [showAlgorithmDiscardDialog, setShowAlgorithmDiscardDialog] = useState(false);
+  const [showAlgorithmResetDialog, setShowAlgorithmResetDialog] = useState(false);
+  const [algorithmResetSignal, setAlgorithmResetSignal] = useState(0);
   const [showVerificationDiscardDialog, setShowVerificationDiscardDialog] = useState(false);
   const [showLogoutConfirmDialog, setShowLogoutConfirmDialog] = useState(false);
   const [showInlineRecharge, setShowInlineRecharge] = useState(false);
@@ -105,6 +127,83 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
   const [pendingUnblock, setPendingUnblock] = useState<BlockedSellerEntry | null>(null);
   const [isUnblocking, setIsUnblocking] = useState(false);
   const [unblockSuccessName, setUnblockSuccessName] = useState<string | null>(null);
+  const [isMounted, setIsMounted] = useState(visible);
+  const slideAnim = useRef(new Animated.Value(visible ? 1 : 0)).current;
+  const [renderedSubView, setRenderedSubView] = useState<
+    Exclude<SettingsSubView, 'main'> | null
+  >(null);
+  const subViewSlideAnim = useRef(new Animated.Value(0)).current;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  useEffect(() => {
+    if (visible) {
+      setIsMounted(true);
+      slideAnim.stopAnimation();
+      slideAnim.setValue(0);
+      Animated.timing(slideAnim, {
+        toValue: 1,
+        duration: 210,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }).start();
+    } else if (isMounted) {
+      Keyboard.dismiss();
+      slideAnim.stopAnimation();
+      Animated.timing(slideAnim, {
+        toValue: 0,
+        duration: 180,
+        easing: Easing.in(Easing.cubic),
+        useNativeDriver: true,
+      }).start(({ finished }) => {
+        if (finished) {
+          setIsMounted(false);
+          setActiveSubView('main');
+          setRenderedSubView(null);
+          subViewSlideAnim.setValue(0);
+          setVerificationFlowStep(null);
+          setAlgorithmFlowStep(0);
+          setShowInlineRecharge(false);
+          setShowAlgorithmDiscardDialog(false);
+          setShowAlgorithmResetDialog(false);
+          setShowVerificationDiscardDialog(false);
+          setShowLogoutConfirmDialog(false);
+          setPendingUnblock(null);
+        }
+      });
+    }
+  }, [visible, slideAnim, subViewSlideAnim, isMounted]);
+
+  useEffect(() => {
+    if (activeSubView !== 'main') {
+      setRenderedSubView(activeSubView);
+      subViewSlideAnim.stopAnimation();
+      subViewSlideAnim.setValue(0);
+      Animated.timing(subViewSlideAnim, {
+        toValue: 1,
+        duration: 210,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }).start();
+    } else if (renderedSubView) {
+      Keyboard.dismiss();
+      subViewSlideAnim.stopAnimation();
+      Animated.timing(subViewSlideAnim, {
+        toValue: 0,
+        duration: 180,
+        easing: Easing.in(Easing.cubic),
+        useNativeDriver: true,
+      }).start(({ finished }) => {
+        if (finished) {
+          setRenderedSubView(null);
+          setVerificationFlowStep(null);
+          setAlgorithmFlowStep(0);
+          setShowVerificationDiscardDialog(false);
+          setShowAlgorithmDiscardDialog(false);
+        }
+      });
+    }
+  }, [activeSubView, subViewSlideAnim, renderedSubView]);
 
   useEffect(() => {
     setBlockedCount(getCachedBlockedRelation(currentSeller?.id).blockedByMe.length);
@@ -132,6 +231,10 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
       setShowAlgorithmDiscardDialog(false);
       return;
     }
+    if (showAlgorithmResetDialog) {
+      setShowAlgorithmResetDialog(false);
+      return;
+    }
     if (showVerificationDiscardDialog) {
       setShowVerificationDiscardDialog(false);
       return;
@@ -145,7 +248,9 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
       return;
     }
     if (activeSubView === 'algorithm' && algorithmFlowStep > 0) {
-      if (algorithmFlowStep === 2) {
+      if (hasSavedAlgorithm) {
+        setAlgorithmFlowStep(0);
+      } else if (algorithmFlowStep === 2) {
         setAlgorithmFlowStep(1);
       } else {
         setShowAlgorithmDiscardDialog(true);
@@ -165,23 +270,151 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
     if (activeSubView !== 'main') {
       setActiveSubView('main');
     } else {
+      Keyboard.dismiss();
       onClose();
     }
   };
 
-  useEffect(() => {
-    if (activeSubView !== 'verification') {
-      setVerificationFlowStep(null);
-      setShowVerificationDiscardDialog(false);
-    }
-    if (activeSubView !== 'algorithm') {
-      setAlgorithmFlowStep(0);
-      setShowAlgorithmDiscardDialog(false);
-    }
-  }, [activeSubView]);
+  const handleBackRef = useRef(handleBack);
+  handleBackRef.current = handleBack;
+  const hasOverlayAboveRef = useRef(hasOverlayAbove);
+  hasOverlayAboveRef.current = hasOverlayAbove;
+  const canSwipeBackMainRef = useRef(false);
+  canSwipeBackMainRef.current =
+    activeSubView === 'main' &&
+    !renderedSubView &&
+    !showInlineRecharge &&
+    !showAlgorithmDiscardDialog &&
+    !showAlgorithmResetDialog &&
+    !showVerificationDiscardDialog &&
+    !showLogoutConfirmDialog &&
+    !pendingUnblock &&
+    !unblockSuccessName;
+  const canSwipeBackSubViewRef = useRef(false);
+  canSwipeBackSubViewRef.current =
+    Boolean(renderedSubView) &&
+    algorithmFlowStep === 0 &&
+    verificationFlowStep === null &&
+    !showInlineRecharge &&
+    !showAlgorithmDiscardDialog &&
+    !showAlgorithmResetDialog &&
+    !showVerificationDiscardDialog &&
+    !showLogoutConfirmDialog &&
+    !pendingUnblock &&
+    !unblockSuccessName;
 
-  const getHeaderTitle = () => {
-    switch (activeSubView) {
+  useEffect(() => {
+    if (!visible) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (hasOverlayAboveRef.current) return false;
+      handleBackRef.current();
+      return true;
+    });
+    return () => sub.remove();
+  }, [visible]);
+
+  const edgeSwipeResponder = useRef(
+    PanResponder.create({
+      onMoveShouldSetPanResponder: (_, gestureState) =>
+        canSwipeBackMainRef.current &&
+        gestureState.x0 <= 28 &&
+        gestureState.dx > 10 &&
+        Math.abs(gestureState.dx) > Math.abs(gestureState.dy) * 1.4,
+      onPanResponderMove: (_, gestureState) => {
+        const progress = Math.max(
+          0,
+          Math.min(1, 1 - gestureState.dx / SCREEN_WIDTH)
+        );
+        slideAnim.setValue(progress);
+      },
+      onPanResponderRelease: (_, gestureState) => {
+        if (gestureState.dx > SCREEN_WIDTH * 0.28 || gestureState.vx > 0.65) {
+          Keyboard.dismiss();
+          triggerHaptic();
+          Animated.timing(slideAnim, {
+            toValue: 0,
+            duration: 160,
+            easing: Easing.out(Easing.cubic),
+            useNativeDriver: true,
+          }).start(({ finished }) => {
+            if (finished) {
+              setIsMounted(false);
+              setActiveSubView('main');
+              setRenderedSubView(null);
+              onCloseRef.current();
+            }
+          });
+        } else {
+          Animated.timing(slideAnim, {
+            toValue: 1,
+            duration: 160,
+            easing: Easing.out(Easing.cubic),
+            useNativeDriver: true,
+          }).start();
+        }
+      },
+      onPanResponderTerminate: () => {
+        Animated.timing(slideAnim, {
+          toValue: 1,
+          duration: 160,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }).start();
+      },
+    })
+  ).current;
+
+  const subViewEdgeSwipeResponder = useRef(
+    PanResponder.create({
+      onMoveShouldSetPanResponder: (_, gestureState) =>
+        canSwipeBackSubViewRef.current &&
+        gestureState.x0 <= 28 &&
+        gestureState.dx > 10 &&
+        Math.abs(gestureState.dx) > Math.abs(gestureState.dy) * 1.4,
+      onPanResponderMove: (_, gestureState) => {
+        const progress = Math.max(
+          0,
+          Math.min(1, 1 - gestureState.dx / SCREEN_WIDTH)
+        );
+        subViewSlideAnim.setValue(progress);
+      },
+      onPanResponderRelease: (_, gestureState) => {
+        if (gestureState.dx > SCREEN_WIDTH * 0.28 || gestureState.vx > 0.65) {
+          Keyboard.dismiss();
+          triggerHaptic();
+          Animated.timing(subViewSlideAnim, {
+            toValue: 0,
+            duration: 160,
+            easing: Easing.out(Easing.cubic),
+            useNativeDriver: true,
+          }).start(({ finished }) => {
+            if (finished) {
+              setRenderedSubView(null);
+              setActiveSubView('main');
+            }
+          });
+        } else {
+          Animated.timing(subViewSlideAnim, {
+            toValue: 1,
+            duration: 160,
+            easing: Easing.out(Easing.cubic),
+            useNativeDriver: true,
+          }).start();
+        }
+      },
+      onPanResponderTerminate: () => {
+        Animated.timing(subViewSlideAnim, {
+          toValue: 1,
+          duration: 160,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }).start();
+      },
+    })
+  ).current;
+
+  const getHeaderTitle = (view: SettingsSubView = activeSubView) => {
+    switch (view) {
       case 'algorithm':
         return 'Algorithm';
       case 'verification':
@@ -205,16 +438,33 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
     }
   };
 
+  if (!isMounted) return null;
+
   return (
-    <Modal
-      visible={visible}
-      animationType="slide"
-      presentationStyle="fullScreen"
-      onRequestClose={handleBack}
-    >
-      <StatusBar style={colors.statusBar} />
-      <View style={[styles.container, { backgroundColor: colors.bg }]}>
-        {/* Single Fixed Top Header */}
+    <View style={styles.root}>
+      <Animated.View
+        pointerEvents="none"
+        style={[styles.backdrop, { opacity: slideAnim }]}
+      />
+      <Animated.View
+        {...edgeSwipeResponder.panHandlers}
+        style={[
+          styles.pageContainer,
+          {
+            transform: [
+              {
+                translateX: slideAnim.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: [SCREEN_WIDTH, 0],
+                }),
+              },
+            ],
+          },
+        ]}
+      >
+        <StatusBar style={colors.statusBar} />
+        <View style={[styles.container, { backgroundColor: colors.bg }]}>
+        {/* Main Settings Header */}
         <View
           style={[
             styles.header,
@@ -227,44 +477,27 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
         >
           <TouchableOpacity
             style={styles.backBtn}
-            onPress={handleBack}
+            onPress={() => {
+              triggerHaptic();
+              Keyboard.dismiss();
+              onClose();
+            }}
             hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
             activeOpacity={0.7}
           >
             <Ionicons name="arrow-back" size={24} color={colors.textPrimary} />
           </TouchableOpacity>
           <Text style={[styles.headerTitle, { color: colors.textPrimary }]}>
-            {activeSubView === 'verification' && verificationFlowStep !== null
-              ? verificationFlowStep === 1
-                ? 'Personal Details'
-                : 'Durations'
-              : activeSubView === 'algorithm' && algorithmFlowStep > 0
-              ? algorithmFlowStep === 1
-                ? 'Location'
-                : 'Interests'
-              : getHeaderTitle()}
+            Settings
           </Text>
-          {activeSubView === 'verification' && verificationFlowStep !== null && verificationFlowStep <= 2 ? (
-            <View style={[styles.stepBadge, { backgroundColor: colors.surface }]}>
-              <Text style={[styles.stepBadgeText, { color: colors.textPrimary }]}>Step {verificationFlowStep} of 2</Text>
-            </View>
-          ) : activeSubView === 'algorithm' && algorithmFlowStep > 0 ? (
-            <View style={[styles.stepBadge, { backgroundColor: colors.surface }]}>
-              <Text style={[styles.stepBadgeText, { color: colors.textPrimary }]}>Step {algorithmFlowStep} of 2</Text>
-            </View>
-          ) : (
-            <View style={{ width: 40 }} />
-          )}
+          <View style={{ width: 40 }} />
         </View>
 
         <ScrollView
-          ref={scrollRef}
           showsVerticalScrollIndicator={false}
           contentContainerStyle={styles.scrollContent}
           keyboardShouldPersistTaps="handled"
         >
-          {activeSubView === 'main' ? (
-            <>
               {/* 1. TOOLS */}
               <Text style={[styles.sectionLabel, { color: colors.textMuted }]}>Tools</Text>
 
@@ -315,7 +548,6 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                   style={[styles.card, { marginBottom: 12, backgroundColor: colors.cardBg, borderColor: colors.border }]}
                   onPress={() => {
                     triggerHaptic();
-                    onClose();
                     onOpenWallet();
                   }}
                   activeOpacity={0.7}
@@ -501,7 +733,7 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
               >
                 <View style={styles.cardRow}>
                   <View style={[styles.iconWrap, { backgroundColor: colors.iconBg }]}>
-                    <Ionicons name="ban-outline" size={20} color={colors.textPrimary} />
+                    <Ionicons name="ban" size={21} color={colors.textPrimary} />
                   </View>
                   <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>Blocked Accounts</Text>
                   {blockedCount > 0 && (
@@ -512,6 +744,31 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                   <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
                 </View>
               </TouchableOpacity>
+
+              {/* Add Account Card */}
+              {Boolean(onOpenAccountSwitcher) && (
+                <TouchableOpacity
+                  style={[styles.card, { marginBottom: 12, backgroundColor: colors.cardBg, borderColor: colors.border }]}
+                  onPress={() => {
+                    triggerHaptic();
+                    onOpenAccountSwitcher?.();
+                  }}
+                  activeOpacity={0.7}
+                >
+                  <View style={styles.cardRow}>
+                    <View style={[styles.iconWrap, { backgroundColor: colors.iconBg }]}>
+                      <Ionicons name="person-add" size={21} color={colors.textPrimary} />
+                    </View>
+                    <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>Add Account</Text>
+                    {savedAccountsCount > 1 && (
+                      <Text style={{ fontSize: 13, fontWeight: '700', color: colors.textMuted, marginRight: 6 }}>
+                        {savedAccountsCount}
+                      </Text>
+                    )}
+                    <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+                  </View>
+                </TouchableOpacity>
+              )}
 
               {/* Log Out Card */}
               <TouchableOpacity
@@ -530,54 +787,155 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                   <Ionicons name="chevron-forward" size={18} color={colors.danger} />
                 </View>
               </TouchableOpacity>
-            </>
-          ) : activeSubView === 'algorithm' ? (
-            <AlgorithmView
-              currentSeller={currentSeller}
-              onPreferencesSaved={onAlgorithmUpdated}
-              currentStep={algorithmFlowStep}
-              onStepChange={setAlgorithmFlowStep}
-            />
-          ) : activeSubView === 'verification' ? (
-            <VerificationView
-              currentSeller={currentSeller}
-              onSellerUpdated={onSellerUpdated}
-              flowStep={verificationFlowStep}
-              onFlowStepChange={setVerificationFlowStep}
-              onRequestScrollUp={handleRequestScrollUp}
-              coinsBalance={coinsBalance}
-              onDeductCoins={onDeductCoins}
-              onOpenRecharge={() => setShowInlineRecharge(true)}
-            />
-          ) : activeSubView === 'tips' ? (
-            <TipsView />
-          ) : activeSubView === 'help' ? (
-            <HelpView />
-          ) : activeSubView === 'terms' ? (
-            <TermsView />
-          ) : activeSubView === 'privacy' ? (
-            <PolicyView />
-          ) : activeSubView === 'theme' ? (
-            <ThemeView
-              selectedTheme={selectedTheme}
-              onSelectTheme={onSelectTheme}
-            />
-          ) : activeSubView === 'language' ? (
-            <LanguageView
-              selectedLanguage={selectedLanguage}
-              onSelectLanguage={onSelectLanguage}
-            />
-          ) : activeSubView === 'blocked' ? (
-            <BlockedAccountsView
-              currentSeller={currentSeller}
-              unblockingId={isUnblocking && pendingUnblock ? pendingUnblock.id : null}
-              onRequestUnblock={(entry) => {
-                triggerHaptic();
-                setPendingUnblock(entry);
-              }}
-            />
-          ) : null}
         </ScrollView>
+
+        {/* RIGHT-TO-LEFT SLIDING SUBPAGE OVERLAY (Algorithm, Verification, Theme, Language, Tips, Help, Terms, Policy, Blocked) */}
+        {renderedSubView !== null && (
+          <Animated.View
+            {...subViewEdgeSwipeResponder.panHandlers}
+            style={[
+              styles.subViewContainer,
+              {
+                backgroundColor: colors.bg,
+                transform: [
+                  {
+                    translateX: subViewSlideAnim.interpolate({
+                      inputRange: [0, 1],
+                      outputRange: [SCREEN_WIDTH, 0],
+                    }),
+                  },
+                ],
+              },
+            ]}
+          >
+            <View
+              style={[
+                styles.header,
+                {
+                  paddingTop: Math.max(insets.top, Platform.OS === 'ios' ? 52 : 16),
+                  backgroundColor: colors.bg,
+                  borderBottomColor: colors.borderSubtle,
+                },
+              ]}
+            >
+              <TouchableOpacity
+                style={styles.backBtn}
+                onPress={handleBack}
+                hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
+                activeOpacity={0.7}
+              >
+                <Ionicons name="arrow-back" size={24} color={colors.textPrimary} />
+              </TouchableOpacity>
+              <Text style={[styles.headerTitle, { color: colors.textPrimary }]}>
+                {renderedSubView === 'verification' && verificationFlowStep !== null
+                  ? verificationFlowStep === 1
+                    ? 'Personal Details'
+                    : 'Durations'
+                  : renderedSubView === 'algorithm'
+                  ? algorithmFlowStep === 1
+                    ? 'Location'
+                    : algorithmFlowStep === 2
+                    ? 'Interests'
+                    : hasSavedAlgorithm
+                    ? 'Your Algorithm'
+                    : 'Algorithm'
+                  : getHeaderTitle(renderedSubView)}
+              </Text>
+              {renderedSubView === 'verification' &&
+              verificationFlowStep !== null &&
+              verificationFlowStep <= 2 ? (
+                <View style={[styles.stepBadge, { backgroundColor: colors.surface }]}>
+                  <Text style={[styles.stepBadgeText, { color: colors.textPrimary }]}>
+                    Step {verificationFlowStep} of 2
+                  </Text>
+                </View>
+              ) : renderedSubView === 'algorithm' &&
+                algorithmFlowStep > 0 &&
+                !hasSavedAlgorithm ? (
+                <View style={[styles.stepBadge, { backgroundColor: colors.surface }]}>
+                  <Text style={[styles.stepBadgeText, { color: colors.textPrimary }]}>
+                    Step {algorithmFlowStep} of 2
+                  </Text>
+                </View>
+              ) : renderedSubView === 'algorithm' &&
+                algorithmFlowStep === 0 &&
+                hasSavedAlgorithm ? (
+                <TouchableOpacity
+                  onPress={() => {
+                    triggerHaptic();
+                    setShowAlgorithmResetDialog(true);
+                  }}
+                  hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                  activeOpacity={0.7}
+                  style={{ minWidth: 40, alignItems: 'flex-end' }}
+                >
+                  <Text style={[styles.headerResetText, { color: colors.danger }]}>
+                    Reset
+                  </Text>
+                </TouchableOpacity>
+              ) : (
+                <View style={{ width: 40 }} />
+              )}
+            </View>
+
+            <ScrollView
+              ref={scrollRef}
+              showsVerticalScrollIndicator={false}
+              contentContainerStyle={styles.scrollContent}
+              keyboardShouldPersistTaps="handled"
+            >
+              {renderedSubView === 'algorithm' ? (
+                <AlgorithmView
+                  currentSeller={currentSeller}
+                  onPreferencesSaved={onAlgorithmUpdated}
+                  onSellerUpdated={onSellerUpdated}
+                  currentStep={algorithmFlowStep}
+                  onStepChange={setAlgorithmFlowStep}
+                  onSavedStateChange={setHasSavedAlgorithm}
+                  resetSignal={algorithmResetSignal}
+                />
+              ) : renderedSubView === 'verification' ? (
+                <VerificationView
+                  currentSeller={currentSeller}
+                  onSellerUpdated={onSellerUpdated}
+                  flowStep={verificationFlowStep}
+                  onFlowStepChange={setVerificationFlowStep}
+                  onRequestScrollUp={handleRequestScrollUp}
+                  coinsBalance={coinsBalance}
+                  onDeductCoins={onDeductCoins}
+                  onOpenRecharge={() => setShowInlineRecharge(true)}
+                />
+              ) : renderedSubView === 'tips' ? (
+                <TipsView />
+              ) : renderedSubView === 'help' ? (
+                <HelpView />
+              ) : renderedSubView === 'terms' ? (
+                <TermsView />
+              ) : renderedSubView === 'privacy' ? (
+                <PolicyView />
+              ) : renderedSubView === 'theme' ? (
+                <ThemeView
+                  selectedTheme={selectedTheme}
+                  onSelectTheme={onSelectTheme}
+                />
+              ) : renderedSubView === 'language' ? (
+                <LanguageView
+                  selectedLanguage={selectedLanguage}
+                  onSelectLanguage={onSelectLanguage}
+                />
+              ) : renderedSubView === 'blocked' ? (
+                <BlockedAccountsView
+                  currentSeller={currentSeller}
+                  unblockingId={isUnblocking && pendingUnblock ? pendingUnblock.id : null}
+                  onRequestUnblock={(entry) => {
+                    triggerHaptic();
+                    setPendingUnblock(entry);
+                  }}
+                />
+              ) : null}
+            </ScrollView>
+          </Animated.View>
+        )}
 
         <CenteredConfirmDialog
           inline={true}
@@ -593,6 +951,23 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
           onConfirm={() => {
             setShowAlgorithmDiscardDialog(false);
             setAlgorithmFlowStep(0);
+          }}
+        />
+
+        <CenteredConfirmDialog
+          inline={true}
+          visible={showAlgorithmResetDialog}
+          title="Reset algorithm?"
+          message="Your feed will return to default discovery until you set it up again."
+          iconName="refresh-outline"
+          iconColor={colors.danger}
+          cancelText="Cancel"
+          confirmText="Reset"
+          isDestructive={true}
+          onCancel={() => setShowAlgorithmResetDialog(false)}
+          onConfirm={() => {
+            setShowAlgorithmResetDialog(false);
+            setAlgorithmResetSignal((prev) => prev + 1);
           }}
         />
 
@@ -617,7 +992,11 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
           inline={true}
           visible={showLogoutConfirmDialog}
           title="Log out of Nia?"
-          message="Are you sure you want to log out? You'll need to sign in again to access your store, listings, and wallet."
+          message={
+            savedAccountsCount > 1
+              ? `Log out of ${currentSeller?.full_name || 'this account'}? You'll be switched to your other signed-in account.`
+              : "Are you sure you want to log out? You'll need to sign in again to access your store, listings, and wallet."
+          }
           iconName="log-out-outline"
           iconColor={colors.danger}
           cancelText="Cancel"
@@ -680,17 +1059,52 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
           visible={showInlineRecharge}
           onClose={() => setShowInlineRecharge(false)}
           sellerId={currentSeller?.id}
+          sellerPhone={currentSeller?.phone}
           coinsBalance={coinsBalance}
           onRechargeSuccess={(addedCoins) => {
             onCoinsRecharged?.(addedCoins);
           }}
         />
-      </View>
-    </Modal>
+        </View>
+      </Animated.View>
+    </View>
   );
 };
 
 const styles = StyleSheet.create({
+  root: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 280,
+    elevation: 280,
+  },
+  backdrop: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: 'rgba(0, 0, 0, 0.32)',
+  },
+  pageContainer: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+  },
+  subViewContainer: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 120,
+    elevation: 120,
+  },
   container: {
     flex: 1,
     backgroundColor: '#FFFFFF',
@@ -730,6 +1144,10 @@ const styles = StyleSheet.create({
     fontSize: 12,
     fontWeight: '700',
     color: '#000000',
+  },
+  headerResetText: {
+    fontSize: 14,
+    fontWeight: '700',
   },
   scrollContent: {
     paddingHorizontal: 16,

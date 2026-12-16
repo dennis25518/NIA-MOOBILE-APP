@@ -1,14 +1,14 @@
-import React, { useRef, useState, useEffect, useMemo } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Modal,
-  View,
-  Text,
-  StyleSheet,
-  TouchableOpacity,
-  ScrollView,
-  TextInput,
   ActivityIndicator,
+  Keyboard,
   Platform,
+  ScrollView,
+  StyleSheet,
+  Text,
+  TextInput,
+  TouchableOpacity,
+  View,
 } from 'react-native';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -17,17 +17,18 @@ import { Ionicons } from '@expo/vector-icons';
 import { Image } from 'expo-image';
 import * as Haptics from 'expo-haptics';
 import {
-  CoinPackage,
-  COIN_PACKAGES,
   COIN_EXCHANGE_CONFIG,
+  COIN_PACKAGES,
+  CoinPackage,
   PaymentNetwork,
 } from '../../types/marketplace';
-import { useTheme, ThemeColors } from '../../lib/core/themeContext';
+import { ThemeColors, useTheme } from '../../lib/core/themeContext';
 import {
+  fetchPaymentOrderById,
   initiateMobileMoneyDeposit,
   subscribeToPaymentOrder,
-  fetchPaymentOrderById,
 } from '../../lib/commerce/walletService';
+import { SlidePageOverlay } from '../common/SlidePageOverlay';
 
 const NIA_COIN_SVG = require('../../assets/coin.svg');
 
@@ -60,10 +61,45 @@ const PAYMENT_NETWORKS: PaymentNetwork[] = [
   { id: 'Halopesa', logo: require('../../assets/mobile networks/Halotel.svg') },
 ];
 
+const RECHARGE_PACKS = COIN_PACKAGES.filter((p) => p.id !== 'pack_super').slice(0, 3);
+
+function formatLocalTzPhone(raw?: string | null): string {
+  const digits = String(raw || '').replace(/\D/g, '');
+  if (!digits) return '';
+  if (digits.startsWith('255') && digits.length >= 12) {
+    return `0${digits.slice(3, 12)}`;
+  }
+  if (digits.startsWith('0')) {
+    return digits.slice(0, 10);
+  }
+  if (digits.length === 9) {
+    return `0${digits}`;
+  }
+  return digits.slice(0, 10);
+}
+
+function detectTzNetworkFromPhone(raw: string): string | null {
+  let digits = String(raw || '').replace(/\D/g, '');
+  if (!digits) return null;
+  if (digits.startsWith('255')) {
+    digits = digits.slice(3);
+  } else if (digits.startsWith('0')) {
+    digits = digits.slice(1);
+  }
+  if (digits.length < 2) return null;
+  const prefix = digits.slice(0, 2);
+  if (['74', '75', '76', '79'].includes(prefix)) return 'M-Pesa';
+  if (['65', '67', '71', '77'].includes(prefix)) return 'Tigo Pesa';
+  if (['68', '69', '78'].includes(prefix)) return 'Airtel Money';
+  if (['61', '62'].includes(prefix)) return 'Halopesa';
+  return null;
+}
+
 interface CoinRechargeModalProps {
   visible: boolean;
   onClose: () => void;
   sellerId?: string;
+  sellerPhone?: string | null;
   coinsBalance: number;
   initialPack?: CoinPackage | null;
   onRechargeSuccess?: (addedCoins: number) => void;
@@ -75,6 +111,7 @@ export const CoinRechargeModal: React.FC<CoinRechargeModalProps> = ({
   visible,
   onClose,
   sellerId,
+  sellerPhone,
   coinsBalance,
   initialPack = null,
   onRechargeSuccess,
@@ -85,17 +122,24 @@ export const CoinRechargeModal: React.FC<CoinRechargeModalProps> = ({
   const styles = useMemo(() => createStyles(colors), [colors]);
   const insets = useSafeAreaInsets();
   const rechargeScrollRef = useRef<any>(null);
+  const amountInputRef = useRef<any>(null);
 
-  const [selectedCoinPack, setSelectedCoinPack] = useState<CoinPackage>(
-    initialPack || COIN_PACKAGES[1]
+  const [amountTzsInput, setAmountTzsInput] = useState<string>(
+    initialPack ? String(initialPack.priceNum) : ''
   );
-  const [isCustomAmount, setIsCustomAmount] = useState(false);
-  const [customTzsInput, setCustomTzsInput] = useState('');
-  const [rechargeProvider, setRechargeProvider] = useState<string | null>(null);
-  const [rechargePhone, setRechargePhone] = useState('');
+  const [rechargeProvider, setRechargeProvider] = useState<string | null>(() => {
+    const prefilled = formatLocalTzPhone(sellerPhone);
+    return detectTzNetworkFromPhone(prefilled);
+  });
+  const [providerLockedManually, setProviderLockedManually] = useState(false);
+  const [rechargePhone, setRechargePhone] = useState<string>(() =>
+    formatLocalTzPhone(sellerPhone)
+  );
   const [isPhoneFocused, setIsPhoneFocused] = useState(false);
   const [isProcessingRecharge, setIsProcessingRecharge] = useState(false);
-  const [paymentStage, setPaymentStage] = useState<'form' | 'awaiting_pin' | 'success' | 'failed'>('form');
+  const [paymentStage, setPaymentStage] = useState<
+    'form' | 'awaiting_pin' | 'success' | 'failed'
+  >('form');
   const [pendingOrder, setPendingOrder] = useState<{
     orderId: string;
     reference: string;
@@ -110,12 +154,33 @@ export const CoinRechargeModal: React.FC<CoinRechargeModalProps> = ({
   const completedRef = useRef(false);
 
   useEffect(() => {
-    if (visible && initialPack) {
-      setSelectedCoinPack(initialPack);
-      setIsCustomAmount(false);
-      setCustomTzsInput('');
+    if (!visible) return;
+    completedRef.current = false;
+    setPaymentStage('form');
+    setPendingOrder(null);
+    setPaymentError(null);
+    setIsProcessingRecharge(false);
+    setIsCheckingStatus(false);
+    setCreditedCoins(0);
+
+    if (initialPack) {
+      setAmountTzsInput(String(initialPack.priceNum));
+    } else {
+      setAmountTzsInput('');
     }
-  }, [visible, initialPack]);
+
+    const prefilledPhone = formatLocalTzPhone(sellerPhone);
+    setRechargePhone(prefilledPhone);
+    setProviderLockedManually(false);
+    setRechargeProvider(detectTzNetworkFromPhone(prefilledPhone));
+
+    if (!initialPack) {
+      const focusTimer = setTimeout(() => {
+        amountInputRef.current?.focus();
+      }, 240);
+      return () => clearTimeout(focusTimer);
+    }
+  }, [visible, initialPack, sellerPhone]);
 
   // Live Realtime + 4s fallback polling while awaiting USSD PIN confirmation
   useEffect(() => {
@@ -127,14 +192,18 @@ export const CoinRechargeModal: React.FC<CoinRechargeModalProps> = ({
       if (completedRef.current) return;
       if (status === 'completed') {
         completedRef.current = true;
-        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(() => {});
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success).catch(
+          () => {}
+        );
         setCreditedCoins(pendingOrder.coinsToCredit);
         setPaymentStage('success');
         onRechargeSuccess?.(pendingOrder.coinsToCredit);
         onRefreshWallet?.();
       } else if (status === 'failed' || status === 'expired') {
         completedRef.current = true;
-        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(() => {});
+        Haptics.notificationAsync(Haptics.NotificationFeedbackType.Error).catch(
+          () => {}
+        );
         setPaymentError(
           failureReason ||
             (status === 'expired'
@@ -162,42 +231,52 @@ export const CoinRechargeModal: React.FC<CoinRechargeModalProps> = ({
     };
   }, [visible, paymentStage, pendingOrder, onRechargeSuccess, onRefreshWallet]);
 
-  const triggerHaptic = () => Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+  const triggerHaptic = (
+    style: Haptics.ImpactFeedbackStyle = Haptics.ImpactFeedbackStyle.Light
+  ) => {
+    try {
+      Haptics.impactAsync(style);
+    } catch {}
+  };
 
-  // Derived active amount & coins (Preset vs. Custom)
-  const parsedCustomTzs = parseInt(customTzsInput.replace(/[^0-9]/g, ''), 10) || 0;
-  const activeTzsAmount = isCustomAmount ? parsedCustomTzs : selectedCoinPack.priceNum;
-  const activeCoinsAmount = isCustomAmount
-    ? Math.floor(parsedCustomTzs / COIN_EXCHANGE_CONFIG.TZS_PER_COIN)
-    : selectedCoinPack.coins;
-  const activePackLabel = isCustomAmount ? 'Custom Recharge' : selectedCoinPack.name;
+  const activeTzsAmount =
+    parseInt(amountTzsInput.replace(/[^0-9]/g, ''), 10) || 0;
+  const activeCoinsAmount = Math.floor(
+    activeTzsAmount / COIN_EXCHANGE_CONFIG.TZS_PER_COIN
+  );
+  const formattedDisplayAmount =
+    activeTzsAmount > 0 ? activeTzsAmount.toLocaleString('en-US') : '';
 
   const isAmountBelowMin =
-    isCustomAmount &&
-    customTzsInput.trim().length > 0 &&
-    parsedCustomTzs < COIN_EXCHANGE_CONFIG.MIN_RECHARGE_TZS;
-  const isAmountValid = activeTzsAmount >= COIN_EXCHANGE_CONFIG.MIN_RECHARGE_TZS && activeCoinsAmount > 0;
+    amountTzsInput.trim().length > 0 &&
+    activeTzsAmount < COIN_EXCHANGE_CONFIG.MIN_RECHARGE_TZS;
+  const isAmountValid =
+    activeTzsAmount >= COIN_EXCHANGE_CONFIG.MIN_RECHARGE_TZS &&
+    activeCoinsAmount > 0;
 
   const phoneDigits = rechargePhone.replace(/\D/g, '');
   const isPhoneValid = phoneDigits.length >= 9;
 
-  const canPay = Boolean(rechargeProvider) && isAmountValid && isPhoneValid && !isProcessingRecharge;
+  const canPay =
+    Boolean(rechargeProvider) &&
+    isAmountValid &&
+    isPhoneValid &&
+    !isProcessingRecharge;
 
   const handleClose = () => {
     triggerHaptic();
     onClose();
-    completedRef.current = false;
-    setPaymentStage('form');
-    setPendingOrder(null);
-    setPaymentError(null);
-    setIsProcessingRecharge(false);
-    setIsCheckingStatus(false);
-    setRechargeProvider(null);
-    setRechargePhone('');
-    setIsPhoneFocused(false);
-    setIsCustomAmount(false);
-    setCustomTzsInput('');
-    setCreditedCoins(0);
+  };
+
+  const handlePhoneChange = (text: string) => {
+    const cleaned = text.replace(/[^0-9]/g, '').slice(0, 12);
+    setRechargePhone(cleaned);
+    if (!providerLockedManually) {
+      const detected = detectTzNetworkFromPhone(cleaned);
+      if (detected) {
+        setRechargeProvider(detected);
+      }
+    }
   };
 
   const handleConfirmRecharge = async () => {
@@ -222,7 +301,9 @@ export const CoinRechargeModal: React.FC<CoinRechargeModalProps> = ({
       });
 
       if (!res.ok || !res.orderId || !res.reference) {
-        setPaymentError(res.error || 'Could not send USSD prompt. Please try again.');
+        setPaymentError(
+          res.error || 'Could not send USSD prompt. Please try again.'
+        );
         setPaymentStage('failed');
         return;
       }
@@ -237,7 +318,9 @@ export const CoinRechargeModal: React.FC<CoinRechargeModalProps> = ({
       });
       setPaymentStage('awaiting_pin');
     } catch (err: any) {
-      setPaymentError(err?.message || 'Unexpected error while starting payment.');
+      setPaymentError(
+        err?.message || 'Unexpected error while starting payment.'
+      );
       setPaymentStage('failed');
     } finally {
       setIsProcessingRecharge(false);
@@ -266,206 +349,194 @@ export const CoinRechargeModal: React.FC<CoinRechargeModalProps> = ({
     }
   };
 
-  if (!visible) return null;
-
-  const rechargeBody = (
+  return (
+    <SlidePageOverlay
+      visible={visible}
+      onClose={handleClose}
+      zIndex={inline ? 500 : 295}
+      disableEdgeSwipe={isProcessingRecharge}
+    >
       <View style={{ flex: 1, backgroundColor: colors.bg }}>
         <StatusBar style={colors.statusBar} />
-        {/* Fixed Header */}
+
+        {/* Minimal Header Bar */}
         <View
           style={[
-            styles.rechargeFullHeader,
+            styles.headerBar,
             { paddingTop: Math.max(insets.top, Platform.OS === 'ios' ? 52 : 16) },
           ]}
         >
           <TouchableOpacity
-            style={styles.rechargeFullBackBtn}
+            style={styles.headerBackBtn}
             onPress={handleClose}
             hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
             activeOpacity={0.7}
           >
-            <Ionicons name="arrow-back" size={24} color={colors.textPrimary} />
+            <Ionicons name="arrow-back" size={23} color={colors.textPrimary} />
           </TouchableOpacity>
-          <Text style={styles.rechargeFullTitle}>Recharge</Text>
-          <View style={{ width: 40 }} />
+          <Text style={styles.headerTitle}>Add Coins</Text>
+          <View style={styles.headerSideSpacer} />
         </View>
 
         {paymentStage === 'success' ? (
-          <View style={styles.rechargeSuccessRoot}>
-            {/* Optically Centered Hero Receipt */}
-            <View style={styles.rechargeFullSuccessContainer}>
-              <View style={styles.rechargeSuccessHalo}>
-                <Ionicons name="checkmark-circle" size={56} color="#059669" />
+          <View style={styles.stageRoot}>
+            <View style={styles.stageBody}>
+              <View style={styles.stageHeroCenter}>
+                <View style={[styles.stageHalo, styles.stageHaloSuccess]}>
+                  <Ionicons name="checkmark" size={32} color="#059669" />
+                </View>
+                <Text style={styles.stageTitle}>Coins Added</Text>
+                <Text style={styles.stageBigAmountPositive}>
+                  +{creditedCoins.toLocaleString('en-US')} Coins
+                </Text>
               </View>
 
-              <Text style={styles.rechargeSuccessTitle}>Recharge Successful!</Text>
-              <Text style={styles.rechargeSuccessSub}>
-                +{creditedCoins.toLocaleString('en-US')} Coins added to your NIA wallet
-              </Text>
-
-              {/* Signature Obsidian Receipt & Updated Balance Card */}
-              <View style={styles.rechargeSuccessBalanceCard}>
-                <Text style={styles.rechargeSuccessBalanceLabel}>UPDATED BALANCE</Text>
-                <View style={styles.rechargeSuccessBalanceRow}>
-                  <NiaCoinIcon size={28} style={{ marginRight: 8 }} />
-                  <Text style={styles.rechargeSuccessBalanceValue}>
-                    {coinsBalance.toLocaleString('en-US')}
+              <View style={styles.stageDetailsList}>
+                <View style={styles.stageDetailRow}>
+                  <Text style={styles.stageDetailLabel}>Updated Balance</Text>
+                  <Text style={styles.stageDetailValue}>
+                    {coinsBalance.toLocaleString('en-US')} Coins
                   </Text>
                 </View>
-
-                <View style={styles.rechargeSuccessDivider} />
-
-                <View style={styles.rechargeReceiptMetaRow}>
-                  <View style={styles.rechargeReceiptMetaCol}>
-                    <Text style={styles.rechargeReceiptMetaLabel}>Amount Paid</Text>
-                    <Text style={styles.rechargeReceiptMetaVal}>
-                      {(pendingOrder?.amountTzs || activeTzsAmount).toLocaleString('en-US')} TZS
-                    </Text>
-                  </View>
-                  <View style={[styles.rechargeReceiptMetaCol, { alignItems: 'flex-end' }]}>
-                    <Text style={styles.rechargeReceiptMetaLabel}>Method</Text>
-                    <Text style={styles.rechargeReceiptMetaVal}>
-                      {pendingOrder?.provider || rechargeProvider || 'Mobile Money'}
-                    </Text>
-                  </View>
+                <View style={styles.stageDetailDivider} />
+                <View style={styles.stageDetailRow}>
+                  <Text style={styles.stageDetailLabel}>Amount Paid</Text>
+                  <Text style={styles.stageDetailValue}>
+                    {(pendingOrder?.amountTzs || activeTzsAmount).toLocaleString(
+                      'en-US'
+                    )}{' '}
+                    TZS
+                  </Text>
+                </View>
+                <View style={styles.stageDetailDivider} />
+                <View style={styles.stageDetailRow}>
+                  <Text style={styles.stageDetailLabel}>Method</Text>
+                  <Text style={styles.stageDetailValue}>
+                    {pendingOrder?.provider || rechargeProvider || 'Mobile Money'}
+                  </Text>
                 </View>
               </View>
             </View>
 
-            {/* Clean Bottom Pinned Done Button */}
             <View
               style={[
-                styles.rechargeSuccessFooter,
+                styles.stickyFooter,
                 { paddingBottom: Math.max(insets.bottom, 20) },
               ]}
             >
               <TouchableOpacity
-                style={styles.rechargeDoneBtn}
+                style={styles.primaryPillBtn}
                 onPress={handleClose}
-                activeOpacity={0.88}
+                activeOpacity={0.86}
               >
-                <Text style={styles.rechargeDoneBtnText}>Done</Text>
+                <Text style={styles.primaryPillBtnText}>Done</Text>
               </TouchableOpacity>
             </View>
           </View>
         ) : paymentStage === 'awaiting_pin' ? (
-          <View style={styles.rechargeSuccessRoot}>
-            <View style={styles.rechargeFullSuccessContainer}>
-              <View
-                style={[
-                  styles.rechargeSuccessHalo,
-                  { backgroundColor: colors.surfaceElevated, borderWidth: 1, borderColor: colors.border },
-                ]}
-              >
-                <ActivityIndicator size="large" color={colors.textPrimary} />
+          <View style={styles.stageRoot}>
+            <View style={styles.stageBody}>
+              <View style={styles.stageHeroCenter}>
+                <View style={[styles.stageHalo, styles.stageHaloPending]}>
+                  <ActivityIndicator size="large" color={colors.textPrimary} />
+                </View>
+                <Text style={styles.stageTitle}>Check your phone</Text>
+                <Text style={styles.stageSubtitle}>
+                  Enter your {pendingOrder?.provider || rechargeProvider} PIN sent to{' '}
+                  {pendingOrder?.phone || rechargePhone}
+                </Text>
+                <Text style={styles.stageBigAmount}>
+                  +{(pendingOrder?.coinsToCredit || activeCoinsAmount).toLocaleString(
+                    'en-US'
+                  )}{' '}
+                  Coins
+                </Text>
               </View>
 
-              <Text style={styles.rechargeSuccessTitle}>Check Your Phone</Text>
-              <Text style={[styles.rechargeSuccessSub, { textAlign: 'center', paddingHorizontal: 16 }]}>
-                A {pendingOrder?.provider || rechargeProvider} USSD prompt was sent to{' '}
-                +{pendingOrder?.phone || rechargePhone}. Enter your Mobile Money PIN to complete payment.
-              </Text>
-
-              <View style={styles.rechargeSuccessBalanceCard}>
-                <Text style={styles.rechargeSuccessBalanceLabel}>PENDING RECHARGE</Text>
-                <View style={styles.rechargeSuccessBalanceRow}>
-                  <NiaCoinIcon size={28} style={{ marginRight: 8 }} />
-                  <Text style={styles.rechargeSuccessBalanceValue}>
-                    +{(pendingOrder?.coinsToCredit || activeCoinsAmount).toLocaleString('en-US')}
+              <View style={styles.stageDetailsList}>
+                <View style={styles.stageDetailRow}>
+                  <Text style={styles.stageDetailLabel}>Amount</Text>
+                  <Text style={styles.stageDetailValue}>
+                    {(pendingOrder?.amountTzs || activeTzsAmount).toLocaleString(
+                      'en-US'
+                    )}{' '}
+                    TZS
                   </Text>
                 </View>
-
-                <View style={styles.rechargeSuccessDivider} />
-
-                <View style={styles.rechargeReceiptMetaRow}>
-                  <View style={styles.rechargeReceiptMetaCol}>
-                    <Text style={styles.rechargeReceiptMetaLabel}>Amount</Text>
-                    <Text style={styles.rechargeReceiptMetaVal}>
-                      {(pendingOrder?.amountTzs || activeTzsAmount).toLocaleString('en-US')} TZS
-                    </Text>
-                  </View>
-                  <View style={[styles.rechargeReceiptMetaCol, { alignItems: 'flex-end' }]}>
-                    <Text style={styles.rechargeReceiptMetaLabel}>Reference</Text>
-                    <Text style={[styles.rechargeReceiptMetaVal, { fontSize: 11.5 }]} numberOfLines={1}>
-                      {pendingOrder?.reference || '—'}
-                    </Text>
-                  </View>
+                <View style={styles.stageDetailDivider} />
+                <View style={styles.stageDetailRow}>
+                  <Text style={styles.stageDetailLabel}>Method</Text>
+                  <Text style={styles.stageDetailValue}>
+                    {pendingOrder?.provider || rechargeProvider || 'Mobile Money'}
+                  </Text>
+                </View>
+                <View style={styles.stageDetailDivider} />
+                <View style={styles.stageDetailRow}>
+                  <Text style={styles.stageDetailLabel}>Reference</Text>
+                  <Text
+                    style={styles.stageDetailValue}
+                    numberOfLines={1}
+                  >
+                    {pendingOrder?.reference || '—'}
+                  </Text>
                 </View>
               </View>
-
-              <Text
-                style={{
-                  fontSize: 12,
-                  color: colors.textSecondary,
-                  textAlign: 'center',
-                  marginTop: 14,
-                  paddingHorizontal: 12,
-                  lineHeight: 18,
-                }}
-              >
-                Your wallet will update automatically within ~25 seconds after you confirm your PIN.
-              </Text>
             </View>
 
             <View
               style={[
-                styles.rechargeSuccessFooter,
-                { paddingBottom: Math.max(insets.bottom, 20), gap: 10 },
+                styles.stickyFooter,
+                { paddingBottom: Math.max(insets.bottom, 20), gap: 8 },
               ]}
             >
               <TouchableOpacity
-                style={styles.rechargeDoneBtn}
+                style={styles.primaryPillBtn}
                 onPress={handleManualStatusCheck}
                 disabled={isCheckingStatus}
-                activeOpacity={0.88}
+                activeOpacity={0.86}
               >
                 {isCheckingStatus ? (
                   <ActivityIndicator size="small" color={colors.primaryText} />
                 ) : (
-                  <Text style={styles.rechargeDoneBtnText}>I&apos;ve Paid — Check Status</Text>
+                  <Text style={styles.primaryPillBtnText}>
+                    I&apos;ve Paid — Check Status
+                  </Text>
                 )}
               </TouchableOpacity>
               <TouchableOpacity
-                style={{
-                  height: 44,
-                  alignItems: 'center',
-                  justifyContent: 'center',
-                }}
+                style={styles.quietTextBtn}
                 onPress={handleClose}
                 activeOpacity={0.75}
               >
-                <Text style={{ fontSize: 14, fontWeight: '600', color: colors.textSecondary }}>
+                <Text style={styles.quietTextBtnLabel}>
                   Close &amp; Wait in Background
                 </Text>
               </TouchableOpacity>
             </View>
           </View>
         ) : paymentStage === 'failed' ? (
-          <View style={styles.rechargeSuccessRoot}>
-            <View style={styles.rechargeFullSuccessContainer}>
-              <View
-                style={[
-                  styles.rechargeSuccessHalo,
-                  { backgroundColor: 'rgba(220, 38, 38, 0.12)' },
-                ]}
-              >
-                <Ionicons name="close-circle" size={56} color="#DC2626" />
+          <View style={styles.stageRoot}>
+            <View style={[styles.stageBody, { justifyContent: 'center' }]}>
+              <View style={styles.stageHeroCenter}>
+                <View style={[styles.stageHalo, styles.stageHaloFailed]}>
+                  <Ionicons name="close" size={32} color={colors.danger} />
+                </View>
+                <Text style={styles.stageTitle}>Payment Not Completed</Text>
+                <Text style={styles.stageSubtitle}>
+                  {paymentError ||
+                    'Your mobile money payment could not be completed. No coins were charged.'}
+                </Text>
               </View>
-
-              <Text style={styles.rechargeSuccessTitle}>Payment Not Completed</Text>
-              <Text style={[styles.rechargeSuccessSub, { textAlign: 'center', paddingHorizontal: 18 }]}>
-                {paymentError || 'Your mobile money payment could not be completed. No coins were charged.'}
-              </Text>
             </View>
 
             <View
               style={[
-                styles.rechargeSuccessFooter,
-                { paddingBottom: Math.max(insets.bottom, 20), gap: 10 },
+                styles.stickyFooter,
+                { paddingBottom: Math.max(insets.bottom, 20) },
               ]}
             >
               <TouchableOpacity
-                style={styles.rechargeDoneBtn}
+                style={styles.primaryPillBtn}
                 onPress={() => {
                   triggerHaptic();
                   completedRef.current = false;
@@ -473,9 +544,9 @@ export const CoinRechargeModal: React.FC<CoinRechargeModalProps> = ({
                   setPendingOrder(null);
                   setPaymentStage('form');
                 }}
-                activeOpacity={0.88}
+                activeOpacity={0.86}
               >
-                <Text style={styles.rechargeDoneBtnText}>Try Again</Text>
+                <Text style={styles.primaryPillBtnText}>Try Again</Text>
               </TouchableOpacity>
             </View>
           </View>
@@ -488,225 +559,188 @@ export const CoinRechargeModal: React.FC<CoinRechargeModalProps> = ({
             <ScrollView
               ref={rechargeScrollRef}
               showsVerticalScrollIndicator={false}
-              contentContainerStyle={styles.rechargeFullScroll}
+              contentContainerStyle={styles.scrollContent}
               keyboardShouldPersistTaps="handled"
             >
-              {/* 1. Signature Obsidian Summary Card */}
-              <View style={styles.rechargeHeroCard}>
-                <View style={styles.rechargeHeroLeft}>
-                  <NiaCoinIcon size={34} style={{ marginRight: 12 }} />
-                  <View>
-                    <Text style={styles.rechargeHeroCoins}>
-                      {activeCoinsAmount.toLocaleString('en-US')} Coins
-                    </Text>
-                    <Text style={styles.rechargeHeroName}>{activePackLabel}</Text>
-                  </View>
-                </View>
-                <View style={styles.rechargeHeroRight}>
-                  <Text style={styles.rechargeHeroPrice}>
-                    {activeTzsAmount.toLocaleString('en-US')} TZS
-                  </Text>
-                  <Text style={styles.rechargeHeroRate}>
-                    1 Coin = {COIN_EXCHANGE_CONFIG.TZS_PER_COIN} TZS
-                  </Text>
-                </View>
-              </View>
+              {/* 1. Open Minimalist Amount Hero */}
+              <View style={styles.amountHeroSection}>
+                <Text style={styles.amountHeroLabel}>Amount (TZS)</Text>
 
-              {/* Quick Package Switcher */}
-              <View style={styles.sectionHeaderRow}>
-                <Text style={styles.rechargeSectionLabel}>Choose Amount</Text>
                 <TouchableOpacity
-                  onPress={() => {
-                    triggerHaptic();
-                    setIsCustomAmount((prev) => !prev);
-                  }}
-                  activeOpacity={0.75}
+                  activeOpacity={1}
+                  onPress={() => amountInputRef.current?.focus()}
+                  style={styles.amountInputRow}
                 >
-                  <Text style={styles.customToggleText}>
-                    {isCustomAmount ? 'Use Preset Packs' : 'Enter Custom Amount'}
-                  </Text>
+                  <TextInput
+                    ref={amountInputRef}
+                    style={styles.amountInputText}
+                    value={formattedDisplayAmount}
+                    onChangeText={(txt) =>
+                      setAmountTzsInput(txt.replace(/[^0-9]/g, '').slice(0, 7))
+                    }
+                    keyboardType="number-pad"
+                    placeholder="0"
+                    placeholderTextColor={colors.textMuted}
+                    selectionColor={colors.textPrimary}
+                    caretHidden={false}
+                    maxLength={9}
+                  />
+                  <Text style={styles.amountCurrencySuffix}>TZS</Text>
                 </TouchableOpacity>
-              </View>
 
-              {isCustomAmount ? (
-                <View style={styles.customAmountWrap}>
-                  <View
-                    style={[
-                      styles.customInputBox,
-                      isAmountBelowMin && styles.customInputBoxError,
-                    ]}
-                  >
-                    <Text style={styles.customCurrencyPrefix}>TZS</Text>
-                    <TextInput
-                      style={styles.customAmountInput}
-                      value={customTzsInput}
-                      onChangeText={(txt) => setCustomTzsInput(txt.replace(/[^0-9]/g, ''))}
-                      keyboardType="number-pad"
-                      placeholder={`Min. ${COIN_EXCHANGE_CONFIG.MIN_RECHARGE_TZS.toLocaleString('en-US')}`}
-                      placeholderTextColor="#94A3B8"
-                      autoFocus
-                    />
-                    <Text style={styles.customCoinsPreview}>
-                      = {activeCoinsAmount.toLocaleString('en-US')} Coins
-                    </Text>
-                  </View>
-                  {isAmountBelowMin ? (
-                    <Text style={styles.customErrorText}>
-                      Minimum recharge is {COIN_EXCHANGE_CONFIG.MIN_RECHARGE_TZS.toLocaleString('en-US')} TZS ({COIN_EXCHANGE_CONFIG.MIN_RECHARGE_COINS} Coins).
-                    </Text>
-                  ) : (
-                    <Text style={styles.customHintText}>
-                      Min. {COIN_EXCHANGE_CONFIG.MIN_RECHARGE_TZS.toLocaleString('en-US')} TZS ({COIN_EXCHANGE_CONFIG.MIN_RECHARGE_COINS} Coins)
-                    </Text>
-                  )}
+                <View style={styles.coinsEquivalentRow}>
+                  <NiaCoinIcon size={16} style={{ marginRight: 5 }} />
+                  <Text style={styles.coinsEquivalentText}>
+                    +{activeCoinsAmount.toLocaleString('en-US')} Coins
+                  </Text>
                 </View>
-              ) : (
-                <>
-                  <View style={styles.rechargeQuickSwitcherRow}>
-                    {COIN_PACKAGES.map((pack) => {
-                      const isSel = selectedCoinPack.id === pack.id;
-                      return (
-                        <TouchableOpacity
-                          key={pack.id}
-                          style={[
-                            styles.rechargeQuickSwitchTile,
-                            isSel && styles.rechargeQuickSwitchTileSelected,
-                          ]}
-                          onPress={() => {
-                            triggerHaptic();
-                            setSelectedCoinPack(pack);
-                          }}
-                          activeOpacity={0.7}
-                        >
-                          <View style={{ flexDirection: 'row', alignItems: 'center', marginBottom: 2 }}>
-                            <NiaCoinIcon size={14} style={{ marginRight: 4 }} />
-                            <Text
-                              style={[
-                                styles.rechargeQuickSwitchCoins,
-                                isSel && styles.rechargeQuickSwitchCoinsSelected,
-                              ]}
-                            >
-                              {pack.coins.toLocaleString()}
-                            </Text>
-                          </View>
+
+                {isAmountBelowMin && (
+                  <Text style={styles.amountErrorText}>
+                    Minimum is{' '}
+                    {COIN_EXCHANGE_CONFIG.MIN_RECHARGE_TZS.toLocaleString('en-US')}{' '}
+                    TZS
+                  </Text>
+                )}
+
+                {/* 3 Sleek Quick-Fill Pills */}
+                <View style={styles.quickPacksRow}>
+                  {RECHARGE_PACKS.map((pack) => {
+                    const isSelected = activeTzsAmount === pack.priceNum;
+                    return (
+                      <TouchableOpacity
+                        key={pack.id}
+                        style={[
+                          styles.quickPackPill,
+                          isSelected && styles.quickPackPillSelected,
+                        ]}
+                        onPress={() => {
+                          triggerHaptic();
+                          Keyboard.dismiss();
+                          setAmountTzsInput(String(pack.priceNum));
+                        }}
+                        activeOpacity={0.75}
+                      >
+                        <View style={styles.quickPackTop}>
+                          <NiaCoinIcon size={13} style={{ marginRight: 4 }} />
                           <Text
                             style={[
-                              styles.rechargeQuickSwitchPrice,
-                              isSel && styles.rechargeQuickSwitchPriceSelected,
+                              styles.quickPackCoins,
+                              isSelected && styles.quickPackCoinsSelected,
                             ]}
+                            numberOfLines={1}
+                            adjustsFontSizeToFit
                           >
-                            {pack.priceTzs} TZS
+                            {pack.coins.toLocaleString()}
                           </Text>
-                        </TouchableOpacity>
-                      );
-                    })}
-                  </View>
+                        </View>
+                        <Text
+                          style={[
+                            styles.quickPackPrice,
+                            isSelected && styles.quickPackPriceSelected,
+                          ]}
+                          numberOfLines={1}
+                          adjustsFontSizeToFit
+                        >
+                          {pack.priceTzs} TZS
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+              </View>
 
-                  <View style={styles.rechargeRateNoteRow}>
-                    <Ionicons name="information-circle-outline" size={14} color="#64748B" />
-                    <Text style={styles.rechargeRateNoteText}>
-                      Min. recharge: {COIN_EXCHANGE_CONFIG.MIN_RECHARGE_TZS.toLocaleString('en-US')} TZS ({COIN_EXCHANGE_CONFIG.MIN_RECHARGE_COINS} Coins)
-                    </Text>
-                  </View>
-                </>
-              )}
+              <View style={styles.sectionDivider} />
 
-              {/* 2. Mobile Money Selection (2x2 Grid with instant cached logos) */}
-              <Text style={styles.rechargeSectionLabel}>Select Payment Method</Text>
-              <View style={styles.rechargeNetworksGrid}>
+              {/* 2. Single 4-Logo Horizontal Network Strip */}
+              <Text style={styles.sectionLabel}>Mobile Money</Text>
+              <View style={styles.networksRow}>
                 {PAYMENT_NETWORKS.map((prov) => {
                   const isSel = rechargeProvider === prov.id;
                   return (
                     <TouchableOpacity
                       key={prov.id}
                       style={[
-                        styles.rechargeNetworkGridCard,
-                        isSel && styles.rechargeNetworkGridCardSelected,
+                        styles.networkTile,
+                        isSel && styles.networkTileSelected,
                       ]}
                       onPress={() => {
                         triggerHaptic();
+                        setProviderLockedManually(true);
                         setRechargeProvider(prov.id);
                       }}
-                      activeOpacity={0.7}
+                      activeOpacity={0.75}
                     >
                       <Image
                         source={prov.logo}
-                        style={styles.rechargeNetworkGridLogo}
+                        style={styles.networkLogo}
                         contentFit="contain"
                         cachePolicy="memory-disk"
                         priority="high"
                         transition={0}
                       />
-
-                      {isSel && (
-                        <View style={styles.rechargeNetworkCheckBadge}>
-                          <Ionicons name="checkmark-circle" size={18} color={colors.textPrimary} />
-                        </View>
-                      )}
                     </TouchableOpacity>
                   );
                 })}
               </View>
 
-              {/* 3. Phone Number Input (Revealed after selecting a network) */}
-              {rechargeProvider !== null && (
-                <View style={styles.rechargePhoneSectionWrap}>
-                  <Text style={styles.rechargeSectionLabel}>
-                    {rechargeProvider} Phone Number
-                  </Text>
-                  <View
-                    style={[
-                      styles.rechargeInputWrap,
-                      isPhoneFocused && styles.rechargeInputWrapActive,
-                    ]}
-                  >
-                    <View style={styles.phonePrefixChip}>
-                      <Text style={styles.phonePrefixText}>🇹🇿 +255</Text>
-                    </View>
-                    <TextInput
-                      style={styles.rechargeInput}
-                      value={rechargePhone}
-                      onChangeText={setRechargePhone}
-                      keyboardType="phone-pad"
-                      placeholder="07XX XXX XXX"
-                      placeholderTextColor="#94A3B8"
-                      maxLength={13}
-                      onFocus={() => {
-                        setIsPhoneFocused(true);
-                        setTimeout(() => {
-                          rechargeScrollRef.current?.scrollToEnd({ animated: true });
-                        }, 150);
-                      }}
-                      onBlur={() => {
-                        setIsPhoneFocused(false);
-                      }}
-                    />
-                    {isPhoneValid && (
-                      <Ionicons name="checkmark-circle" size={18} color="#059669" />
-                    )}
-                  </View>
-                  <Text style={styles.rechargeInputHint}>
-                    A {rechargeProvider} USSD PIN prompt will be sent to{' '}
-                    {rechargePhone.trim() ? rechargePhone.trim() : 'this number'}.
-                  </Text>
-                </View>
-              )}
-
-              {/* 4. Non-Refundable Notice */}
-              <View style={styles.rechargeNoticeBox}>
-                <Ionicons
-                  name="shield-checkmark-outline"
-                  size={17}
-                  color="#64748B"
-                  style={{ marginRight: 8, marginTop: 1 }}
+              {/* 3. Pre-Filled Clean Phone Number Input */}
+              <Text style={[styles.sectionLabel, { marginTop: 22 }]}>
+                Phone Number
+              </Text>
+              <View
+                style={[
+                  styles.phoneInputWrap,
+                  isPhoneFocused && styles.phoneInputWrapActive,
+                ]}
+              >
+                <Text style={styles.phonePrefixText}>+255</Text>
+                <View style={styles.phonePrefixDivider} />
+                <TextInput
+                  style={styles.phoneInput}
+                  value={rechargePhone}
+                  onChangeText={handlePhoneChange}
+                  keyboardType="phone-pad"
+                  placeholder="07XX XXX XXX"
+                  placeholderTextColor={colors.textMuted}
+                  maxLength={12}
+                  onFocus={() => {
+                    setIsPhoneFocused(true);
+                    setTimeout(() => {
+                      rechargeScrollRef.current?.scrollToEnd({
+                        animated: true,
+                      });
+                    }, 150);
+                  }}
+                  onBlur={() => setIsPhoneFocused(false)}
                 />
-                <Text style={styles.rechargeNoticeText}>
-                  Coins are instant store credits for post boosting and merchant verification. Unspent coins never expire.
-                </Text>
+                {isPhoneValid && (
+                  <Ionicons
+                    name="checkmark-circle"
+                    size={18}
+                    color="#059669"
+                    style={{ marginRight: rechargePhone.length > 0 ? 6 : 0 }}
+                  />
+                )}
+                {rechargePhone.length > 0 && (
+                  <TouchableOpacity
+                    onPress={() => {
+                      triggerHaptic();
+                      setRechargePhone('');
+                    }}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                  >
+                    <Ionicons
+                      name="close-circle"
+                      size={17}
+                      color={colors.textMuted}
+                    />
+                  </TouchableOpacity>
+                )}
               </View>
             </ScrollView>
 
-            {/* STICKY BOTTOM CHECKOUT BAR */}
+            {/* Sticky Bottom CTA */}
             <View
               style={[
                 styles.stickyFooter,
@@ -714,21 +748,31 @@ export const CoinRechargeModal: React.FC<CoinRechargeModalProps> = ({
               ]}
             >
               <TouchableOpacity
-                style={[styles.stickyPayBtn, !canPay && styles.stickyPayBtnDisabled]}
+                style={[
+                  styles.primaryPillBtn,
+                  !canPay && styles.primaryPillBtnDisabled,
+                ]}
                 onPress={handleConfirmRecharge}
                 disabled={!canPay}
-                activeOpacity={0.88}
+                activeOpacity={0.86}
               >
                 {isProcessingRecharge ? (
                   <View style={styles.processingRow}>
-                    <ActivityIndicator color={colors.primaryText} size="small" />
-                    <Text style={styles.stickyPayBtnText}>Sending USSD prompt...</Text>
+                    <ActivityIndicator
+                      color={colors.primaryText}
+                      size="small"
+                    />
+                    <Text style={styles.primaryPillBtnText}>
+                      Sending prompt...
+                    </Text>
                   </View>
                 ) : (
-                  <Text style={styles.stickyPayBtnText}>
+                  <Text style={styles.primaryPillBtnText}>
                     {isAmountValid
                       ? `Pay ${activeTzsAmount.toLocaleString('en-US')} TZS`
-                      : `Min. ${COIN_EXCHANGE_CONFIG.MIN_RECHARGE_TZS.toLocaleString('en-US')} TZS`}
+                      : `Min. ${COIN_EXCHANGE_CONFIG.MIN_RECHARGE_TZS.toLocaleString(
+                          'en-US'
+                        )} TZS`}
                   </Text>
                 )}
               </TouchableOpacity>
@@ -736,451 +780,328 @@ export const CoinRechargeModal: React.FC<CoinRechargeModalProps> = ({
           </KeyboardAvoidingView>
         )}
       </View>
-  );
-
-  if (inline) {
-    return (
-      <View
-        style={{
-          position: 'absolute',
-          top: 0,
-          left: 0,
-          right: 0,
-          bottom: 0,
-          backgroundColor: colors.bg,
-          zIndex: 500,
-          elevation: 500,
-        }}
-      >
-        {rechargeBody}
-      </View>
-    );
-  }
-
-  return (
-    <Modal
-      visible={visible}
-      animationType="slide"
-      presentationStyle="fullScreen"
-      onRequestClose={handleClose}
-    >
-      {rechargeBody}
-    </Modal>
+    </SlidePageOverlay>
   );
 };
 
-const createStyles = (colors: ThemeColors) => StyleSheet.create({
-  rechargeFullHeader: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 16,
-    paddingBottom: 14,
-    backgroundColor: colors.bg,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: colors.border,
-    zIndex: 100,
-  },
-  rechargeFullBackBtn: {
-    width: 40,
-    height: 40,
-    alignItems: 'center',
-    justifyContent: 'center',
-    borderRadius: 20,
-  },
-  rechargeFullTitle: {
-    fontSize: 18,
-    fontWeight: '800',
-    color: colors.textPrimary,
-    textAlign: 'center',
-  },
-  rechargeFullScroll: {
-    paddingHorizontal: 16,
-    paddingTop: 18,
-    paddingBottom: 28,
-  },
-  rechargeHeroCard: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    backgroundColor: colors.heroCardBg,
-    borderRadius: 18,
-    padding: 18,
-    marginBottom: 20,
-    borderWidth: 1,
-    borderColor: colors.borderSubtle,
-  },
-  rechargeHeroLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    flex: 1,
-  },
-  rechargeHeroCoins: {
-    fontSize: 19,
-    fontWeight: '800',
-    color: '#FFFFFF',
-  },
-  rechargeHeroName: {
-    fontSize: 12.5,
-    color: 'rgba(255,255,255,0.68)',
-    marginTop: 2,
-    fontWeight: '600',
-  },
-  rechargeHeroRight: {
-    alignItems: 'flex-end',
-  },
-  rechargeHeroPrice: {
-    fontSize: 16,
-    fontWeight: '800',
-    color: '#FFFFFF',
-  },
-  rechargeHeroRate: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: 'rgba(255,255,255,0.62)',
-    marginTop: 2,
-  },
-  sectionHeaderRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: 10,
-  },
-  rechargeSectionLabel: {
-    fontSize: 12,
-    fontWeight: '700',
-    color: colors.textSecondary,
-    marginBottom: 10,
-    textTransform: 'uppercase',
-    letterSpacing: 0.5,
-  },
-  customToggleText: {
-    fontSize: 12.5,
-    fontWeight: '700',
-    color: colors.textPrimary,
-    textDecorationLine: 'underline',
-    marginBottom: 10,
-  },
-  customAmountWrap: {
-    marginBottom: 18,
-  },
-  customInputBox: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: colors.inputBg,
-    borderRadius: 14,
-    borderWidth: 1.5,
-    borderColor: colors.outlineStroke,
-    paddingHorizontal: 14,
-    height: 52,
-    gap: 8,
-  },
-  customInputBoxError: {
-    borderColor: colors.danger,
-    backgroundColor: colors.dangerBg,
-  },
-  customCurrencyPrefix: {
-    fontSize: 13.5,
-    fontWeight: '800',
-    color: colors.textPrimary,
-  },
-  customAmountInput: {
-    flex: 1,
-    fontSize: 17,
-    fontWeight: '800',
-    color: colors.textPrimary,
-  },
-  customCoinsPreview: {
-    fontSize: 12.5,
-    fontWeight: '700',
-    color: colors.textSecondary,
-  },
-  customErrorText: {
-    fontSize: 12,
-    fontWeight: '600',
-    color: colors.danger,
-    marginTop: 6,
-    marginLeft: 2,
-  },
-  customHintText: {
-    fontSize: 12,
-    fontWeight: '500',
-    color: colors.textSecondary,
-    marginTop: 6,
-    marginLeft: 2,
-  },
-  rechargeQuickSwitcherRow: {
-    flexDirection: 'row',
-    gap: 8,
-    marginBottom: 14,
-  },
-  rechargeQuickSwitchTile: {
-    flex: 1,
-    backgroundColor: colors.cardBg,
-    borderRadius: 14,
-    paddingVertical: 10,
-    paddingHorizontal: 6,
-    borderWidth: 1.5,
-    borderColor: colors.border,
-    alignItems: 'center',
-  },
-  rechargeQuickSwitchTileSelected: {
-    borderColor: colors.outlineStroke,
-    backgroundColor: colors.surfaceElevated,
-  },
-  rechargeQuickSwitchCoins: {
-    fontSize: 12.5,
-    fontWeight: '700',
-    color: colors.textSecondary,
-  },
-  rechargeQuickSwitchCoinsSelected: {
-    color: colors.textPrimary,
-    fontWeight: '800',
-  },
-  rechargeQuickSwitchPrice: {
-    fontSize: 10.5,
-    color: colors.textMuted,
-    marginTop: 1,
-  },
-  rechargeQuickSwitchPriceSelected: {
-    color: colors.textPrimary,
-    fontWeight: '700',
-  },
-  rechargeRateNoteRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 6,
-    marginBottom: 18,
-    paddingHorizontal: 2,
-  },
-  rechargeRateNoteText: {
-    fontSize: 11.5,
-    fontWeight: '600',
-    color: colors.textSecondary,
-    flex: 1,
-  },
-  rechargeNetworksGrid: {
-    flexDirection: 'row',
-    flexWrap: 'wrap',
-    justifyContent: 'space-between',
-    gap: 10,
-    marginBottom: 18,
-  },
-  rechargeNetworkGridCard: {
-    width: '48.4%',
-    height: 72,
-    backgroundColor: colors.cardBg,
-    borderRadius: 16,
-    borderWidth: 1.5,
-    borderColor: colors.border,
-    alignItems: 'center',
-    justifyContent: 'center',
-    position: 'relative',
-    padding: 8,
-  },
-  rechargeNetworkGridCardSelected: {
-    borderColor: colors.outlineStroke,
-    backgroundColor: colors.surfaceElevated,
-  },
-  rechargeNetworkGridLogo: {
-    width: '80%',
-    height: 38,
-  },
-  rechargeNetworkCheckBadge: {
-    position: 'absolute',
-    top: 6,
-    right: 6,
-  },
-  rechargePhoneSectionWrap: {
-    marginBottom: 18,
-  },
-  rechargeInputWrap: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    backgroundColor: colors.inputBg,
-    borderRadius: 14,
-    borderWidth: 1.5,
-    borderColor: colors.border,
-    paddingHorizontal: 12,
-    height: 52,
-    gap: 10,
-  },
-  rechargeInputWrapActive: {
-    borderColor: colors.outlineStroke,
-    backgroundColor: colors.surfaceElevated,
-  },
-  phonePrefixChip: {
-    backgroundColor: colors.surface,
-    paddingHorizontal: 8,
-    paddingVertical: 5,
-    borderRadius: 8,
-    borderWidth: 1,
-    borderColor: colors.border,
-  },
-  phonePrefixText: {
-    fontSize: 12.5,
-    fontWeight: '700',
-    color: colors.textPrimary,
-  },
-  rechargeInput: {
-    flex: 1,
-    fontSize: 16,
-    fontWeight: '700',
-    color: colors.textPrimary,
-    letterSpacing: 0.4,
-  },
-  rechargeInputHint: {
-    fontSize: 12,
-    color: colors.textSecondary,
-    marginTop: 6,
-    marginLeft: 2,
-  },
-  rechargeNoticeBox: {
-    flexDirection: 'row',
-    alignItems: 'flex-start',
-    backgroundColor: colors.surface,
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: colors.border,
-    padding: 13,
-  },
-  rechargeNoticeText: {
-    flex: 1,
-    fontSize: 12,
-    color: colors.textSecondary,
-    lineHeight: 17,
-  },
-  stickyFooter: {
-    backgroundColor: colors.bg,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: colors.border,
-    paddingHorizontal: 16,
-    paddingTop: 12,
-  },
-  stickyPayBtn: {
-    backgroundColor: colors.primaryBg,
-    borderRadius: 16,
-    height: 52,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  stickyPayBtnDisabled: {
-    opacity: 0.42,
-  },
-  stickyPayBtnText: {
-    color: colors.primaryText,
-    fontSize: 16,
-    fontWeight: '800',
-  },
-  processingRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 10,
-  },
-  rechargeSuccessRoot: {
-    flex: 1,
-    justifyContent: 'space-between',
-    backgroundColor: colors.bg,
-  },
-  rechargeFullSuccessContainer: {
-    flex: 1,
-    alignItems: 'center',
-    justifyContent: 'center',
-    paddingHorizontal: 24,
-    paddingBottom: 40,
-  },
-  rechargeSuccessHalo: {
-    width: 88,
-    height: 88,
-    borderRadius: 44,
-    backgroundColor: colors.successBg,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: 18,
-  },
-  rechargeSuccessTitle: {
-    fontSize: 23,
-    fontWeight: '800',
-    color: colors.textPrimary,
-    marginBottom: 6,
-    textAlign: 'center',
-    letterSpacing: -0.3,
-  },
-  rechargeSuccessSub: {
-    fontSize: 14.5,
-    fontWeight: '500',
-    color: colors.textSecondary,
-    textAlign: 'center',
-    marginBottom: 24,
-  },
-  rechargeSuccessBalanceCard: {
-    width: '100%',
-    backgroundColor: colors.heroCardBg,
-    borderRadius: 20,
-    padding: 20,
-    alignItems: 'center',
-    borderWidth: 1,
-    borderColor: colors.borderSubtle,
-  },
-  rechargeSuccessBalanceLabel: {
-    fontSize: 11,
-    color: 'rgba(255,255,255,0.62)',
-    fontWeight: '800',
-    letterSpacing: 0.8,
-  },
-  rechargeSuccessBalanceRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    marginTop: 8,
-  },
-  rechargeSuccessBalanceValue: {
-    fontSize: 32,
-    fontWeight: '800',
-    color: '#FFFFFF',
-    letterSpacing: -0.6,
-  },
-  rechargeSuccessDivider: {
-    width: '100%',
-    height: StyleSheet.hairlineWidth,
-    backgroundColor: 'rgba(255,255,255,0.14)',
-    marginVertical: 16,
-  },
-  rechargeReceiptMetaRow: {
-    width: '100%',
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-  },
-  rechargeReceiptMetaCol: {
-    flex: 1,
-  },
-  rechargeReceiptMetaLabel: {
-    fontSize: 11.5,
-    fontWeight: '600',
-    color: 'rgba(255,255,255,0.58)',
-    marginBottom: 2,
-  },
-  rechargeReceiptMetaVal: {
-    fontSize: 14,
-    fontWeight: '800',
-    color: '#FFFFFF',
-  },
-  rechargeSuccessFooter: {
-    paddingHorizontal: 20,
-    paddingTop: 12,
-    backgroundColor: colors.bg,
-  },
-  rechargeDoneBtn: {
-    width: '100%',
-    backgroundColor: colors.primaryBg,
-    borderRadius: 16,
-    height: 52,
-    alignItems: 'center',
-    justifyContent: 'center',
-  },
-  rechargeDoneBtnText: {
-    color: colors.primaryText,
-    fontSize: 16,
-    fontWeight: '800',
-  },
-});
+const createStyles = (colors: ThemeColors) =>
+  StyleSheet.create({
+    headerBar: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingHorizontal: 16,
+      paddingBottom: 12,
+      backgroundColor: colors.bg,
+    },
+    headerBackBtn: {
+      width: 40,
+      height: 36,
+      alignItems: 'flex-start',
+      justifyContent: 'center',
+    },
+    headerTitle: {
+      fontSize: 18,
+      fontWeight: '800',
+      color: colors.textPrimary,
+      letterSpacing: -0.3,
+    },
+    headerSideSpacer: {
+      width: 40,
+    },
+    scrollContent: {
+      paddingHorizontal: 18,
+      paddingBottom: 32,
+    },
+
+    /* Open Minimalist Amount Hero */
+    amountHeroSection: {
+      alignItems: 'center',
+      paddingTop: 18,
+      paddingBottom: 20,
+    },
+    amountHeroLabel: {
+      fontSize: 13,
+      fontWeight: '600',
+      color: colors.textSecondary,
+      marginBottom: 8,
+    },
+    amountInputRow: {
+      flexDirection: 'row',
+      alignItems: 'baseline',
+      justifyContent: 'center',
+    },
+    amountInputText: {
+      fontSize: 42,
+      fontWeight: '800',
+      color: colors.textPrimary,
+      letterSpacing: -1,
+      minWidth: 70,
+      textAlign: 'center',
+      paddingVertical: 0,
+      fontVariant: ['tabular-nums'],
+    },
+    amountCurrencySuffix: {
+      fontSize: 16,
+      fontWeight: '700',
+      color: colors.textMuted,
+      marginLeft: 6,
+    },
+    coinsEquivalentRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      marginTop: 6,
+    },
+    coinsEquivalentText: {
+      fontSize: 14,
+      fontWeight: '700',
+      color: colors.textSecondary,
+    },
+    amountErrorText: {
+      fontSize: 12.5,
+      fontWeight: '600',
+      color: colors.danger,
+      marginTop: 8,
+    },
+    quickPacksRow: {
+      flexDirection: 'row',
+      gap: 8,
+      width: '100%',
+      marginTop: 20,
+    },
+    quickPackPill: {
+      flex: 1,
+      borderRadius: 14,
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.border,
+      paddingVertical: 10,
+      paddingHorizontal: 6,
+      alignItems: 'center',
+    },
+    quickPackPillSelected: {
+      backgroundColor: colors.primaryBg,
+      borderColor: colors.primaryBg,
+    },
+    quickPackTop: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      marginBottom: 2,
+    },
+    quickPackCoins: {
+      fontSize: 14,
+      fontWeight: '800',
+      color: colors.textPrimary,
+    },
+    quickPackCoinsSelected: {
+      color: colors.primaryText,
+    },
+    quickPackPrice: {
+      fontSize: 10.5,
+      fontWeight: '600',
+      color: colors.textMuted,
+    },
+    quickPackPriceSelected: {
+      color: colors.primaryText,
+      opacity: 0.78,
+    },
+
+    sectionDivider: {
+      height: StyleSheet.hairlineWidth,
+      backgroundColor: colors.border,
+      marginBottom: 20,
+    },
+    sectionLabel: {
+      fontSize: 14,
+      fontWeight: '800',
+      color: colors.textPrimary,
+      marginBottom: 12,
+    },
+
+    /* Single Horizontal 4-Network Strip */
+    networksRow: {
+      flexDirection: 'row',
+      gap: 8,
+    },
+    networkTile: {
+      flex: 1,
+      height: 58,
+      borderRadius: 14,
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.border,
+      alignItems: 'center',
+      justifyContent: 'center',
+      paddingHorizontal: 6,
+    },
+    networkTileSelected: {
+      backgroundColor: colors.bg,
+      borderWidth: 2,
+      borderColor: colors.textPrimary,
+    },
+    networkLogo: {
+      width: '82%',
+      height: 26,
+    },
+
+    /* Clean Pre-filled Phone Input */
+    phoneInputWrap: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      height: 52,
+      backgroundColor: colors.inputBg,
+      borderRadius: 14,
+      borderWidth: 1.5,
+      borderColor: colors.border,
+      paddingHorizontal: 14,
+    },
+    phoneInputWrapActive: {
+      borderColor: colors.textPrimary,
+    },
+    phonePrefixText: {
+      fontSize: 14.5,
+      fontWeight: '700',
+      color: colors.textPrimary,
+    },
+    phonePrefixDivider: {
+      width: 1,
+      height: 20,
+      backgroundColor: colors.border,
+      marginHorizontal: 12,
+    },
+    phoneInput: {
+      flex: 1,
+      fontSize: 15.5,
+      fontWeight: '600',
+      color: colors.textPrimary,
+      paddingVertical: 0,
+    },
+
+    /* Sticky Footer */
+    stickyFooter: {
+      paddingHorizontal: 18,
+      paddingTop: 12,
+      backgroundColor: colors.bg,
+    },
+    primaryPillBtn: {
+      height: 52,
+      borderRadius: 26,
+      backgroundColor: colors.primaryBg,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    primaryPillBtnDisabled: {
+      opacity: 0.4,
+    },
+    primaryPillBtnText: {
+      fontSize: 15.5,
+      fontWeight: '700',
+      color: colors.primaryText,
+    },
+    processingRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+    },
+    quietTextBtn: {
+      height: 44,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    quietTextBtnLabel: {
+      fontSize: 14,
+      fontWeight: '600',
+      color: colors.textSecondary,
+    },
+
+    /* Open-Canvas Stages (Awaiting PIN / Success / Failed) */
+    stageRoot: {
+      flex: 1,
+    },
+    stageBody: {
+      flex: 1,
+      paddingHorizontal: 20,
+      paddingTop: 32,
+    },
+    stageHeroCenter: {
+      alignItems: 'center',
+      marginBottom: 28,
+    },
+    stageHalo: {
+      width: 72,
+      height: 72,
+      borderRadius: 36,
+      alignItems: 'center',
+      justifyContent: 'center',
+      marginBottom: 18,
+    },
+    stageHaloPending: {
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.border,
+    },
+    stageHaloSuccess: {
+      backgroundColor: 'rgba(5, 150, 105, 0.12)',
+    },
+    stageHaloFailed: {
+      backgroundColor: 'rgba(220, 38, 38, 0.12)',
+    },
+    stageTitle: {
+      fontSize: 21,
+      fontWeight: '800',
+      color: colors.textPrimary,
+      letterSpacing: -0.3,
+      textAlign: 'center',
+      marginBottom: 6,
+    },
+    stageSubtitle: {
+      fontSize: 13.5,
+      color: colors.textSecondary,
+      textAlign: 'center',
+      lineHeight: 20,
+      maxWidth: 300,
+    },
+    stageBigAmount: {
+      fontSize: 32,
+      fontWeight: '800',
+      color: colors.textPrimary,
+      letterSpacing: -0.8,
+      marginTop: 14,
+    },
+    stageBigAmountPositive: {
+      fontSize: 34,
+      fontWeight: '800',
+      color: colors.success,
+      letterSpacing: -0.8,
+      marginTop: 8,
+    },
+    stageDetailsList: {
+      borderTopWidth: StyleSheet.hairlineWidth,
+      borderBottomWidth: StyleSheet.hairlineWidth,
+      borderColor: colors.border,
+    },
+    stageDetailRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingVertical: 14,
+    },
+    stageDetailDivider: {
+      height: StyleSheet.hairlineWidth,
+      backgroundColor: colors.border,
+    },
+    stageDetailLabel: {
+      fontSize: 14,
+      fontWeight: '500',
+      color: colors.textSecondary,
+    },
+    stageDetailValue: {
+      fontSize: 14,
+      fontWeight: '700',
+      color: colors.textPrimary,
+      maxWidth: '62%',
+      textAlign: 'right',
+    },
+  });

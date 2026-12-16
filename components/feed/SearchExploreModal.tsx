@@ -1,6 +1,10 @@
 import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
 import {
-  Modal,
+  Animated,
+  BackHandler,
+  Easing,
+  Keyboard,
+  PanResponder,
   View,
   Text,
   StyleSheet,
@@ -31,6 +35,7 @@ import { buildExploreFeed, seededShuffle } from '../../lib/commerce/feedAlgorith
 import { ListingDetailModal } from '../listings/ListingDetailModal';
 import { PublicProfileModal } from '../profile/PublicProfileModal';
 import { DefaultUserAvatar } from '../common/DefaultUserAvatar';
+import { VoiceCallModalPortal } from '../../lib/calls/voiceCallContext';
 import { useTheme, ThemeColors } from '../../lib/core/themeContext';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
@@ -199,6 +204,10 @@ export const SearchExploreModal: React.FC<SearchExploreModalProps> = ({
   const [isSearchingRemote, setIsSearchingRemote] = useState(false);
   const searchSeqRef = useRef(0);
   const prevVisibleRef = useRef(false);
+  const [isMounted, setIsMounted] = useState(visible);
+  const slideAnim = useRef(new Animated.Value(visible ? 1 : 0)).current;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   // Keep excluded blocked seller IDs synced live
   const [excludedSellerIds, setExcludedSellerIds] = useState<string[]>(
@@ -238,7 +247,7 @@ export const SearchExploreModal: React.FC<SearchExploreModalProps> = ({
     } catch {}
   }, [currentSeller?.id]);
 
-  // Hydrate recent searches & fresh Explore mix on open; reset stacked state when closed
+  // Hydrate recent searches & fresh Explore mix on open
   useEffect(() => {
     if (visible) {
       if (!prevVisibleRef.current) {
@@ -259,11 +268,39 @@ export const SearchExploreModal: React.FC<SearchExploreModalProps> = ({
         .catch(() => {});
     } else {
       prevVisibleRef.current = false;
-      setInlineDetailListing(null);
-      setInlineSellerProfile(null);
-      setShowFilterSheet(false);
     }
   }, [visible, fetchExplorePool]);
+
+  // Right-to-left slide mount & exit animation
+  useEffect(() => {
+    if (visible) {
+      setIsMounted(true);
+      slideAnim.stopAnimation();
+      slideAnim.setValue(0);
+      Animated.timing(slideAnim, {
+        toValue: 1,
+        duration: 210,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }).start();
+    } else if (isMounted) {
+      Keyboard.dismiss();
+      slideAnim.stopAnimation();
+      Animated.timing(slideAnim, {
+        toValue: 0,
+        duration: 180,
+        easing: Easing.in(Easing.cubic),
+        useNativeDriver: true,
+      }).start(({ finished }) => {
+        if (finished) {
+          setIsMounted(false);
+          setInlineDetailListing(null);
+          setInlineSellerProfile(null);
+          setShowFilterSheet(false);
+        }
+      });
+    }
+  }, [visible, slideAnim, isMounted]);
 
   const handleRefreshExplore = useCallback(async () => {
     triggerHaptic();
@@ -623,9 +660,79 @@ export const SearchExploreModal: React.FC<SearchExploreModalProps> = ({
     } else if (inlineDetailListing) {
       setInlineDetailListing(null);
     } else {
+      Keyboard.dismiss();
       onClose();
     }
   };
+
+  const handleModalRequestCloseRef = useRef(handleModalRequestClose);
+  handleModalRequestCloseRef.current = handleModalRequestClose;
+
+  const hasInnerOverlayRef = useRef(false);
+  hasInnerOverlayRef.current = Boolean(
+    showFilterSheet || inlineSellerProfile || inlineDetailListing
+  );
+
+  useEffect(() => {
+    if (!visible) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      handleModalRequestCloseRef.current();
+      return true;
+    });
+    return () => sub.remove();
+  }, [visible]);
+
+  const edgeSwipeResponder = useRef(
+    PanResponder.create({
+      onMoveShouldSetPanResponder: (_, gestureState) =>
+        !hasInnerOverlayRef.current &&
+        gestureState.x0 <= 28 &&
+        gestureState.dx > 10 &&
+        Math.abs(gestureState.dx) > Math.abs(gestureState.dy) * 1.4,
+      onPanResponderMove: (_, gestureState) => {
+        const progress = Math.max(
+          0,
+          Math.min(1, 1 - gestureState.dx / SCREEN_WIDTH)
+        );
+        slideAnim.setValue(progress);
+      },
+      onPanResponderRelease: (_, gestureState) => {
+        if (gestureState.dx > SCREEN_WIDTH * 0.28 || gestureState.vx > 0.65) {
+          Keyboard.dismiss();
+          triggerHaptic();
+          Animated.timing(slideAnim, {
+            toValue: 0,
+            duration: 160,
+            easing: Easing.out(Easing.cubic),
+            useNativeDriver: true,
+          }).start(({ finished }) => {
+            if (finished) {
+              setIsMounted(false);
+              setInlineDetailListing(null);
+              setInlineSellerProfile(null);
+              setShowFilterSheet(false);
+              onCloseRef.current();
+            }
+          });
+        } else {
+          Animated.timing(slideAnim, {
+            toValue: 1,
+            duration: 160,
+            easing: Easing.out(Easing.cubic),
+            useNativeDriver: true,
+          }).start();
+        }
+      },
+      onPanResponderTerminate: () => {
+        Animated.timing(slideAnim, {
+          toValue: 1,
+          duration: 160,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }).start();
+      },
+    })
+  ).current;
 
   const renderProductCard = (item: any) => {
     const isVideo = item.media_type === 'video' || Boolean(item.video_url);
@@ -773,26 +880,45 @@ export const SearchExploreModal: React.FC<SearchExploreModalProps> = ({
 
   const visibleShopsInAll = shopResults.slice(0, 4);
 
+  if (!isMounted) return null;
+
   return (
-    <Modal
-      visible={visible}
-      animationType="slide"
-      onRequestClose={handleModalRequestClose}
-    >
-      <StatusBar style={colors.statusBar} />
-      <View
+    <View style={styles.root}>
+      <Animated.View
+        pointerEvents="none"
+        style={[styles.backdrop, { opacity: slideAnim }]}
+      />
+      <Animated.View
+        {...edgeSwipeResponder.panHandlers}
         style={[
-          styles.safeArea,
+          styles.pageContainer,
           {
-            paddingTop: Math.max(insets.top, Platform.OS === 'android' ? 36 : 48),
+            transform: [
+              {
+                translateX: slideAnim.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: [SCREEN_WIDTH, 0],
+                }),
+              },
+            ],
           },
         ]}
       >
+        <StatusBar style={colors.statusBar} />
+        <View
+          style={[
+            styles.safeArea,
+            {
+              paddingTop: Math.max(insets.top, Platform.OS === 'android' ? 36 : 48),
+            },
+          ]}
+        >
         {/* 1. TOP SEARCH BAR + FILTER BUTTON */}
         <View style={[styles.topBar, !hasQuery && styles.topBarWithBorder]}>
           <TouchableOpacity
             style={styles.backBtn}
             onPress={() => {
+              Keyboard.dismiss();
               triggerHaptic();
               onClose();
             }}
@@ -1405,13 +1531,41 @@ export const SearchExploreModal: React.FC<SearchExploreModalProps> = ({
             }}
           />
         )}
-      </View>
-    </Modal>
+
+        {visible && <VoiceCallModalPortal zIndex={500} />}
+        </View>
+      </Animated.View>
+    </View>
   );
 };
 
 const createStyles = (colors: ThemeColors, isDark: boolean) =>
   StyleSheet.create({
+    root: {
+      position: 'absolute',
+      top: 0,
+      right: 0,
+      bottom: 0,
+      left: 0,
+      zIndex: 260,
+      elevation: 260,
+    },
+    backdrop: {
+      position: 'absolute',
+      top: 0,
+      right: 0,
+      bottom: 0,
+      left: 0,
+      backgroundColor: 'rgba(0, 0, 0, 0.32)',
+    },
+    pageContainer: {
+      position: 'absolute',
+      top: 0,
+      right: 0,
+      bottom: 0,
+      left: 0,
+      backgroundColor: colors.bg,
+    },
     safeArea: {
       flex: 1,
       backgroundColor: colors.bg,

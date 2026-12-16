@@ -72,11 +72,6 @@ BEGIN
     RETURN FALSE;
   END IF;
 
-  -- Reassign token cleanly if a user signs into another account on the same phone
-  DELETE FROM public.user_push_tokens
-  WHERE expo_push_token = TRIM(p_token)
-    AND seller_id <> TRIM(p_seller_id);
-
   INSERT INTO public.user_push_tokens (
     seller_id,
     expo_push_token,

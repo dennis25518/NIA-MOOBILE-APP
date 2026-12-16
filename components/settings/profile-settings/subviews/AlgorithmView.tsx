@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   View,
   Text,
@@ -30,8 +30,55 @@ export interface AlgorithmPreferences {
 interface AlgorithmViewProps {
   currentSeller?: SellerProfile | null;
   onPreferencesSaved?: (prefs: AlgorithmPreferences) => void;
+  onSellerUpdated?: (updated: any) => void;
   currentStep?: number;
   onStepChange?: (step: number) => void;
+  onSavedStateChange?: (hasSaved: boolean) => void;
+  resetSignal?: number;
+}
+
+function extractInitialAlgorithmState(seller?: SellerProfile | null): {
+  hub: string;
+  street: string;
+  fieldId: string;
+  subcategories: string[];
+  hasConfig: boolean;
+} {
+  const defaultField = CANONICAL_CATEGORIES[0]?.id || 'electronics_technology';
+  const dbCat = (seller as any)?.algorithm_category;
+  const dbSubcats = (seller as any)?.algorithm_subcategories;
+  const dbLoc = (seller as any)?.algorithm_location;
+
+  let hub = '';
+  let street = '';
+  let hasConfig = false;
+
+  if (dbLoc) {
+    const parts = String(dbLoc)
+      .split(',')
+      .map((p) => p.trim())
+      .filter(Boolean);
+    if (parts.length >= 2) {
+      street = parts[0];
+      hub = parts[1];
+    } else if (parts[0]) {
+      hub = parts[0];
+    }
+    if (hub) hasConfig = true;
+  }
+
+  const subcategories = Array.isArray(dbSubcats) ? dbSubcats : [];
+  if (subcategories.length > 0) {
+    hasConfig = true;
+  }
+
+  return {
+    hub,
+    street,
+    fieldId: dbCat ? String(dbCat) : defaultField,
+    subcategories,
+    hasConfig,
+  };
 }
 
 // Commercial Hubs in Dar es Salaam
@@ -107,12 +154,19 @@ const getCleanFieldName = (cat: { id: string; label: string }): string => {
 export const AlgorithmView: React.FC<AlgorithmViewProps> = ({
   currentSeller,
   onPreferencesSaved,
+  onSellerUpdated,
   currentStep: controlledStep,
   onStepChange,
+  onSavedStateChange,
+  resetSignal = 0,
 }) => {
   const { colors } = useTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
-  // Steps: 0 = Explainer, 1 = Location, 2 = Items of interest
+  const initialSaved = useMemo(
+    () => extractInitialAlgorithmState(currentSeller),
+    [currentSeller]
+  );
+  // Steps: 0 = Overview / Explainer, 1 = Location, 2 = Items of interest
   const [internalStep, setInternalStep] = useState<number>(0);
   const currentStep = controlledStep !== undefined ? controlledStep : internalStep;
   const setCurrentStep = (next: number) => {
@@ -124,19 +178,83 @@ export const AlgorithmView: React.FC<AlgorithmViewProps> = ({
   };
 
   // Step 1: Location selections
-  const [selectedHub, setSelectedHub] = useState<string>('');
-  const [selectedStreet, setSelectedStreet] = useState<string>('');
+  const [selectedHub, setSelectedHub] = useState<string>(initialSaved.hub);
+  const [selectedStreet, setSelectedStreet] = useState<string>(initialSaved.street);
   const [locationSearch, setLocationSearch] = useState<string>('');
 
   // Step 2: Field & Items selections
-  const [activeFieldId, setActiveFieldId] = useState<string>(
-    CANONICAL_CATEGORIES[0]?.id || 'electronics_technology'
+  const [activeFieldId, setActiveFieldId] = useState<string>(initialSaved.fieldId);
+  const [selectedSubcategories, setSelectedSubcategories] = useState<string[]>(
+    initialSaved.subcategories
   );
-  const [selectedSubcategories, setSelectedSubcategories] = useState<string[]>([]);
   const [itemSearch, setItemSearch] = useState<string>('');
 
-  const [hasSavedConfig, setHasSavedConfig] = useState<boolean>(false);
+  const [hasSavedConfig, setHasSavedConfig] = useState<boolean>(initialSaved.hasConfig);
   const [isSaved, setIsSaved] = useState<boolean>(false);
+  const lastResetSignalRef = useRef<number>(resetSignal);
+  const savedSnapshotRef = useRef({
+    hub: initialSaved.hub,
+    street: initialSaved.street,
+    fieldId: initialSaved.fieldId,
+    subcategories: initialSaved.subcategories,
+  });
+
+  useEffect(() => {
+    onSavedStateChange?.(hasSavedConfig);
+  }, [hasSavedConfig, onSavedStateChange]);
+
+  useEffect(() => {
+    if (currentStep === 0 && hasSavedConfig && !isSaved) {
+      const snap = savedSnapshotRef.current;
+      setSelectedHub(snap.hub);
+      setSelectedStreet(snap.street);
+      setActiveFieldId(snap.fieldId);
+      setSelectedSubcategories(snap.subcategories);
+      setLocationSearch('');
+      setItemSearch('');
+    }
+  }, [currentStep, hasSavedConfig, isSaved]);
+
+  const groupedInterests = useMemo(() => {
+    const groups: Array<{ categoryName: string; items: string[] }> = [];
+    const byCategory = new Map<string, string[]>();
+
+    for (const label of selectedSubcategories) {
+      const matchedCat = CANONICAL_CATEGORIES.find((c) =>
+        c.subcategories.some((s) => s.label === label)
+      );
+      const groupName = matchedCat
+        ? getCleanFieldName(matchedCat)
+        : getCleanFieldName(
+            CANONICAL_CATEGORIES.find((c) => c.id === activeFieldId) ||
+              CANONICAL_CATEGORIES[0]
+          );
+      const existing = byCategory.get(groupName);
+      if (existing) {
+        existing.push(label);
+      } else {
+        byCategory.set(groupName, [label]);
+      }
+    }
+
+    byCategory.forEach((items, categoryName) => {
+      groups.push({ categoryName, items });
+    });
+
+    if (groups.length === 0) {
+      const fallbackCat =
+        CANONICAL_CATEGORIES.find((c) => c.id === activeFieldId) ||
+        CANONICAL_CATEGORIES[0];
+      if (fallbackCat) {
+        groups.push({
+          categoryName: getCleanFieldName(fallbackCat),
+          items: [],
+        });
+      }
+    }
+
+    return groups;
+  }, [selectedSubcategories, activeFieldId]);
 
   const triggerHaptic = (style: Haptics.ImpactFeedbackStyle = Haptics.ImpactFeedbackStyle.Light) => {
     Haptics.impactAsync(style);
@@ -151,24 +269,39 @@ export const AlgorithmView: React.FC<AlgorithmViewProps> = ({
         const dbLoc = (currentSeller as any)?.algorithm_location;
 
         if (dbLoc || (Array.isArray(dbSubcats) && dbSubcats.length > 0) || dbCat) {
+          let nextHub = savedSnapshotRef.current.hub;
+          let nextStreet = savedSnapshotRef.current.street;
+          let nextField = savedSnapshotRef.current.fieldId;
+          let nextSubcats = savedSnapshotRef.current.subcategories;
+
           if (dbLoc) {
             const parts = String(dbLoc).split(',').map((p) => p.trim()).filter(Boolean);
             if (parts.length >= 2) {
-              setSelectedStreet(parts[0]);
-              setSelectedHub(parts[1]);
+              nextStreet = parts[0];
+              nextHub = parts[1];
             } else if (parts[0]) {
-              setSelectedHub(parts[0]);
-              setSelectedStreet('');
+              nextHub = parts[0];
+              nextStreet = '';
             }
+            setSelectedStreet(nextStreet);
+            setSelectedHub(nextHub);
             setHasSavedConfig(true);
           }
           if (dbCat) {
-            setActiveFieldId(String(dbCat));
+            nextField = String(dbCat);
+            setActiveFieldId(nextField);
           }
           if (Array.isArray(dbSubcats) && dbSubcats.length > 0) {
-            setSelectedSubcategories(dbSubcats);
+            nextSubcats = dbSubcats;
+            setSelectedSubcategories(nextSubcats);
             setHasSavedConfig(true);
           }
+          savedSnapshotRef.current = {
+            hub: nextHub,
+            street: nextStreet,
+            fieldId: nextField,
+            subcategories: nextSubcats,
+          };
           return;
         }
 
@@ -178,20 +311,35 @@ export const AlgorithmView: React.FC<AlgorithmViewProps> = ({
         const stored = await AsyncStorage.getItem(storageKey);
         if (stored) {
           const parsed: AlgorithmPreferences = JSON.parse(stored);
+          let nextHub = '';
+          let nextStreet = '';
+          let nextField = activeFieldId;
+          let nextSubcats: string[] = [];
+
           if (parsed.hub) {
-            setSelectedHub(parsed.hub);
+            nextHub = parsed.hub;
+            setSelectedHub(nextHub);
             setHasSavedConfig(true);
           }
           if (parsed.street) {
-            setSelectedStreet(parsed.street);
+            nextStreet = parsed.street;
+            setSelectedStreet(nextStreet);
           }
           if (Array.isArray(parsed.selectedCategoryIds) && parsed.selectedCategoryIds[0]) {
-            setActiveFieldId(parsed.selectedCategoryIds[0]);
+            nextField = parsed.selectedCategoryIds[0];
+            setActiveFieldId(nextField);
           }
           if (Array.isArray(parsed.selectedSubcategories) && parsed.selectedSubcategories.length > 0) {
-            setSelectedSubcategories(parsed.selectedSubcategories);
+            nextSubcats = parsed.selectedSubcategories;
+            setSelectedSubcategories(nextSubcats);
             setHasSavedConfig(true);
           }
+          savedSnapshotRef.current = {
+            hub: nextHub,
+            street: nextStreet,
+            fieldId: nextField,
+            subcategories: nextSubcats,
+          };
         }
       } catch (err) {
         console.warn('Failed to load algorithm preferences:', err);
@@ -308,8 +456,21 @@ export const AlgorithmView: React.FC<AlgorithmViewProps> = ({
         ? `${ALGORITHM_PREFS_STORAGE_KEY}_${currentSeller.id}`
         : ALGORITHM_PREFS_STORAGE_KEY;
       await AsyncStorage.setItem(storageKey, JSON.stringify(prefs));
+      savedSnapshotRef.current = {
+        hub: selectedHub,
+        street: selectedStreet,
+        fieldId: activeFieldId,
+        subcategories: [...selectedSubcategories],
+      };
       setHasSavedConfig(true);
       setIsSaved(true);
+
+      onSellerUpdated?.({
+        algorithm_category: activeFieldId || null,
+        algorithm_subcategories: selectedSubcategories,
+        algorithm_location: finalLocation,
+        algorithm_strict_location: true,
+      });
 
       if (onPreferencesSaved) {
         onPreferencesSaved(prefs);
@@ -348,7 +509,19 @@ export const AlgorithmView: React.FC<AlgorithmViewProps> = ({
       setSelectedHub('');
       setSelectedStreet('');
       setSelectedSubcategories([]);
+      savedSnapshotRef.current = {
+        hub: '',
+        street: '',
+        fieldId: CANONICAL_CATEGORIES[0]?.id || 'electronics_technology',
+        subcategories: [],
+      };
       setHasSavedConfig(false);
+      onSellerUpdated?.({
+        algorithm_category: null,
+        algorithm_subcategories: [],
+        algorithm_location: null,
+        algorithm_strict_location: false,
+      });
       if (onPreferencesSaved) {
         onPreferencesSaved({
           location: '',
@@ -362,9 +535,114 @@ export const AlgorithmView: React.FC<AlgorithmViewProps> = ({
     } catch {}
   };
 
+  useEffect(() => {
+    if (resetSignal > lastResetSignalRef.current) {
+      lastResetSignalRef.current = resetSignal;
+      void handleClearAlgorithm();
+    }
+  }, [resetSignal]);
+
   // =========================================================================
-  // STEP 0: WELCOME / LANDING (Matching VerificationView Structure)
+  // STEP 0: ACTIVE OVERVIEW (Returning Users) OR FIRST-TIME EXPLAINER
   // =========================================================================
+  if (currentStep === 0 && hasSavedConfig) {
+    return (
+      <View style={styles.container}>
+        {/* Location Section (No Card Borders, Full Left-to-Right Rows) */}
+        <View style={styles.overviewSection}>
+          <View style={styles.overviewSectionHeader}>
+            <View style={styles.overviewLabelGroup}>
+              <Ionicons name="location" size={18} color={colors.textPrimary} />
+              <Text style={styles.overviewSectionLabel}>Location</Text>
+            </View>
+            <TouchableOpacity
+              onPress={() => {
+                triggerHaptic();
+                setCurrentStep(1);
+              }}
+              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+              activeOpacity={0.65}
+            >
+              <Text style={styles.editLinkText}>Edit</Text>
+            </TouchableOpacity>
+          </View>
+
+          <View style={styles.overviewRow}>
+            <Text style={styles.overviewRowLabel}>Commercial Hub</Text>
+            <Text style={styles.overviewRowValue} numberOfLines={1}>
+              {selectedHub || 'Any hub'}
+            </Text>
+          </View>
+
+          <View style={styles.rowDivider} />
+
+          <View style={styles.overviewRow}>
+            <Text style={styles.overviewRowLabel}>Street Level</Text>
+            <Text style={styles.overviewRowValue} numberOfLines={1}>
+              {selectedStreet || 'All streets'}
+            </Text>
+          </View>
+        </View>
+
+        <View style={styles.sectionDivider} />
+
+        {/* Interests Section (No Outer Border, Clear Separation Between Main & Subcategories) */}
+        <View style={styles.overviewSection}>
+          <View style={styles.overviewSectionHeader}>
+            <View style={styles.overviewLabelGroup}>
+              <Ionicons name="grid" size={18} color={colors.textPrimary} />
+              <Text style={styles.overviewSectionLabel}>Interests</Text>
+              {selectedSubcategories.length > 0 && (
+                <Text style={styles.overviewCountText}>
+                  {selectedSubcategories.length}
+                </Text>
+              )}
+            </View>
+            <TouchableOpacity
+              onPress={() => {
+                triggerHaptic();
+                setCurrentStep(2);
+              }}
+              hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+              activeOpacity={0.65}
+            >
+              <Text style={styles.editLinkText}>Edit</Text>
+            </TouchableOpacity>
+          </View>
+
+          {groupedInterests.map((group, idx) => (
+            <View
+              key={group.categoryName}
+              style={idx > 0 ? styles.interestGroupSpaced : undefined}
+            >
+              {idx > 0 && <View style={[styles.rowDivider, { marginBottom: 14 }]} />}
+
+              <View style={styles.overviewRow}>
+                <Text style={styles.overviewRowLabel}>Main Category</Text>
+                <Text style={styles.overviewRowValue}>{group.categoryName}</Text>
+              </View>
+
+              <View style={styles.subcategoriesBlock}>
+                <Text style={styles.subcategoriesHeading}>Subcategories</Text>
+                {group.items.length > 0 ? (
+                  <View style={styles.overviewChipsWrap}>
+                    {group.items.map((label) => (
+                      <View key={label} style={styles.overviewChip}>
+                        <Text style={styles.overviewChipText}>{label}</Text>
+                      </View>
+                    ))}
+                  </View>
+                ) : (
+                  <Text style={styles.overviewEmptyText}>All items</Text>
+                )}
+              </View>
+            </View>
+          ))}
+        </View>
+      </View>
+    );
+  }
+
   if (currentStep === 0) {
     return (
       <View style={styles.container}>
@@ -424,27 +702,6 @@ export const AlgorithmView: React.FC<AlgorithmViewProps> = ({
             </View>
           </View>
         </View>
-
-        {/* Saved Configuration Summary */}
-        {hasSavedConfig && (
-          <View style={styles.savedCard}>
-            <View style={styles.savedCardHeader}>
-              <View style={styles.activeDot} />
-              <Text style={styles.savedCardTitle}>Current Setup</Text>
-              <TouchableOpacity onPress={handleClearAlgorithm} style={{ marginLeft: 'auto' }}>
-                <Text style={styles.clearLinkText}>Clear</Text>
-              </TouchableOpacity>
-            </View>
-            <Text style={styles.savedCardText}>
-              Area: <Text style={styles.boldText}>{selectedStreet ? `${selectedStreet}, ` : ''}{selectedHub || 'Any'}</Text>
-            </Text>
-            <Text style={styles.savedCardText}>
-              Items: <Text style={styles.boldText}>
-                {selectedSubcategories.length > 0 ? selectedSubcategories.join(', ') : 'All categories'}
-              </Text>
-            </Text>
-          </View>
-        )}
 
         <TouchableOpacity
           style={styles.landingContinueBtn}
@@ -544,19 +801,34 @@ export const AlgorithmView: React.FC<AlgorithmViewProps> = ({
           )}
         </View>
 
-        {/* Centered Continue Button (Top header arrow handles going back) */}
+        {/* Centered Save (when editing Location only) or Continue (first-time setup) */}
         <View style={styles.singleActionWrap}>
-          <TouchableOpacity
-            style={[styles.centeredPrimaryBtn, !selectedHub && styles.primaryBtnDisabled]}
-            disabled={!selectedHub}
-            onPress={() => {
-              triggerHaptic();
-              setCurrentStep(2);
-            }}
-            activeOpacity={0.88}
-          >
-            <Text style={styles.primaryBtnText}>Continue</Text>
-          </TouchableOpacity>
+          {hasSavedConfig ? (
+            <TouchableOpacity
+              style={[
+                styles.centeredPrimaryBtn,
+                !selectedHub && styles.primaryBtnDisabled,
+                isSaved && styles.primaryBtnSuccess,
+              ]}
+              disabled={!selectedHub || isSaved}
+              onPress={() => void handleSave()}
+              activeOpacity={0.88}
+            >
+              <Text style={styles.primaryBtnText}>{isSaved ? 'Saved' : 'Save'}</Text>
+            </TouchableOpacity>
+          ) : (
+            <TouchableOpacity
+              style={[styles.centeredPrimaryBtn, !selectedHub && styles.primaryBtnDisabled]}
+              disabled={!selectedHub}
+              onPress={() => {
+                triggerHaptic();
+                setCurrentStep(2);
+              }}
+              activeOpacity={0.88}
+            >
+              <Text style={styles.primaryBtnText}>Continue</Text>
+            </TouchableOpacity>
+          )}
         </View>
       </View>
     );
@@ -929,6 +1201,98 @@ const createStyles = (colors: ThemeColors) =>
     borderRadius: 3.5,
     backgroundColor: '#16A34A',
     marginRight: 6,
+  },
+  overviewSection: {
+    paddingVertical: 4,
+  },
+  overviewSectionHeader: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 14,
+  },
+  overviewLabelGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  overviewSectionLabel: {
+    fontSize: 15.5,
+    fontWeight: '800',
+    color: colors.textPrimary,
+  },
+  overviewCountText: {
+    fontSize: 13,
+    fontWeight: '700',
+    color: colors.textMuted,
+  },
+  editLinkText: {
+    fontSize: 14,
+    fontWeight: '700',
+    color: colors.textPrimary,
+  },
+  overviewRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 11,
+  },
+  overviewRowLabel: {
+    fontSize: 14,
+    fontWeight: '500',
+    color: colors.textSecondary,
+  },
+  overviewRowValue: {
+    fontSize: 14.5,
+    fontWeight: '700',
+    color: colors.textPrimary,
+    textAlign: 'right',
+    marginLeft: 16,
+    flexShrink: 1,
+  },
+  rowDivider: {
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: colors.border,
+  },
+  sectionDivider: {
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: colors.border,
+    marginVertical: 22,
+  },
+  interestGroupSpaced: {
+    marginTop: 22,
+  },
+  subcategoriesBlock: {
+    marginTop: 18,
+  },
+  subcategoriesHeading: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: colors.textSecondary,
+    marginBottom: 12,
+  },
+  overviewChipsWrap: {
+    flexDirection: 'row',
+    flexWrap: 'wrap',
+    gap: 9,
+  },
+  overviewChip: {
+    paddingHorizontal: 13,
+    paddingVertical: 7,
+    borderRadius: 16,
+    backgroundColor: colors.surface,
+    borderWidth: 1,
+    borderColor: colors.border,
+  },
+  overviewChipText: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    color: colors.textPrimary,
+  },
+  overviewEmptyText: {
+    fontSize: 13.5,
+    fontWeight: '600',
+    color: colors.textMuted,
   },
   savedCardTitle: {
     fontSize: 12,

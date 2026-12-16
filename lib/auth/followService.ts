@@ -233,3 +233,261 @@ export async function fetchUserFollowing(userId: string): Promise<SellerProfile[
     return [];
   }
 }
+
+export interface MutualFollowerItem {
+  id: string;
+  full_name: string;
+  avatar_url?: string | null;
+  is_verified?: boolean;
+}
+
+export interface MutualFollowersResult {
+  mutuals: MutualFollowerItem[];
+  totalCount: number;
+}
+
+const mutualFollowersCache = new Map<string, MutualFollowersResult>();
+const sellerPostsCountCache = new Map<string, number>();
+
+export function getCachedMutualFollowers(
+  viewerId?: string | null,
+  targetSellerId?: string | null
+): MutualFollowersResult | undefined {
+  if (!viewerId || !targetSellerId) return undefined;
+  return mutualFollowersCache.get(`${String(viewerId)}:${String(targetSellerId)}`);
+}
+
+export function setCachedMutualFollowers(
+  viewerId: string,
+  targetSellerId: string,
+  data: MutualFollowersResult
+): void {
+  if (!viewerId || !targetSellerId) return;
+  mutualFollowersCache.set(`${String(viewerId)}:${String(targetSellerId)}`, data);
+}
+
+export function clearMutualFollowersCacheForViewer(viewerId?: string | null): void {
+  if (!viewerId) return;
+  const prefix = `${String(viewerId)}:`;
+  for (const key of mutualFollowersCache.keys()) {
+    if (key.startsWith(prefix)) {
+      mutualFollowersCache.delete(key);
+    }
+  }
+}
+
+export function getCachedSellerPostsCount(targetSellerId?: string | null): number | undefined {
+  if (!targetSellerId) return undefined;
+  return sellerPostsCountCache.get(String(targetSellerId));
+}
+
+export function setCachedSellerPostsCount(targetSellerId: string, count: number): void {
+  if (!targetSellerId) return;
+  sellerPostsCountCache.set(String(targetSellerId), Math.max(0, Number(count) || 0));
+}
+
+function rankAndFormatMutualRows(
+  rawFollowers: any[],
+  blockedOrSelf: Set<string>
+): MutualFollowerItem[] {
+  const seen = new Set<string>();
+  const valid: any[] = [];
+
+  for (const s of rawFollowers) {
+    if (!s || !s.id || !s.full_name) continue;
+    const sid = String(s.id);
+    if (blockedOrSelf.has(sid) || seen.has(sid)) continue;
+    seen.add(sid);
+    valid.push({
+      id: sid,
+      full_name: sanitizeDisplayName(s.full_name, 'Nia Member'),
+      avatar_url: s.avatar_url || null,
+      is_verified: Boolean(s.is_verified),
+      _followersCount: Number(s.followers_count || 0),
+    });
+  }
+
+  valid.sort((a, b) => {
+    const aHasAvatar = a.avatar_url ? 1 : 0;
+    const bHasAvatar = b.avatar_url ? 1 : 0;
+    if (aHasAvatar !== bHasAvatar) return bHasAvatar - aHasAvatar;
+
+    const aVer = a.is_verified ? 1 : 0;
+    const bVer = b.is_verified ? 1 : 0;
+    if (aVer !== bVer) return bVer - aVer;
+
+    return b._followersCount - a._followersCount;
+  });
+
+  return valid.slice(0, 3).map((s) => ({
+    id: s.id,
+    full_name: s.full_name,
+    avatar_url: s.avatar_url,
+    is_verified: s.is_verified,
+  }));
+}
+
+/**
+ * Fetches mutual followers for a target profile: accounts the current user follows
+ * who also follow `targetSellerId`, prioritized by real avatars, verified status, and reach.
+ */
+export async function fetchMutualFollowers(
+  targetSellerId: string,
+  myFollowingIds: string[],
+  excludeIds: string[] = []
+): Promise<MutualFollowersResult> {
+  if (!targetSellerId || !Array.isArray(myFollowingIds) || myFollowingIds.length === 0) {
+    return { mutuals: [], totalCount: 0 };
+  }
+
+  const blockedOrSelf = new Set<string>(
+    [targetSellerId, ...excludeIds].filter(Boolean).map(String)
+  );
+  const candidateIds = Array.from(new Set(myFollowingIds.map(String))).filter(
+    (id) => Boolean(id) && !blockedOrSelf.has(id)
+  );
+
+  if (candidateIds.length === 0) {
+    return { mutuals: [], totalCount: 0 };
+  }
+
+  try {
+    const { data, count, error } = await supabase
+      .from('seller_follows')
+      .select(
+        'follower:follower_id (id, full_name, avatar_url, is_verified, followers_count)',
+        { count: 'exact' }
+      )
+      .eq('following_id', targetSellerId)
+      .in('follower_id', candidateIds.slice(0, 200))
+      .order('created_at', { ascending: false })
+      .limit(24);
+
+    if (error) {
+      console.warn('[followService] fetchMutualFollowers error:', error.message);
+      return { mutuals: [], totalCount: 0 };
+    }
+
+    const joined = (data || []).map((row: any) => row.follower);
+    const mutuals = rankAndFormatMutualRows(joined, blockedOrSelf);
+
+    return {
+      mutuals,
+      totalCount: Math.max(count || 0, mutuals.length),
+    };
+  } catch (err) {
+    console.warn('[followService] fetchMutualFollowers exception:', err);
+    return { mutuals: [], totalCount: 0 };
+  }
+}
+
+/**
+ * Batch-prefetches mutual followers across up to 60 sellers in a single Supabase query
+ * so opening any seller profile renders "Followed by ..." immediately with zero delay.
+ */
+export async function prefetchMutualFollowersForSellers(
+  viewerId: string,
+  targetSellerIds: string[],
+  myFollowingIds: string[],
+  excludeIds: string[] = []
+): Promise<void> {
+  if (!viewerId || !Array.isArray(targetSellerIds) || targetSellerIds.length === 0) return;
+
+  const excludedSet = new Set<string>([viewerId, ...excludeIds].filter(Boolean).map(String));
+  const targets = Array.from(new Set(targetSellerIds.map(String)))
+    .filter((id) => Boolean(id) && !excludedSet.has(id))
+    .slice(0, 60);
+
+  if (targets.length === 0) return;
+
+  const candidateFollowerIds = Array.from(new Set((myFollowingIds || []).map(String)))
+    .filter((id) => Boolean(id) && !excludedSet.has(id))
+    .slice(0, 200);
+
+  if (candidateFollowerIds.length === 0) {
+    for (const targetId of targets) {
+      setCachedMutualFollowers(viewerId, targetId, { mutuals: [], totalCount: 0 });
+    }
+    return;
+  }
+
+  try {
+    const { data, error } = await supabase
+      .from('seller_follows')
+      .select(
+        'following_id, follower:follower_id (id, full_name, avatar_url, is_verified, followers_count)'
+      )
+      .in('following_id', targets)
+      .in('follower_id', candidateFollowerIds)
+      .order('created_at', { ascending: false })
+      .limit(500);
+
+    if (error || !Array.isArray(data)) {
+      return;
+    }
+
+    const grouped = new Map<string, any[]>();
+    for (const row of data as any[]) {
+      const targetId = row?.following_id ? String(row.following_id) : '';
+      if (!targetId || !row?.follower) continue;
+      const arr = grouped.get(targetId) || [];
+      arr.push(row.follower);
+      grouped.set(targetId, arr);
+    }
+
+    for (const targetId of targets) {
+      const blockedOrSelf = new Set<string>([targetId, ...excludedSet]);
+      const raw = grouped.get(targetId) || [];
+      const uniqueIds = new Set<string>();
+      for (const s of raw) {
+        if (s?.id && !blockedOrSelf.has(String(s.id))) {
+          uniqueIds.add(String(s.id));
+        }
+      }
+      const mutuals = rankAndFormatMutualRows(raw, blockedOrSelf);
+      setCachedMutualFollowers(viewerId, targetId, {
+        mutuals,
+        totalCount: Math.max(uniqueIds.size, mutuals.length),
+      });
+    }
+  } catch (err) {
+    console.warn('[followService] prefetchMutualFollowersForSellers exception:', err);
+  }
+}
+
+/**
+ * Batch-prefetches exact listing counts per seller in one lightweight query
+ * so the "posts" counter on PublicProfileModal is accurate from frame 0.
+ */
+export async function prefetchSellerPostsCounts(targetSellerIds: string[]): Promise<void> {
+  if (!Array.isArray(targetSellerIds) || targetSellerIds.length === 0) return;
+
+  const targets = Array.from(new Set(targetSellerIds.map(String)))
+    .filter((id) => Boolean(id) && !sellerPostsCountCache.has(id))
+    .slice(0, 60);
+
+  if (targets.length === 0) return;
+
+  try {
+    const { data, error } = await supabase
+      .from('listings')
+      .select('seller_id')
+      .in('seller_id', targets)
+      .limit(1500);
+
+    if (error || !Array.isArray(data)) return;
+
+    const counts = new Map<string, number>();
+    for (const row of data as any[]) {
+      const sid = row?.seller_id ? String(row.seller_id) : '';
+      if (!sid) continue;
+      counts.set(sid, (counts.get(sid) || 0) + 1);
+    }
+
+    for (const targetId of targets) {
+      setCachedSellerPostsCount(targetId, counts.get(targetId) || 0);
+    }
+  } catch (err) {
+    console.warn('[followService] prefetchSellerPostsCounts exception:', err);
+  }
+}

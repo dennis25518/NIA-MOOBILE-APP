@@ -15,6 +15,10 @@ import {
   Share,
   Linking,
   ActivityIndicator,
+  Animated,
+  Easing,
+  BackHandler,
+  PanResponder,
 } from "react-native";
 import { KeyboardAvoidingView } from "react-native-keyboard-controller";
 import { useSafeAreaInsets } from "react-native-safe-area-context";
@@ -28,6 +32,13 @@ import * as MediaLibrary from "expo-media-library";
 import * as ImageManipulator from "expo-image-manipulator";
 import { supabase } from "../../lib/core/supabase";
 import { trackListingEvent } from "../../lib/commerce/analyticsService";
+import {
+  getBuyerOrderStatus,
+  hydrateBuyerOrders,
+  OrderStatus,
+  setLocalBuyerOrderStatus,
+  subscribeBuyerOrderStatuses,
+} from "../../lib/commerce/orderStatusStore";
 import { sendPushNotification } from "../../lib/notifications/pushService";
 import { SkeletonImage } from "../common/SkeletonImage";
 import { CenteredConfirmDialog } from "../common/CenteredConfirmDialog";
@@ -44,6 +55,8 @@ import { StoryItem } from "../feed/StoryViewerModal";
 import { PublicProfileModal } from "../profile/PublicProfileModal";
 import { useTheme, ThemeColors } from "../../lib/core/themeContext";
 import { sanitizeDisplayName } from "../../lib/core/textNormalize";
+import { useVoiceCall, VoiceCallModalPortal } from "../../lib/calls/voiceCallContext";
+import { CallOptionsSheet } from "../calls/CallOptionsSheet";
 import {
   MEDIA_MAX_VIDEO_RATIO,
   clampMediaRatio,
@@ -123,6 +136,18 @@ const formatLocation = (loc: string | null | undefined) => {
   }
   return loc;
 };
+
+const ORDER_PICKUP_QUICK_NOTES = [
+  "Need today",
+  "Call before coming",
+  "Pay on pickup",
+] as const;
+
+const ORDER_DELIVERY_QUICK_NOTES = [
+  "Need today",
+  "Call before coming",
+  "Cash on delivery",
+] as const;
 
 interface ListingDetailModalProps {
   visible: boolean;
@@ -312,13 +337,53 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
   const [ratingReview, setRatingReview] = useState("");
   const [isSubmittingRating, setIsSubmittingRating] = useState(false);
 
-  // Order modal state
+  const { activeCall, startInAppCall } = useVoiceCall();
+  const [showCallSheet, setShowCallSheet] = useState(false);
+
+  // Order full-page checkout & button reaction state
   const [showOrderModal, setShowOrderModal] = useState(false);
+  const [isOrderSheetMounted, setIsOrderSheetMounted] = useState(false);
+  const [orderQuantity, setOrderQuantity] = useState(1);
+  const [orderFulfillment, setOrderFulfillment] = useState<'delivery' | 'pickup'>('pickup');
+  const [isEditingOrderContact, setIsEditingOrderContact] = useState(false);
+  const [selectedOrderQuickNotes, setSelectedOrderQuickNotes] = useState<string[]>([]);
+  const [orderedVersion, setOrderedVersion] = useState(0);
   const [orderBuyerName, setOrderBuyerName] = useState("");
   const [orderBuyerPhone, setOrderBuyerPhone] = useState("");
   const [orderLocation, setOrderLocation] = useState("");
   const [orderNotes, setOrderNotes] = useState("");
   const [isSubmittingOrder, setIsSubmittingOrder] = useState(false);
+  const isSubmittingOrderRef = useRef(false);
+  isSubmittingOrderRef.current = isSubmittingOrder;
+  const orderSheetAnim = useRef(new Animated.Value(0)).current;
+  const orderBtnScale = useRef(new Animated.Value(1)).current;
+
+  useEffect(() => {
+    return subscribeBuyerOrderStatuses(() => {
+      setOrderedVersion((v) => v + 1);
+    });
+  }, []);
+
+  useEffect(() => {
+    if (visible && currentSeller?.id) {
+      void hydrateBuyerOrders(String(currentSeller.id));
+    }
+  }, [visible, currentSeller?.id]);
+
+  const currentOrderStatus: OrderStatus | null = useMemo(
+    () => getBuyerOrderStatus(currentSeller?.id, activeDetailListing?.id),
+    [currentSeller?.id, activeDetailListing?.id, orderedVersion]
+  );
+  const isOrderPending = currentOrderStatus === "pending";
+  const isOrderConfirmed = currentOrderStatus === "confirmed";
+  const hasActiveOrderBadge = isOrderPending || isOrderConfirmed;
+
+  const rawOrderPrice = activeDetailListing?.price_tzs ?? activeDetailListing?.price ?? 0;
+  const orderUnitPriceNum =
+    typeof rawOrderPrice === "number"
+      ? rawOrderPrice
+      : parseInt(String(rawOrderPrice).replace(/[^0-9]/g, ""), 10) || 0;
+  const orderTotalPriceNum = orderUnitPriceNum > 0 ? orderUnitPriceNum * orderQuantity : 0;
 
   // Centered auto-dismissing success HUD state
   const [successHud, setSuccessHud] = useState<{
@@ -374,6 +439,11 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
       setLocalStatusOverride(null);
       setIsUpdatingStatus(false);
       setIsDeletingPost(false);
+      setShowOrderModal(false);
+      setIsOrderSheetMounted(false);
+      setShowCallSheet(false);
+      orderSheetAnim.stopAnimation();
+      orderSheetAnim.setValue(0);
       if (successHudDelayRef.current) {
         clearTimeout(successHudDelayRef.current);
         successHudDelayRef.current = null;
@@ -476,6 +546,12 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
 
   const handleDetailCall = () => {
     if (!activeDetailListing) return;
+    triggerHaptic();
+    setShowCallSheet(true);
+  };
+
+  const handleDirectPhoneCall = () => {
+    if (!activeDetailListing) return;
     const seller = activeDetailListing.sellers || {};
     const phone = seller.phone || seller.whatsapp_phone;
     if (!phone) {
@@ -496,21 +572,159 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
   const handleOpenOrderModal = () => {
     if (!activeDetailListing) return;
     triggerHaptic();
+    const prefilledPhone = currentSeller?.phone || currentSeller?.whatsapp_phone || "";
     setOrderBuyerName(currentSeller?.full_name || "");
-    setOrderBuyerPhone(currentSeller?.phone || currentSeller?.whatsapp_phone || "");
+    setOrderBuyerPhone(prefilledPhone);
     setOrderLocation(currentSeller?.location || "");
+    setOrderQuantity(1);
+    setOrderFulfillment("pickup");
+    setSelectedOrderQuickNotes([]);
     setOrderNotes("");
+    setIsEditingOrderContact(!prefilledPhone.trim());
+    setIsOrderSheetMounted(true);
     setShowOrderModal(true);
+    orderSheetAnim.stopAnimation();
+    orderSheetAnim.setValue(0);
+    Animated.timing(orderSheetAnim, {
+      toValue: 1,
+      duration: 210,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    }).start();
   };
 
-  const handleCloseOrderModal = () => {
+  const handleCloseOrderModal = useCallback(
+    (skipHaptic = false) => {
+      if (isSubmittingOrder) return;
+      if (!skipHaptic) triggerHaptic();
+      orderSheetAnim.stopAnimation();
+      Animated.timing(orderSheetAnim, {
+        toValue: 0,
+        duration: 180,
+        easing: Easing.in(Easing.cubic),
+        useNativeDriver: true,
+      }).start(({ finished }) => {
+        if (finished) {
+          setShowOrderModal(false);
+          setIsOrderSheetMounted(false);
+        }
+      });
+    },
+    [isSubmittingOrder, orderSheetAnim]
+  );
+
+  const handleSelectOrderFulfillment = (mode: "pickup" | "delivery") => {
+    if (mode === orderFulfillment) return;
     triggerHaptic();
-    setShowOrderModal(false);
+    setOrderFulfillment(mode);
+    setSelectedOrderQuickNotes((prev) =>
+      prev.filter((chip) =>
+        mode === "pickup" ? chip !== "Cash on delivery" : chip !== "Pay on pickup"
+      )
+    );
+  };
+
+  const orderEdgeSwipeResponder = useRef(
+    PanResponder.create({
+      onMoveShouldSetPanResponder: (_, gestureState) =>
+        !isSubmittingOrderRef.current &&
+        gestureState.x0 <= 28 &&
+        gestureState.dx > 10 &&
+        Math.abs(gestureState.dx) > Math.abs(gestureState.dy) * 1.4,
+      onPanResponderMove: (_, gestureState) => {
+        const progress = Math.max(0, Math.min(1, 1 - gestureState.dx / SCREEN_WIDTH));
+        orderSheetAnim.setValue(progress);
+      },
+      onPanResponderRelease: (_, gestureState) => {
+        if (gestureState.dx > SCREEN_WIDTH * 0.28 || gestureState.vx > 0.65) {
+          triggerHaptic();
+          Animated.timing(orderSheetAnim, {
+            toValue: 0,
+            duration: 160,
+            easing: Easing.out(Easing.cubic),
+            useNativeDriver: true,
+          }).start(({ finished }) => {
+            if (finished) {
+              setShowOrderModal(false);
+              setIsOrderSheetMounted(false);
+            }
+          });
+        } else {
+          Animated.timing(orderSheetAnim, {
+            toValue: 1,
+            duration: 160,
+            easing: Easing.out(Easing.cubic),
+            useNativeDriver: true,
+          }).start();
+        }
+      },
+      onPanResponderTerminate: () => {
+        Animated.timing(orderSheetAnim, {
+          toValue: 1,
+          duration: 160,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }).start();
+      },
+    })
+  ).current;
+
+  useEffect(() => {
+    if (!visible) {
+      setShowOrderModal(false);
+      setIsOrderSheetMounted(false);
+      setShowCallSheet(false);
+      orderSheetAnim.stopAnimation();
+      orderSheetAnim.setValue(0);
+    }
+  }, [visible, orderSheetAnim]);
+
+  useEffect(() => {
+    if (!showOrderModal) return;
+    const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      handleCloseOrderModal();
+      return true;
+    });
+    return () => sub.remove();
+  }, [showOrderModal, handleCloseOrderModal]);
+
+  const handleToggleOrderQuickNote = (chip: string) => {
+    triggerHaptic();
+    setSelectedOrderQuickNotes((prev) =>
+      prev.includes(chip) ? prev.filter((item) => item !== chip) : [...prev, chip]
+    );
+  };
+
+  const handleAdjustOrderQuantity = (delta: number) => {
+    setOrderQuantity((prev) => {
+      const next = Math.max(1, Math.min(99, prev + delta));
+      if (next !== prev) triggerHaptic();
+      return next;
+    });
+  };
+
+  const handleOrderBtnPressIn = () => {
+    Animated.spring(orderBtnScale, {
+      toValue: 0.96,
+      useNativeDriver: true,
+      speed: 50,
+      bounciness: 4,
+    }).start();
+  };
+
+  const handleOrderBtnPressOut = () => {
+    Animated.spring(orderBtnScale, {
+      toValue: 1,
+      useNativeDriver: true,
+      speed: 35,
+      bounciness: 6,
+    }).start();
   };
 
   const handleSubmitOrder = async () => {
     if (!orderBuyerPhone.trim()) {
-      Alert.alert("Phone Required", "Please enter your contact phone number so the seller can arrange delivery.");
+      setIsEditingOrderContact(true);
+      Alert.alert("Phone Required", "Please enter your contact phone number so the seller can confirm your order.");
       return;
     }
     if (!activeDetailListing) return;
@@ -522,18 +736,25 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
       const listing = activeDetailListing;
       const targetSeller = listing.sellers || {};
       const targetSellerId = listing.seller_id || targetSeller.id;
-      const priceRaw = listing.price_tzs || listing.price || 0;
-      const priceNum = typeof priceRaw === "number" 
-        ? priceRaw 
-        : parseInt(String(priceRaw).replace(/[^0-9]/g, ""), 10) || null;
+      const totalPriceNum = orderUnitPriceNum > 0 ? orderUnitPriceNum * orderQuantity : null;
+      const fulfillmentLabel =
+        orderFulfillment === "pickup" ? "Pickup" : "Delivery";
+      const resolvedLocation =
+        orderFulfillment === "pickup"
+          ? targetSeller.location
+            ? `Pickup (${formatLocation(targetSeller.location)})`
+            : "Pickup"
+          : orderLocation.trim() || "Dar es Salaam";
 
       const orderPayload: any = {
+        buyer_id: currentSeller?.id ? String(currentSeller.id) : null,
         buyer_phone: orderBuyerPhone.trim(),
         item_requested: listing.title || "Product Item",
         category: listing.category || "general",
-        budget_tzs: priceNum,
-        location: orderLocation.trim() || "Dar es Salaam",
+        budget_tzs: totalPriceNum,
+        location: resolvedLocation,
         status: "direct_order",
+        order_status: "pending",
         source: "app-order",
         seller_id: targetSellerId || null,
         matched_listing_id: listing.id,
@@ -542,7 +763,12 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
         max_claims: 1,
         claimed_seller_ids: targetSellerId ? [targetSellerId] : [],
         notes: [
+          `Qty: ${orderQuantity}`,
+          `Fulfillment: ${fulfillmentLabel}`,
           orderBuyerName.trim() ? `Buyer: ${orderBuyerName.trim()}` : "",
+          selectedOrderQuickNotes.length > 0
+            ? `Tags: ${selectedOrderQuickNotes.join(", ")}`
+            : "",
           orderNotes.trim() ? `Notes: ${orderNotes.trim()}` : "",
         ].filter(Boolean).join(" | ") || null,
         created_at: new Date().toISOString(),
@@ -550,8 +776,14 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
         assigned_at: new Date().toISOString(),
       };
 
-      const { error } = await supabase.from("buyer_leads").insert([orderPayload]);
+      const { data: insertedOrder, error } = await supabase
+        .from("buyer_leads")
+        .insert([orderPayload])
+        .select("id")
+        .maybeSingle();
       if (error) throw error;
+
+      const createdOrderId = insertedOrder?.id ? String(insertedOrder.id) : undefined;
 
       try {
         await supabase
@@ -560,12 +792,36 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
           .eq("id", listing.id);
       } catch {}
 
+      setLocalBuyerOrderStatus(
+        currentSeller?.id,
+        String(listing.id),
+        "pending",
+        createdOrderId
+      );
       triggerHaptic(Haptics.ImpactFeedbackStyle.Heavy);
-      setShowOrderModal(false);
       setOrderNotes("");
+      setSelectedOrderQuickNotes([]);
+      orderSheetAnim.stopAnimation();
+      Animated.timing(orderSheetAnim, {
+        toValue: 0,
+        duration: 180,
+        easing: Easing.in(Easing.cubic),
+        useNativeDriver: true,
+      }).start(({ finished }) => {
+        if (finished) {
+          setShowOrderModal(false);
+          setIsOrderSheetMounted(false);
+        }
+      });
+
+      const sellerDisplayName = sanitizeDisplayName(targetSeller.full_name, "the seller");
+      const qtySummary = orderQuantity > 1 ? `${orderQuantity}× ` : "";
       showSuccessHud({
         title: "Order Sent",
-        subtitle: `Sent to ${sanitizeDisplayName(targetSeller.full_name, "the seller")}. They will contact you shortly to confirm delivery.`,
+        subtitle:
+          orderFulfillment === "pickup"
+            ? `${qtySummary}Pickup order sent to ${sellerDisplayName}. They will contact you shortly.`
+            : `${qtySummary}Delivery order sent to ${sellerDisplayName}. They will contact you shortly to confirm.`,
         iconName: "bag-check",
         iconColor: "#059669",
         iconBgColor: "rgba(5, 150, 105, 0.14)",
@@ -573,7 +829,7 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
 
       if (targetSellerId) {
         const buyerLabel = orderBuyerName.trim() || orderBuyerPhone.trim();
-        const priceLabel = priceNum ? `${priceNum.toLocaleString()} TZS` : '';
+        const priceLabel = totalPriceNum ? `${totalPriceNum.toLocaleString()} TZS` : '';
         const coverImg =
           listing.thumbnail_url ||
           (Array.isArray(listing.images) && listing.images[0] ? listing.images[0] : listing.image_url) ||
@@ -584,15 +840,17 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
           type: 'order',
           channelId: 'orders',
           title: 'New Direct Order!',
-          body: `${buyerLabel} ordered "${listing.title || 'your product'}"${priceLabel ? ` (${priceLabel})` : ''}.`,
+          body: `${buyerLabel} ordered ${orderQuantity > 1 ? `${orderQuantity}× ` : ''}"${listing.title || 'your product'}"${priceLabel ? ` (${priceLabel})` : ''}.`,
           data: {
             route: 'notifications',
+            orderId: createdOrderId,
             listingId: String(listing.id),
             listingTitle: listing.title || 'Product Item',
             listingImage: coverImg,
+            actorAvatar: currentSeller?.avatar_url || null,
             buyerName: orderBuyerName.trim() || null,
             buyerPhone: orderBuyerPhone.trim() || null,
-            priceTzs: priceNum,
+            priceTzs: totalPriceNum,
           },
         });
       }
@@ -829,10 +1087,14 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
           title: `New ${submittedRating}★ Store Review`,
           body: submittedNote
             ? `${reviewerName}: "${submittedNote.slice(0, 90)}"`
+            : tagText
+            ? `${reviewerName}: "${tagText.slice(0, 90)}"`
             : `${reviewerName} rated your store ${submittedRating} stars.`,
           data: {
             route: 'listing',
             listingId: String(listingId),
+            reviewId: savedRow?.id ? String(savedRow.id) : undefined,
+            reviewComment: combinedComment,
             actorName: reviewerName,
             actorAvatar: currentSeller?.avatar_url || null,
             actorPhone: currentSeller?.phone || currentSeller?.whatsapp_phone || null,
@@ -1725,14 +1987,43 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                     </TouchableOpacity>
 
                     {/* Right: Order Button */}
-                    <TouchableOpacity
-                      style={styles.detailOrderActionBtn}
-                      onPress={handleOpenOrderModal}
-                      activeOpacity={0.85}
-                    >
-                      <Ionicons name="bag-handle-outline" size={17} color={colors.secondaryText} style={{ marginRight: 8 }} />
-                      <Text style={styles.detailOrderActionText}>Order</Text>
-                    </TouchableOpacity>
+                    <Animated.View style={{ flex: 1, transform: [{ scale: orderBtnScale }] }}>
+                      <Pressable
+                        style={[
+                          styles.detailOrderActionBtn,
+                          isOrderPending && styles.detailOrderActionBtnSent,
+                          isOrderConfirmed && styles.detailOrderActionBtnConfirmed,
+                        ]}
+                        onPressIn={handleOrderBtnPressIn}
+                        onPressOut={handleOrderBtnPressOut}
+                        onPress={handleOpenOrderModal}
+                      >
+                        <Ionicons
+                          name={
+                            isOrderConfirmed
+                              ? "checkmark-done-circle"
+                              : isOrderPending
+                              ? "checkmark-circle"
+                              : "bag-handle-outline"
+                          }
+                          size={17}
+                          color={hasActiveOrderBadge ? "#059669" : colors.secondaryText}
+                          style={{ marginRight: 8 }}
+                        />
+                        <Text
+                          style={[
+                            styles.detailOrderActionText,
+                            hasActiveOrderBadge && styles.detailOrderActionTextSent,
+                          ]}
+                        >
+                          {isOrderConfirmed
+                            ? "Order Confirmed"
+                            : isOrderPending
+                            ? "Order Sent"
+                            : "Order"}
+                        </Text>
+                      </Pressable>
+                    </Animated.View>
                   </View>
                 )}
               </View>
@@ -2108,82 +2399,110 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                 </View>
               </Modal>
 
-              {/* DEDICATED FULL-SCREEN ORDER MODAL */}
-              <Modal
-                visible={showOrderModal}
-                animationType="slide"
-                presentationStyle="fullScreen"
-                onRequestClose={handleCloseOrderModal}
-              >
-                <View style={styles.orderPageContainer}>
-                  <StatusBar style={colors.statusBar} />
-
-                  {/* Top Navigation Bar with Back Chevron */}
-                  <View
+              {/* IN-TREE FULL-PAGE RIGHT-TO-LEFT CHECKOUT SCREEN */}
+              {isOrderSheetMounted && (
+                <View style={styles.checkoutInlineRoot}>
+                  <Animated.View
+                    pointerEvents="none"
                     style={[
-                      styles.orderPageHeader,
-                      { paddingTop: Math.max(insets.top, Platform.OS === 'android' ? 36 : 48) },
+                      styles.checkoutBackdrop,
+                      { opacity: orderSheetAnim },
+                    ]}
+                  />
+
+                  <Animated.View
+                    {...orderEdgeSwipeResponder.panHandlers}
+                    style={[
+                      styles.checkoutPageContainer,
+                      {
+                        transform: [
+                          {
+                            translateX: orderSheetAnim.interpolate({
+                              inputRange: [0, 1],
+                              outputRange: [SCREEN_WIDTH, 0],
+                            }),
+                          },
+                        ],
+                      },
                     ]}
                   >
-                    <TouchableOpacity
-                      style={styles.orderPageBackBtn}
-                      onPress={handleCloseOrderModal}
-                      activeOpacity={0.7}
-                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-                      disabled={isSubmittingOrder}
-                    >
-                      <Ionicons name="arrow-back" size={24} color={colors.textPrimary} />
-                    </TouchableOpacity>
-                    <Text style={styles.orderPageTitle}>Place an Order</Text>
-                    <View style={{ width: 40 }} />
-                  </View>
+                    <StatusBar style={colors.statusBar} />
 
-                  <KeyboardAvoidingView
-                    behavior="padding"
-                    style={{ flex: 1 }}
-                  >
-                    <ScrollView
-                      style={{ flex: 1 }}
-                      showsVerticalScrollIndicator={false}
-                      keyboardShouldPersistTaps="handled"
-                      contentContainerStyle={[
-                        styles.orderPageScroll,
-                        { paddingBottom: Math.max(insets.bottom, 24) + 20 },
+                    {/* Top Navigation Bar */}
+                    <View
+                      style={[
+                        styles.checkoutHeader,
+                        {
+                          paddingTop: Math.max(
+                            insets.top,
+                            Platform.OS === "android" ? 36 : 48
+                          ),
+                        },
                       ]}
                     >
-                        {/* Subtitle */}
-                        <Text style={styles.orderSubTitle}>
-                          Send a direct purchase order to {seller.full_name || 'this seller'}.
-                        </Text>
+                      <TouchableOpacity
+                        style={styles.checkoutBackBtn}
+                        onPress={() => handleCloseOrderModal()}
+                        disabled={isSubmittingOrder}
+                        activeOpacity={0.7}
+                        hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                      >
+                        <Ionicons
+                          name="chevron-back"
+                          size={26}
+                          color={colors.textPrimary}
+                        />
+                      </TouchableOpacity>
+                      <Text style={styles.checkoutHeaderTitle}>Checkout</Text>
+                      <View style={{ width: 40 }} />
+                    </View>
 
-                        {/* Product & Seller Preview Card */}
-                        <View style={styles.reportListingPreview}>
+                    <KeyboardAvoidingView behavior="padding" style={{ flex: 1 }}>
+                      <ScrollView
+                        style={{ flex: 1 }}
+                        showsVerticalScrollIndicator={false}
+                        keyboardShouldPersistTaps="handled"
+                        contentContainerStyle={styles.checkoutScrollContent}
+                      >
+                        {/* 1. Prominent Product Header (Larger Left Image, Right Title & Seller, No Price) */}
+                        <View style={styles.checkoutProductRow}>
                           <Image
                             source={{
                               uri:
-                                Array.isArray(activeDetailListing.images) && activeDetailListing.images[0]
+                                activeDetailListing.thumbnail_url ||
+                                (Array.isArray(activeDetailListing.images) &&
+                                activeDetailListing.images[0]
                                   ? activeDetailListing.images[0]
                                   : activeDetailListing.image_url ||
-                                    'https://eoifowuzoskxbsjejqek.supabase.co/storage/v1/object/public/NIA-ASSETS/listing_images/listing-photos/1794419974080-55gg3.webp',
+                                    "https://eoifowuzoskxbsjejqek.supabase.co/storage/v1/object/public/NIA-ASSETS/listing_images/listing-photos/1794419974080-55gg3.webp"),
                             }}
-                            style={styles.reportListingThumb}
+                            style={styles.checkoutProductImage}
                             contentFit="cover"
                           />
-                          <View style={styles.reportListingInfo}>
-                            <Text style={styles.reportListingTitle} numberOfLines={1}>
-                              {activeDetailListing.title || 'Product Item'}
+                          <View style={styles.checkoutProductInfo}>
+                            <Text
+                              style={styles.checkoutProductTitle}
+                              numberOfLines={2}
+                            >
+                              {activeDetailListing.title || "Product Item"}
                             </Text>
-                            <Text style={styles.reportListingPrice}>
-                              {formatTzs(activeDetailListing.price_tzs || activeDetailListing.price)}
-                            </Text>
-                            <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 1 }}>
-                              <Text style={styles.reportListingSeller} numberOfLines={1}>
-                                Seller: {seller.full_name || 'Nia Seller'}
+                            <View style={styles.checkoutSellerRow}>
+                              <Text
+                                style={styles.checkoutSellerName}
+                                numberOfLines={1}
+                              >
+                                {sanitizeDisplayName(
+                                  seller.full_name,
+                                  "Nia Seller"
+                                )}
                               </Text>
                               {Boolean(seller.is_verified) && (
                                 <Image
-                                  source={require('../../assets/black-badge.png')}
-                                  style={[styles.detailVerifiedBadge, { width: 14, height: 14, marginLeft: 4 }]}
+                                  source={require("../../assets/black-badge.png")}
+                                  style={[
+                                    styles.detailVerifiedBadge,
+                                    { width: 14, height: 14, marginLeft: 5 },
+                                  ]}
                                   contentFit="contain"
                                   tintColor={colors.logoTint}
                                 />
@@ -2192,88 +2511,384 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                           </View>
                         </View>
 
-                        {/* Buyer Information Section */}
-                        <Text style={styles.orderSectionLabel}>YOUR CONTACT & DELIVERY INFO</Text>
+                        {/* 2. Dedicated Price & Stepper Row */}
+                        <View style={styles.checkoutPriceQtyRow}>
+                          <Text style={styles.checkoutLivePrice}>
+                            {orderTotalPriceNum > 0
+                              ? formatTzs(orderTotalPriceNum)
+                              : "Price on request"}
+                          </Text>
 
-                        {/* Full Name */}
-                        <Text style={styles.orderFieldLabel}>Full Name</Text>
-                        <TextInput
-                          style={styles.orderTextInput}
-                          placeholder="e.g. Juma Hamisi"
-                          placeholderTextColor="#94A3B8"
-                          value={orderBuyerName}
-                          onChangeText={setOrderBuyerName}
-                          autoCapitalize="words"
-                        />
+                          <View style={styles.checkoutStepper}>
+                            <TouchableOpacity
+                              style={[
+                                styles.checkoutStepperBtn,
+                                orderQuantity <= 1 &&
+                                  styles.checkoutStepperBtnDisabled,
+                              ]}
+                              onPress={() => handleAdjustOrderQuantity(-1)}
+                              disabled={orderQuantity <= 1 || isSubmittingOrder}
+                              activeOpacity={0.75}
+                            >
+                              <Ionicons
+                                name="remove"
+                                size={17}
+                                color={
+                                  orderQuantity <= 1
+                                    ? colors.textMuted
+                                    : colors.textPrimary
+                                }
+                              />
+                            </TouchableOpacity>
+                            <Text style={styles.checkoutStepperVal}>
+                              {orderQuantity}
+                            </Text>
+                            <TouchableOpacity
+                              style={styles.checkoutStepperBtn}
+                              onPress={() => handleAdjustOrderQuantity(1)}
+                              disabled={orderQuantity >= 99 || isSubmittingOrder}
+                              activeOpacity={0.75}
+                            >
+                              <Ionicons
+                                name="add"
+                                size={17}
+                                color={colors.textPrimary}
+                              />
+                            </TouchableOpacity>
+                          </View>
+                        </View>
 
-                        {/* Phone Number */}
-                        <Text style={styles.orderFieldLabel}>
-                          Phone Number <Text style={{ color: '#DC2626' }}>*</Text>
-                        </Text>
-                        <TextInput
-                          style={styles.orderTextInput}
-                          placeholder="e.g. 0712 345 678"
-                          placeholderTextColor="#94A3B8"
-                          value={orderBuyerPhone}
-                          onChangeText={setOrderBuyerPhone}
-                          keyboardType="phone-pad"
-                        />
+                        <View style={styles.checkoutDivider} />
 
-                        {/* Delivery Location / Address */}
-                        <Text style={styles.orderFieldLabel}>Delivery Location / Address</Text>
-                        <TextInput
-                          style={styles.orderTextInput}
-                          placeholder="e.g. Kariakoo, Msimbazi Street"
-                          placeholderTextColor="#94A3B8"
-                          value={orderLocation}
-                          onChangeText={setOrderLocation}
-                        />
+                        {/* 3. Fulfillment Section (Pickup Left & Default, Delivery Right) */}
+                        <View style={styles.checkoutSection}>
+                          <View style={styles.checkoutFulfillmentWrap}>
+                            <TouchableOpacity
+                              style={[
+                                styles.checkoutFulfillmentBtn,
+                                orderFulfillment === "pickup" &&
+                                  styles.checkoutFulfillmentBtnActive,
+                              ]}
+                              onPress={() => handleSelectOrderFulfillment("pickup")}
+                              disabled={isSubmittingOrder}
+                              activeOpacity={0.85}
+                            >
+                              <Ionicons
+                                name="storefront-outline"
+                                size={16}
+                                color={
+                                  orderFulfillment === "pickup"
+                                    ? colors.primaryText
+                                    : colors.textSecondary
+                                }
+                                style={{ marginRight: 6 }}
+                              />
+                              <Text
+                                style={[
+                                  styles.checkoutFulfillmentText,
+                                  orderFulfillment === "pickup" &&
+                                    styles.checkoutFulfillmentTextActive,
+                                ]}
+                              >
+                                Pickup
+                              </Text>
+                            </TouchableOpacity>
 
-                        {/* Notes / Special Instructions */}
-                        <Text style={styles.orderFieldLabel}>Special Instructions / Notes (Optional)</Text>
-                        <TextInput
-                          style={[styles.orderTextInput, { minHeight: 74, textAlignVertical: 'top' }]}
-                          placeholder="e.g. Deliver before 4 PM, call when arriving..."
-                          placeholderTextColor="#94A3B8"
-                          value={orderNotes}
-                          onChangeText={setOrderNotes}
-                          multiline
-                          numberOfLines={3}
-                          maxLength={300}
-                        />
-                        <Text style={styles.orderCharCount}>{orderNotes.length}/300</Text>
+                            <TouchableOpacity
+                              style={[
+                                styles.checkoutFulfillmentBtn,
+                                orderFulfillment === "delivery" &&
+                                  styles.checkoutFulfillmentBtnActive,
+                              ]}
+                              onPress={() => handleSelectOrderFulfillment("delivery")}
+                              disabled={isSubmittingOrder}
+                              activeOpacity={0.85}
+                            >
+                              <Ionicons
+                                name="bicycle-outline"
+                                size={17}
+                                color={
+                                  orderFulfillment === "delivery"
+                                    ? colors.primaryText
+                                    : colors.textSecondary
+                                }
+                                style={{ marginRight: 6 }}
+                              />
+                              <Text
+                                style={[
+                                  styles.checkoutFulfillmentText,
+                                  orderFulfillment === "delivery" &&
+                                    styles.checkoutFulfillmentTextActive,
+                                ]}
+                              >
+                                Delivery
+                              </Text>
+                            </TouchableOpacity>
+                          </View>
 
-                        {/* Action Buttons */}
-                        <View style={styles.orderActionsRow}>
-                          <TouchableOpacity
-                            style={styles.orderCancelButton}
-                            onPress={handleCloseOrderModal}
-                            activeOpacity={0.8}
-                            disabled={isSubmittingOrder}
+                          {orderFulfillment === "pickup" ? (
+                            <View style={styles.checkoutPickupInfoRow}>
+                              <Ionicons
+                                name="location-outline"
+                                size={16}
+                                color={colors.textSecondary}
+                                style={{ marginRight: 8 }}
+                              />
+                              <Text
+                                style={styles.checkoutPickupInfoLabel}
+                                numberOfLines={1}
+                              >
+                                Pickup area:{" "}
+                                <Text style={styles.checkoutPickupInfoValue}>
+                                  {formatLocation(seller.location)}
+                                </Text>
+                              </Text>
+                            </View>
+                          ) : (
+                            <View style={{ marginTop: 12 }}>
+                              <Text style={styles.checkoutInputLabel}>
+                                Delivery address
+                              </Text>
+                              <TextInput
+                                style={styles.checkoutInput}
+                                placeholder="Enter delivery area or street (e.g. Kariakoo)"
+                                placeholderTextColor={colors.textMuted}
+                                value={orderLocation}
+                                onChangeText={setOrderLocation}
+                              />
+                            </View>
+                          )}
+                        </View>
+
+                        <View style={styles.checkoutDivider} />
+
+                        {/* 4. Contact Details Section */}
+                        <View style={styles.checkoutSection}>
+                          <View style={styles.checkoutSectionHeaderRow}>
+                            <Text style={styles.checkoutSectionLabel}>
+                              CONTACT DETAILS
+                            </Text>
+                            {!isEditingOrderContact ? (
+                              <TouchableOpacity
+                                onPress={() => {
+                                  triggerHaptic();
+                                  setIsEditingOrderContact(true);
+                                }}
+                                disabled={isSubmittingOrder}
+                                activeOpacity={0.7}
+                                hitSlop={{ top: 8, bottom: 8, left: 10, right: 6 }}
+                              >
+                                <Text style={styles.checkoutInlineAction}>
+                                  Edit
+                                </Text>
+                              </TouchableOpacity>
+                            ) : Boolean(orderBuyerPhone.trim()) ? (
+                              <TouchableOpacity
+                                onPress={() => {
+                                  triggerHaptic();
+                                  setIsEditingOrderContact(false);
+                                }}
+                                disabled={isSubmittingOrder}
+                                activeOpacity={0.7}
+                                hitSlop={{ top: 8, bottom: 8, left: 10, right: 6 }}
+                              >
+                                <Text style={styles.checkoutInlineAction}>
+                                  Done
+                                </Text>
+                              </TouchableOpacity>
+                            ) : null}
+                          </View>
+
+                          {!isEditingOrderContact ? (
+                            <View style={{ marginTop: 6 }}>
+                              <Text
+                                style={styles.checkoutContactName}
+                                numberOfLines={1}
+                              >
+                                {orderBuyerName.trim() || "Buyer"}
+                              </Text>
+                              <Text
+                                style={styles.checkoutContactPhone}
+                                numberOfLines={1}
+                              >
+                                {orderBuyerPhone.trim()}
+                              </Text>
+                            </View>
+                          ) : (
+                            <View style={{ marginTop: 10, gap: 10 }}>
+                              <View>
+                                <Text style={styles.checkoutInputLabel}>
+                                  Full name (optional)
+                                </Text>
+                                <TextInput
+                                  style={styles.checkoutInput}
+                                  placeholder="e.g. Juma Hamisi"
+                                  placeholderTextColor={colors.textMuted}
+                                  value={orderBuyerName}
+                                  onChangeText={setOrderBuyerName}
+                                  autoCapitalize="words"
+                                />
+                              </View>
+                              <View>
+                                <Text style={styles.checkoutInputLabel}>
+                                  Phone number <Text style={{ color: "#DC2626" }}>*</Text>
+                                </Text>
+                                <TextInput
+                                  style={styles.checkoutInput}
+                                  placeholder="e.g. 0712 345 678"
+                                  placeholderTextColor={colors.textMuted}
+                                  value={orderBuyerPhone}
+                                  onChangeText={setOrderBuyerPhone}
+                                  keyboardType="phone-pad"
+                                />
+                              </View>
+                            </View>
+                          )}
+                        </View>
+
+                        <View style={styles.checkoutDivider} />
+
+                        {/* 5. Note to Seller Section */}
+                        <View style={styles.checkoutSection}>
+                          <Text style={styles.checkoutSectionLabel}>
+                            NOTE TO SELLER (OPTIONAL)
+                          </Text>
+
+                          <ScrollView
+                            horizontal
+                            showsHorizontalScrollIndicator={false}
+                            keyboardShouldPersistTaps="handled"
+                            contentContainerStyle={styles.checkoutChipsRow}
                           >
-                            <Text style={styles.orderCancelButtonText}>Cancel</Text>
-                          </TouchableOpacity>
+                            {(orderFulfillment === "pickup"
+                              ? ORDER_PICKUP_QUICK_NOTES
+                              : ORDER_DELIVERY_QUICK_NOTES
+                            ).map((chip) => {
+                              const selected =
+                                selectedOrderQuickNotes.includes(chip);
+                              return (
+                                <TouchableOpacity
+                                  key={chip}
+                                  style={[
+                                    styles.checkoutChip,
+                                    selected && styles.checkoutChipSelected,
+                                  ]}
+                                  onPress={() =>
+                                    handleToggleOrderQuickNote(chip)
+                                  }
+                                  disabled={isSubmittingOrder}
+                                  activeOpacity={0.78}
+                                >
+                                  <Text
+                                    style={[
+                                      styles.checkoutChipText,
+                                      selected &&
+                                        styles.checkoutChipTextSelected,
+                                    ]}
+                                  >
+                                    {chip}
+                                  </Text>
+                                </TouchableOpacity>
+                              );
+                            })}
+                          </ScrollView>
 
-                          <TouchableOpacity
-                            style={[
-                              styles.orderSubmitButton,
-                              (!orderBuyerPhone.trim() || isSubmittingOrder) && styles.orderSubmitButtonDisabled,
-                            ]}
-                            onPress={handleSubmitOrder}
-                            disabled={!orderBuyerPhone.trim() || isSubmittingOrder}
-                            activeOpacity={0.88}
-                          >
-                            {isSubmittingOrder ? (
-                              <ActivityIndicator color="#FFFFFF" size="small" />
-                            ) : (
-                              <Text style={styles.orderSubmitButtonText}>Submit Order</Text>
-                            )}
-                          </TouchableOpacity>
+                          <TextInput
+                            style={styles.checkoutInput}
+                            placeholder="Add a short note for the seller..."
+                            placeholderTextColor={colors.textMuted}
+                            value={orderNotes}
+                            onChangeText={setOrderNotes}
+                            maxLength={200}
+                          />
+                        </View>
+
+                        <View style={styles.checkoutDivider} />
+
+                        {/* 6. Order Summary Section */}
+                        <View style={styles.checkoutSection}>
+                          <Text style={styles.checkoutSectionLabel}>
+                            ORDER SUMMARY
+                          </Text>
+
+                          <View style={styles.checkoutSummaryRow}>
+                            <Text style={styles.checkoutSummaryLabel}>
+                              Item price ({orderQuantity} ×{" "}
+                              {orderUnitPriceNum > 0
+                                ? formatTzs(orderUnitPriceNum)
+                                : "TBD"}
+                              )
+                            </Text>
+                            <Text style={styles.checkoutSummaryValue}>
+                              {orderTotalPriceNum > 0
+                                ? formatTzs(orderTotalPriceNum)
+                                : "Price on request"}
+                            </Text>
+                          </View>
+
+                          <View style={styles.checkoutSummaryRow}>
+                            <Text style={styles.checkoutSummaryLabel}>
+                              Method
+                            </Text>
+                            <Text style={styles.checkoutSummaryValue}>
+                              {orderFulfillment === "pickup"
+                                ? "Pickup"
+                                : "Delivery"}
+                            </Text>
+                          </View>
+
+                          <View style={styles.checkoutSummaryDivider} />
+
+                          <View style={styles.checkoutSummaryTotalRow}>
+                            <Text style={styles.checkoutTotalLabel}>Total</Text>
+                            <Text style={styles.checkoutTotalValue}>
+                              {orderTotalPriceNum > 0
+                                ? formatTzs(orderTotalPriceNum)
+                                : "Price on request"}
+                            </Text>
+                          </View>
                         </View>
                       </ScrollView>
-                  </KeyboardAvoidingView>
+
+                      {/* Sticky Clean Bottom CTA (No Icon, No Price) */}
+                      <View
+                        style={[
+                          styles.checkoutFooter,
+                          { paddingBottom: Math.max(insets.bottom, 16) + 4 },
+                        ]}
+                      >
+                        <TouchableOpacity
+                          style={[
+                            styles.checkoutConfirmBtn,
+                            (!orderBuyerPhone.trim() || isSubmittingOrder) &&
+                              styles.checkoutConfirmBtnDisabled,
+                          ]}
+                          onPress={handleSubmitOrder}
+                          disabled={!orderBuyerPhone.trim() || isSubmittingOrder}
+                          activeOpacity={0.88}
+                        >
+                          {isSubmittingOrder ? (
+                            <>
+                              <ActivityIndicator
+                                color={colors.primaryText}
+                                size="small"
+                                style={{ marginRight: 8 }}
+                              />
+                              <Text style={styles.checkoutConfirmText}>
+                                Sending...
+                              </Text>
+                            </>
+                          ) : (
+                            <Text style={styles.checkoutConfirmText}>
+                              Confirm Order
+                            </Text>
+                          )}
+                        </TouchableOpacity>
+                      </View>
+                    </KeyboardAvoidingView>
+                  </Animated.View>
                 </View>
-              </Modal>
+              )}
 
               {/* IN-FLOW OVERLAYS: Edit Ad & Boost Ad open directly on top of Listing Details */}
               {showInlineEdit && onSaveEdit && (
@@ -2790,6 +3405,27 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                         </View>
                       </View>
                     )}
+                    <CallOptionsSheet
+                      visible={showCallSheet}
+                      seller={seller}
+                      listing={activeDetailListing}
+                      onClose={() => setShowCallSheet(false)}
+                      onCallInApp={() => {
+                        if (isMyPost) {
+                          Alert.alert("Your Listing", "You cannot place an in-app call to your own listing.");
+                          return;
+                        }
+                        void startInAppCall({
+                          callee: seller,
+                          listing: activeDetailListing,
+                        });
+                      }}
+                      onCallPhone={() => {
+                        handleDirectPhoneCall();
+                      }}
+                    />
+
+                    {!inline && <VoiceCallModalPortal zIndex={500} />}
                   </>
                 );
               })()}
@@ -2813,7 +3449,13 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
       animationType="slide"
       presentationStyle="fullScreen"
       onRequestClose={() => {
-        if (showDeletePostConfirm) {
+        if (activeCall) {
+          return;
+        } else if (showCallSheet) {
+          setShowCallSheet(false);
+        } else if (showOrderModal) {
+          handleCloseOrderModal();
+        } else if (showDeletePostConfirm) {
           if (!isDeletingPost) setShowDeletePostConfirm(false);
         } else if (showMoreSheet) {
           setShowMoreSheet(false);
@@ -3277,6 +3919,17 @@ const createStyles = (colors: ThemeColors) =>
     fontWeight: '700',
     color: colors.secondaryText,
     letterSpacing: 0.2,
+  },
+  detailOrderActionBtnSent: {
+    backgroundColor: 'rgba(5, 150, 105, 0.12)',
+    borderColor: '#059669',
+  },
+  detailOrderActionBtnConfirmed: {
+    backgroundColor: 'rgba(5, 150, 105, 0.16)',
+    borderColor: '#059669',
+  },
+  detailOrderActionTextSent: {
+    color: '#059669',
   },
   detailSellerCardMainTouch: {
     flex: 1,
@@ -4077,119 +4730,324 @@ const createStyles = (colors: ThemeColors) =>
   },
 
   // -------------------------------------------------------------
-  // DEDICATED FULL-SCREEN PLACE AN ORDER PAGE
+  // FULL-PAGE CHECKOUT SCREEN (RIGHT-TO-LEFT PUSH)
   // -------------------------------------------------------------
-  orderPageContainer: {
-    flex: 1,
+  checkoutInlineRoot: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 320,
+  },
+  checkoutBackdrop: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: 'rgba(0, 0, 0, 0.32)',
+  },
+  checkoutPageContainer: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
     backgroundColor: colors.bg,
   },
-  orderPageHeader: {
+  checkoutHeader: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    paddingHorizontal: 16,
-    paddingBottom: 14,
+    paddingHorizontal: 14,
+    paddingBottom: 12,
     backgroundColor: colors.bg,
-    borderBottomWidth: 1,
+    borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: colors.borderSubtle,
   },
-  orderPageBackBtn: {
+  checkoutBackBtn: {
     width: 40,
     height: 40,
     borderRadius: 20,
     alignItems: 'center',
     justifyContent: 'center',
   },
-  orderPageTitle: {
-    fontSize: 18,
+  checkoutHeaderTitle: {
+    fontSize: 17,
     fontWeight: '800',
     color: colors.textPrimary,
   },
-  orderPageScroll: {
+  checkoutScrollContent: {
     paddingHorizontal: 20,
-    paddingTop: 16,
+    paddingTop: 18,
+    paddingBottom: 28,
   },
-  orderSubTitle: {
-    fontSize: 13,
+  checkoutProductRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+  },
+  checkoutProductImage: {
+    width: 96,
+    height: 96,
+    borderRadius: 14,
+    backgroundColor: colors.surface,
+  },
+  checkoutProductInfo: {
+    flex: 1,
+    marginLeft: 16,
+    justifyContent: 'center',
+  },
+  checkoutProductTitle: {
+    fontSize: 17,
+    fontWeight: '800',
+    color: colors.textPrimary,
+    lineHeight: 22,
+  },
+  checkoutSellerRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginTop: 6,
+  },
+  checkoutSellerName: {
+    fontSize: 13.5,
+    fontWeight: '600',
     color: colors.textSecondary,
-    marginBottom: 14,
+    flexShrink: 1,
   },
-  orderSectionLabel: {
-    fontSize: 11,
+  checkoutPriceQtyRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 18,
+    paddingVertical: 4,
+  },
+  checkoutLivePrice: {
+    fontSize: 22,
+    fontWeight: '800',
+    color: colors.textPrimary,
+    letterSpacing: -0.3,
+  },
+  checkoutStepper: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.borderSubtle,
+    borderWidth: 1,
+    borderColor: colors.border,
+    borderRadius: 22,
+    paddingHorizontal: 4,
+    paddingVertical: 4,
+  },
+  checkoutStepperBtn: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: colors.bg,
+    borderWidth: 1,
+    borderColor: colors.border,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  checkoutStepperBtnDisabled: {
+    opacity: 0.45,
+  },
+  checkoutStepperVal: {
+    minWidth: 34,
+    textAlign: 'center',
+    fontSize: 15.5,
+    fontWeight: '800',
+    color: colors.textPrimary,
+  },
+  checkoutDivider: {
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: colors.border,
+    marginVertical: 18,
+  },
+  checkoutSection: {
+    width: '100%',
+  },
+  checkoutSectionHeaderRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginBottom: 4,
+  },
+  checkoutSectionLabel: {
+    fontSize: 11.5,
     fontWeight: '700',
     color: colors.textMuted,
     letterSpacing: 0.6,
-    marginBottom: 12,
-    marginTop: 4,
   },
-  orderFieldLabel: {
-    fontSize: 13,
+  checkoutInlineAction: {
+    fontSize: 13.5,
     fontWeight: '700',
     color: colors.textPrimary,
+  },
+  checkoutFulfillmentWrap: {
+    flexDirection: 'row',
+    backgroundColor: colors.borderSubtle,
+    borderRadius: 14,
+    padding: 4,
+    gap: 6,
+  },
+  checkoutFulfillmentBtn: {
+    flex: 1,
+    height: 42,
+    borderRadius: 10,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  checkoutFulfillmentBtnActive: {
+    backgroundColor: colors.primaryBg,
+  },
+  checkoutFulfillmentText: {
+    fontSize: 13.5,
+    fontWeight: '700',
+    color: colors.textSecondary,
+  },
+  checkoutFulfillmentTextActive: {
+    color: colors.primaryText,
+  },
+  checkoutPickupInfoRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.surface,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    paddingVertical: 12,
+    marginTop: 12,
+  },
+  checkoutPickupInfoLabel: {
+    flex: 1,
+    fontSize: 13,
+    fontWeight: '500',
+    color: colors.textSecondary,
+  },
+  checkoutPickupInfoValue: {
+    fontWeight: '700',
+    color: colors.textPrimary,
+  },
+  checkoutContactName: {
+    fontSize: 15.5,
+    fontWeight: '700',
+    color: colors.textPrimary,
+  },
+  checkoutContactPhone: {
+    fontSize: 14,
+    fontWeight: '500',
+    color: colors.textSecondary,
+    marginTop: 3,
+  },
+  checkoutInputLabel: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: colors.textSecondary,
     marginBottom: 6,
   },
-  orderTextInput: {
+  checkoutInput: {
     backgroundColor: colors.inputBg,
     borderWidth: 1,
     borderColor: colors.border,
     borderRadius: 12,
     paddingHorizontal: 14,
-    paddingVertical: 12,
+    paddingVertical: 11,
     fontSize: 14,
     color: colors.textPrimary,
-    marginBottom: 14,
   },
-  orderCharCount: {
-    fontSize: 11,
-    color: colors.textMuted,
-    textAlign: 'right',
-    marginTop: -10,
-    marginBottom: 16,
-  },
-  orderActionsRow: {
+  checkoutChipsRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    gap: 12,
-    paddingTop: 8,
-    marginBottom: 10,
+    gap: 8,
+    paddingTop: 10,
+    paddingBottom: 12,
   },
-  orderCancelButton: {
-    flex: 1,
-    height: 48,
-    borderRadius: 24,
+  checkoutChip: {
+    paddingHorizontal: 13,
+    paddingVertical: 7,
+    borderRadius: 18,
+    backgroundColor: colors.surface,
     borderWidth: 1,
     borderColor: colors.border,
-    backgroundColor: colors.surface,
-    alignItems: 'center',
-    justifyContent: 'center',
   },
-  orderCancelButtonText: {
-    fontSize: 14,
-    fontWeight: '700',
+  checkoutChipSelected: {
+    backgroundColor: colors.primaryBg,
+    borderColor: colors.primaryBg,
+  },
+  checkoutChipText: {
+    fontSize: 12.5,
+    fontWeight: '600',
     color: colors.textSecondary,
   },
-  orderSubmitButton: {
-    flex: 1.5,
-    height: 48,
-    borderRadius: 24,
+  checkoutChipTextSelected: {
+    color: colors.primaryText,
+  },
+  checkoutSummaryRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    marginTop: 10,
+  },
+  checkoutSummaryLabel: {
+    fontSize: 13.5,
+    fontWeight: '500',
+    color: colors.textSecondary,
+    flexShrink: 1,
+    marginRight: 12,
+  },
+  checkoutSummaryValue: {
+    fontSize: 13.5,
+    fontWeight: '700',
+    color: colors.textPrimary,
+  },
+  checkoutSummaryDivider: {
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: colors.borderSubtle,
+    marginVertical: 12,
+  },
+  checkoutSummaryTotalRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+  },
+  checkoutTotalLabel: {
+    fontSize: 15.5,
+    fontWeight: '800',
+    color: colors.textPrimary,
+  },
+  checkoutTotalValue: {
+    fontSize: 16,
+    fontWeight: '800',
+    color: colors.textPrimary,
+  },
+  checkoutFooter: {
+    paddingHorizontal: 20,
+    paddingTop: 12,
+    backgroundColor: colors.bg,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.borderSubtle,
+  },
+  checkoutConfirmBtn: {
+    height: 52,
+    borderRadius: 26,
     backgroundColor: colors.primaryBg,
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
     shadowColor: '#000000',
     shadowOffset: { width: 0, height: 3 },
-    shadowOpacity: 0.2,
+    shadowOpacity: 0.16,
     shadowRadius: 6,
-    elevation: 3,
+    elevation: 4,
   },
-  orderSubmitButtonDisabled: {
-    backgroundColor: colors.textMuted,
+  checkoutConfirmBtnDisabled: {
+    opacity: 0.45,
     shadowOpacity: 0,
     elevation: 0,
   },
-  orderSubmitButtonText: {
-    fontSize: 14,
-    fontWeight: '700',
+  checkoutConfirmText: {
+    fontSize: 15.5,
+    fontWeight: '800',
     color: colors.primaryText,
   },
 });

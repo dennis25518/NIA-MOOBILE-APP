@@ -1,5 +1,6 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Animated,
   Dimensions,
   FlatList,
   Linking,
@@ -25,6 +26,11 @@ import { DefaultUserAvatar } from '../../common/DefaultUserAvatar';
 import { StoryVideoLayer } from '../../feed/StoryVideoLayer';
 import { ReelsSkeleton } from '../../skeletons/ReelsSkeleton';
 import { prewarmVideo } from '../../../lib/media/videoPlayerPool';
+import { LiveStreamRecord } from '../../../lib/live/liveStreamService';
+
+type ReelsForYouEntry =
+  | { kind: 'video'; id: string; item: any }
+  | { kind: 'live'; id: string; stream: LiveStreamRecord };
 
 const { width: SCREEN_WIDTH, height: INITIAL_SCREEN_HEIGHT } = Dimensions.get('window');
 
@@ -38,6 +44,7 @@ interface ReelsTabProps {
   loading?: boolean;
   refreshing?: boolean;
   onRefresh?: () => void;
+  isPagerDragging?: boolean;
   onEndReached?: () => void;
   onOpenListingDetail: (item: any) => void;
   onOpenSellerProfile: (seller: any) => void;
@@ -46,6 +53,8 @@ interface ReelsTabProps {
   onOpenPostModal: () => void;
   onRecordView?: (item: any) => void;
   isListingBoostActive?: (item: any) => boolean;
+  activeLiveStreams?: LiveStreamRecord[];
+  onOpenLiveStream?: (stream: LiveStreamRecord) => void;
 }
 
 const triggerHaptic = (style = Haptics.ImpactFeedbackStyle.Light) => {
@@ -61,6 +70,56 @@ const formatCount = (n?: number | null) => {
   return String(num);
 };
 
+const LiveSoundwaveBars: React.FC = () => {
+  const bar1 = useRef(new Animated.Value(0.45)).current;
+  const bar2 = useRef(new Animated.Value(1)).current;
+  const bar3 = useRef(new Animated.Value(0.65)).current;
+
+  useEffect(() => {
+    const createBarAnim = (
+      val: Animated.Value,
+      minScale: number,
+      maxScale: number,
+      duration: number
+    ) =>
+      Animated.loop(
+        Animated.sequence([
+          Animated.timing(val, {
+            toValue: maxScale,
+            duration,
+            useNativeDriver: true,
+          }),
+          Animated.timing(val, {
+            toValue: minScale,
+            duration,
+            useNativeDriver: true,
+          }),
+        ])
+      );
+
+    const a1 = createBarAnim(bar1, 0.35, 0.95, 380);
+    const a2 = createBarAnim(bar2, 0.45, 1, 310);
+    const a3 = createBarAnim(bar3, 0.3, 0.88, 430);
+    a1.start();
+    a2.start();
+    a3.start();
+
+    return () => {
+      a1.stop();
+      a2.stop();
+      a3.stop();
+    };
+  }, [bar1, bar2, bar3]);
+
+  return (
+    <View style={styles.liveWaveRow}>
+      <Animated.View style={[styles.liveWaveBar, { transform: [{ scaleY: bar1 }] }]} />
+      <Animated.View style={[styles.liveWaveBar, { transform: [{ scaleY: bar2 }] }]} />
+      <Animated.View style={[styles.liveWaveBar, { transform: [{ scaleY: bar3 }] }]} />
+    </View>
+  );
+};
+
 export const ReelsTab: React.FC<ReelsTabProps> = ({
   listings,
   followingListings,
@@ -70,12 +129,15 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
   loading = false,
   refreshing = false,
   onRefresh,
+  isPagerDragging = false,
   onEndReached,
   onOpenListingDetail,
   onOpenSellerProfile,
   onToggleFollow,
   onOpenPostModal,
   onRecordView,
+  activeLiveStreams = [],
+  onOpenLiveStream,
 }) => {
   const insets = useSafeAreaInsets();
   const { isMuted, toggleMute } = useAudioPlayer();
@@ -112,15 +174,60 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
     });
   }, [followingListings, forYouVideos, followedSellerIds]);
 
+  // Mix active live streams smoothly into the Deals feed so users discover live sessions while scrolling
+  const forYouFeedItems = useMemo<ReelsForYouEntry[]>(() => {
+    const base: ReelsForYouEntry[] = forYouVideos.map((item) => ({
+      kind: 'video',
+      id: `fy_${String(item.id)}`,
+      item,
+    }));
+
+    if (activeLiveStreams.length === 0) return base;
+    if (base.length === 0) {
+      return activeLiveStreams.map((stream) => ({
+        kind: 'live',
+        id: `live_${stream.id}`,
+        stream,
+      }));
+    }
+
+    const mixed: ReelsForYouEntry[] = [];
+    let liveCursor = 0;
+
+    for (let i = 0; i < base.length; i++) {
+      mixed.push(base[i]);
+      const shouldInsertLive = i === 0 || (i > 0 && (i + 1) % 4 === 0);
+      if (shouldInsertLive && liveCursor < activeLiveStreams.length) {
+        const stream = activeLiveStreams[liveCursor++];
+        mixed.push({
+          kind: 'live',
+          id: `live_${stream.id}`,
+          stream,
+        });
+      }
+    }
+
+    while (liveCursor < activeLiveStreams.length) {
+      const stream = activeLiveStreams[liveCursor++];
+      mixed.push({
+        kind: 'live',
+        id: `live_${stream.id}`,
+        stream,
+      });
+    }
+
+    return mixed;
+  }, [forYouVideos, activeLiveStreams]);
+
   useEffect(() => {
     setIsManualPaused(false);
   }, [activeFeedTab, forYouActiveIndex, followingActiveIndex, isActive]);
 
   useEffect(() => {
-    if (forYouActiveIndex >= forYouVideos.length && forYouVideos.length > 0) {
+    if (forYouActiveIndex >= forYouFeedItems.length && forYouFeedItems.length > 0) {
       setForYouActiveIndex(0);
     }
-  }, [forYouVideos.length, forYouActiveIndex]);
+  }, [forYouFeedItems.length, forYouActiveIndex]);
 
   useEffect(() => {
     if (followingActiveIndex >= followingVideos.length && followingVideos.length > 0) {
@@ -131,22 +238,31 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
   // Prewarm next 2 reels so vertical swiping starts playback instantly
   useEffect(() => {
     if (!isActive) return;
-    const activeList = activeFeedTab === 'for_you' ? forYouVideos : followingVideos;
-    const activeIdx = activeFeedTab === 'for_you' ? forYouActiveIndex : followingActiveIndex;
-    for (let offset = 1; offset <= 2; offset++) {
-      const nextReel = activeList[activeIdx + offset];
-      if (nextReel?.video_url) {
-        prewarmVideo(nextReel.video_url);
+    if (activeFeedTab === 'for_you') {
+      for (let offset = 1; offset <= 2; offset++) {
+        const nextEntry = forYouFeedItems[forYouActiveIndex + offset];
+        if (nextEntry?.kind === 'video' && nextEntry.item?.video_url) {
+          prewarmVideo(nextEntry.item.video_url);
+        }
+      }
+    } else {
+      for (let offset = 1; offset <= 2; offset++) {
+        const nextReel = followingVideos[followingActiveIndex + offset];
+        if (nextReel?.video_url) {
+          prewarmVideo(nextReel.video_url);
+        }
       }
     }
-  }, [isActive, activeFeedTab, forYouActiveIndex, followingActiveIndex, forYouVideos, followingVideos]);
+  }, [isActive, activeFeedTab, forYouActiveIndex, followingActiveIndex, forYouFeedItems, followingVideos]);
 
   // Auto-count a real qualified view after 2.5s of active watch time (deduplicated per session)
   useEffect(() => {
     if (!isActive || isManualPaused || !onRecordView) return;
     const activeItem =
       activeFeedTab === 'for_you'
-        ? forYouVideos[forYouActiveIndex]
+        ? forYouFeedItems[forYouActiveIndex]?.kind === 'video'
+          ? (forYouFeedItems[forYouActiveIndex] as { kind: 'video'; item: any }).item
+          : null
         : followingVideos[followingActiveIndex];
     if (!activeItem?.id) return;
 
@@ -165,7 +281,7 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
     activeFeedTab,
     forYouActiveIndex,
     followingActiveIndex,
-    forYouVideos,
+    forYouFeedItems,
     followingVideos,
     onRecordView,
   ]);
@@ -465,10 +581,93 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
     ]
   );
 
+  const renderLiveDiscoveryCard = useCallback(
+    (stream: LiveStreamRecord) => {
+      const previewUri =
+        stream.cover_image || stream.pinned_listing_image || stream.host_avatar || null;
+      const hostName = sanitizeDisplayName(stream.host_name, 'Nia Seller');
+      const customTitle = stream.title?.trim();
+      const showCustomTitle = Boolean(customTitle && customTitle !== `${hostName} Live`);
+
+      return (
+        <Pressable
+          style={{
+            width: SCREEN_WIDTH,
+            height: viewportHeight,
+            backgroundColor: '#0F172A',
+            overflow: 'hidden',
+          }}
+          onPress={() => {
+            triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+            onOpenLiveStream?.(stream);
+          }}
+        >
+          {previewUri ? (
+            <Image
+              source={{ uri: previewUri }}
+              style={styles.liveCardCover}
+              contentFit="cover"
+            />
+          ) : (
+            <View style={styles.liveCardFallbackBg}>
+              <DefaultUserAvatar size={108} />
+            </View>
+          )}
+
+          <LinearGradient
+            colors={['rgba(0,0,0,0.32)', 'rgba(0,0,0,0.06)', 'rgba(0,0,0,0.78)']}
+            locations={[0, 0.48, 1]}
+            style={styles.liveCardGradient}
+          >
+            <View style={styles.liveCardFooterStack}>
+              <View style={styles.liveCardTapRow}>
+                <View style={styles.liveCardTapLine} />
+                <View style={styles.liveCardTapPrompt}>
+                  <LiveSoundwaveBars />
+                  <Text style={styles.liveCardTapText}>Tap to watch LIVE</Text>
+                </View>
+                <View style={styles.liveCardTapLine} />
+              </View>
+
+              <View style={styles.liveCardBottomLeft}>
+                <View style={styles.liveNowBadge}>
+                  <Text style={styles.liveNowBadgeText}>LIVE now</Text>
+                </View>
+
+                <View style={styles.liveCardNameRow}>
+                  <Text style={styles.liveCardHostName} numberOfLines={1}>
+                    {hostName}
+                  </Text>
+                  {Boolean(stream.host_verified) && (
+                    <Image
+                      source={require('../../../assets/black-badge.png')}
+                      style={styles.verifiedBadge}
+                      contentFit="contain"
+                      tintColor="#FFFFFF"
+                    />
+                  )}
+                </View>
+
+                {showCustomTitle && (
+                  <Text style={styles.liveCardSubtitle} numberOfLines={1}>
+                    {customTitle}
+                  </Text>
+                )}
+              </View>
+            </View>
+          </LinearGradient>
+        </Pressable>
+      );
+    },
+    [viewportHeight, onOpenLiveStream]
+  );
+
   const renderForYouItem = useCallback(
-    ({ item, index }: { item: any; index: number }) =>
-      renderReelCard(item, index, 'for_you'),
-    [renderReelCard]
+    ({ item, index }: { item: ReelsForYouEntry; index: number }) =>
+      item.kind === 'live'
+        ? renderLiveDiscoveryCard(item.stream)
+        : renderReelCard(item.item, index, 'for_you'),
+    [renderReelCard, renderLiveDiscoveryCard]
   );
 
   const renderFollowingItem = useCallback(
@@ -539,6 +738,7 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
           ref={horizontalPagerRef}
           horizontal
           pagingEnabled
+          scrollEnabled={false}
           showsHorizontalScrollIndicator={false}
           bounces={false}
           directionalLockEnabled
@@ -549,7 +749,7 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
         >
           {/* PAGE 0: FOR YOU */}
           <View style={{ width: SCREEN_WIDTH, height: viewportHeight }}>
-            {forYouVideos.length === 0 ? (
+            {forYouFeedItems.length === 0 ? (
               <View style={styles.emptyState}>
                 <Ionicons
                   name="videocam-outline"
@@ -573,14 +773,15 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
               </View>
             ) : (
               <FlatList
-                data={forYouVideos}
-                keyExtractor={(item) => `fy_${String(item.id)}`}
+                data={forYouFeedItems}
+                keyExtractor={(item) => item.id}
                 renderItem={renderForYouItem}
                 pagingEnabled
                 snapToInterval={viewportHeight}
                 snapToAlignment="start"
                 decelerationRate="fast"
                 showsVerticalScrollIndicator={false}
+                scrollEnabled={!isPagerDragging}
                 nestedScrollEnabled
                 getItemLayout={(_data, index) => ({
                   length: viewportHeight,
@@ -598,7 +799,7 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
                 refreshControl={
                   onRefresh ? (
                     <RefreshControl
-                      refreshing={refreshing}
+                      refreshing={refreshing && activeFeedTab === 'for_you'}
                       onRefresh={onRefresh}
                       tintColor="#FFFFFF"
                       colors={['#FFFFFF']}
@@ -640,6 +841,7 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
                 snapToAlignment="start"
                 decelerationRate="fast"
                 showsVerticalScrollIndicator={false}
+                scrollEnabled={!isPagerDragging}
                 nestedScrollEnabled
                 getItemLayout={(_data, index) => ({
                   length: viewportHeight,
@@ -657,7 +859,7 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
                 refreshControl={
                   onRefresh ? (
                     <RefreshControl
-                      refreshing={refreshing}
+                      refreshing={refreshing && activeFeedTab === 'following'}
                       onRefresh={onRefresh}
                       tintColor="#FFFFFF"
                       colors={['#FFFFFF']}
@@ -880,5 +1082,113 @@ const styles = StyleSheet.create({
     fontSize: 13.5,
     fontWeight: '700',
     color: '#FFFFFF',
+  },
+  liveCardCover: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+  },
+  liveCardFallbackBg: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#1E293B',
+  },
+  liveCardGradient: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    justifyContent: 'flex-end',
+    paddingHorizontal: 16,
+    paddingBottom: 20,
+  },
+  liveCardFooterStack: {
+    width: '100%',
+  },
+  liveCardTapRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 22,
+    gap: 12,
+    paddingHorizontal: 8,
+  },
+  liveCardTapLine: {
+    flex: 1,
+    height: StyleSheet.hairlineWidth,
+    backgroundColor: 'rgba(255,255,255,0.28)',
+  },
+  liveCardTapPrompt: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  liveWaveRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    height: 15,
+    gap: 2.5,
+  },
+  liveWaveBar: {
+    width: 2.5,
+    height: 14,
+    borderRadius: 1.5,
+    backgroundColor: '#FFFFFF',
+  },
+  liveCardTapText: {
+    color: '#FFFFFF',
+    fontSize: 15,
+    fontWeight: '700',
+    letterSpacing: -0.1,
+    textShadowColor: 'rgba(0, 0, 0, 0.5)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 3,
+  },
+  liveCardBottomLeft: {
+    alignItems: 'flex-start',
+    paddingRight: 20,
+  },
+  liveNowBadge: {
+    backgroundColor: '#EC265A',
+    paddingHorizontal: 8,
+    paddingVertical: 3.5,
+    borderRadius: 5,
+    marginBottom: 8,
+  },
+  liveNowBadgeText: {
+    color: '#FFFFFF',
+    fontSize: 11.5,
+    fontWeight: '800',
+    letterSpacing: 0.2,
+  },
+  liveCardNameRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  liveCardHostName: {
+    color: '#FFFFFF',
+    fontSize: 16.5,
+    fontWeight: '800',
+    textShadowColor: 'rgba(0, 0, 0, 0.5)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 3,
+  },
+  liveCardSubtitle: {
+    color: 'rgba(255,255,255,0.88)',
+    fontSize: 13.5,
+    fontWeight: '500',
+    marginTop: 3,
+    textShadowColor: 'rgba(0, 0, 0, 0.45)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 2,
   },
 });

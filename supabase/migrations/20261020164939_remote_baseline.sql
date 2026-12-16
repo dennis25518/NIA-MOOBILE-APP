@@ -1,0 +1,3 @@
+-- Remote baseline migration already applied directly on Supabase project
+-- eoifowuzoskxbsjejqek before local CLI migrations began (version 20261020164939).
+-- Intentionally empty so `supabase db push` recognizes remote history.

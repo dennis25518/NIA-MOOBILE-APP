@@ -1,6 +1,11 @@
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
-  Modal,
+  Animated,
+  BackHandler,
+  Dimensions,
+  Easing,
+  Keyboard,
+  PanResponder,
   View,
   Text,
   StyleSheet,
@@ -11,6 +16,8 @@ import {
   Platform,
   Alert,
 } from 'react-native';
+
+const { width: SCREEN_WIDTH } = Dimensions.get('window');
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { StatusBar } from 'expo-status-bar';
@@ -66,6 +73,11 @@ export const EditProfileModal: React.FC<EditProfileModalProps> = ({
   const [isSearchingLocation, setIsSearchingLocation] = useState(false);
   const [showDiscardDialog, setShowDiscardDialog] = useState(false);
 
+  const [isMounted, setIsMounted] = useState(visible);
+  const slideAnim = useRef(new Animated.Value(visible ? 1 : 0)).current;
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
   const isDirty = Boolean(
     currentSeller &&
       (editFullName.trim() !== (currentSeller.full_name || '').trim() ||
@@ -82,12 +94,131 @@ export const EditProfileModal: React.FC<EditProfileModalProps> = ({
       setShowCategoryPicker(false);
       return;
     }
+    if (showDiscardDialog) {
+      setShowDiscardDialog(false);
+      return;
+    }
     if (isDirty) {
       setShowDiscardDialog(true);
     } else {
+      Keyboard.dismiss();
       onClose();
     }
   };
+
+  const handleRequestCloseRef = useRef(handleRequestClose);
+  handleRequestCloseRef.current = handleRequestClose;
+  const showCategoryPickerRef = useRef(showCategoryPicker);
+  showCategoryPickerRef.current = showCategoryPicker;
+  const showDiscardDialogRef = useRef(showDiscardDialog);
+  showDiscardDialogRef.current = showDiscardDialog;
+  const isSavingProfileRef = useRef(isSavingProfile);
+  isSavingProfileRef.current = isSavingProfile;
+  const isDirtyRef = useRef(isDirty);
+  isDirtyRef.current = isDirty;
+
+  useEffect(() => {
+    if (visible) {
+      setIsMounted(true);
+      slideAnim.stopAnimation();
+      slideAnim.setValue(0);
+      Animated.timing(slideAnim, {
+        toValue: 1,
+        duration: 210,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }).start();
+    } else if (isMounted) {
+      Keyboard.dismiss();
+      slideAnim.stopAnimation();
+      Animated.timing(slideAnim, {
+        toValue: 0,
+        duration: 180,
+        easing: Easing.in(Easing.cubic),
+        useNativeDriver: true,
+      }).start(({ finished }) => {
+        if (finished) {
+          setIsMounted(false);
+          setShowCategoryPicker(false);
+          setShowDiscardDialog(false);
+        }
+      });
+    }
+  }, [visible, slideAnim, isMounted]);
+
+  useEffect(() => {
+    if (!visible) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      handleRequestCloseRef.current();
+      return true;
+    });
+    return () => sub.remove();
+  }, [visible]);
+
+  const edgeSwipeResponder = useRef(
+    PanResponder.create({
+      onMoveShouldSetPanResponder: (_, gestureState) =>
+        !showCategoryPickerRef.current &&
+        !showDiscardDialogRef.current &&
+        !isSavingProfileRef.current &&
+        gestureState.x0 <= 28 &&
+        gestureState.dx > 10 &&
+        Math.abs(gestureState.dx) > Math.abs(gestureState.dy) * 1.4,
+      onPanResponderMove: (_, gestureState) => {
+        const progress = Math.max(
+          0,
+          Math.min(1, 1 - gestureState.dx / SCREEN_WIDTH)
+        );
+        slideAnim.setValue(progress);
+      },
+      onPanResponderRelease: (_, gestureState) => {
+        if (gestureState.dx > SCREEN_WIDTH * 0.28 || gestureState.vx > 0.65) {
+          if (isDirtyRef.current) {
+            Animated.timing(slideAnim, {
+              toValue: 1,
+              duration: 160,
+              easing: Easing.out(Easing.cubic),
+              useNativeDriver: true,
+            }).start();
+            setShowDiscardDialog(true);
+            return;
+          }
+          Keyboard.dismiss();
+          try {
+            void triggerHaptic();
+          } catch {}
+          Animated.timing(slideAnim, {
+            toValue: 0,
+            duration: 160,
+            easing: Easing.out(Easing.cubic),
+            useNativeDriver: true,
+          }).start(({ finished }) => {
+            if (finished) {
+              setIsMounted(false);
+              setShowCategoryPicker(false);
+              setShowDiscardDialog(false);
+              onCloseRef.current();
+            }
+          });
+        } else {
+          Animated.timing(slideAnim, {
+            toValue: 1,
+            duration: 160,
+            easing: Easing.out(Easing.cubic),
+            useNativeDriver: true,
+          }).start();
+        }
+      },
+      onPanResponderTerminate: () => {
+        Animated.timing(slideAnim, {
+          toValue: 1,
+          duration: 160,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }).start();
+      },
+    })
+  ).current;
 
   useEffect(() => {
     if (visible && currentSeller) {
@@ -209,15 +340,32 @@ export const EditProfileModal: React.FC<EditProfileModalProps> = ({
     }
   };
 
+  if (!isMounted) return null;
+
   return (
-    <Modal
-      visible={visible}
-      animationType="slide"
-      presentationStyle="fullScreen"
-      onRequestClose={handleRequestClose}
-    >
-      <View style={styles.editProfileContainer}>
-        <StatusBar style={colors.statusBar} />
+    <View style={styles.root}>
+      <Animated.View
+        pointerEvents="none"
+        style={[styles.backdrop, { opacity: slideAnim }]}
+      />
+      <Animated.View
+        {...edgeSwipeResponder.panHandlers}
+        style={[
+          styles.pageContainer,
+          {
+            transform: [
+              {
+                translateX: slideAnim.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: [SCREEN_WIDTH, 0],
+                }),
+              },
+            ],
+          },
+        ]}
+      >
+        <View style={styles.editProfileContainer}>
+          <StatusBar style={colors.statusBar} />
 
         {/* Sticky Header Bar with Safe Notch Inset */}
         <View
@@ -551,12 +699,37 @@ export const EditProfileModal: React.FC<EditProfileModalProps> = ({
             </View>
           </View>
         )}
-      </View>
-    </Modal>
+        </View>
+      </Animated.View>
+    </View>
   );
 };
 
 const createStyles = (colors: ThemeColors) => StyleSheet.create({
+  root: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    zIndex: 275,
+    elevation: 275,
+  },
+  backdrop: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: 'rgba(0, 0, 0, 0.32)',
+  },
+  pageContainer: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+  },
   editProfileContainer: {
     flex: 1,
     backgroundColor: colors.bg,

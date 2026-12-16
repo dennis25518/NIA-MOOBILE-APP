@@ -163,7 +163,10 @@ Deno.serve(async (req: Request) => {
         const targetSellerId = orderRow?.seller_id ? String(orderRow.seller_id) : '';
         const creditedCoins = Number(orderRow?.coins_amount || (rpcResult as any)?.coins_added || 0);
         if (targetSellerId) {
-          const coinsLabel = creditedCoins > 0 ? `+${creditedCoins.toLocaleString()} Nia Coins` : 'Nia Coins';
+          const coinsText =
+            creditedCoins > 0
+              ? `${creditedCoins.toLocaleString()} Nia Coins`
+              : 'Nia Coins';
           await fetch(`${supabaseUrl}/functions/v1/send-push-notification`, {
             method: 'POST',
             headers: {
@@ -174,10 +177,16 @@ Deno.serve(async (req: Request) => {
               recipient_seller_id: targetSellerId,
               allow_self: true,
               type: 'wallet',
-              channel_id: 'wallet',
-              title: 'Wallet Top-Up Confirmed',
-              body: `${coinsLabel} added to your Nia wallet.`,
-              data: { route: 'wallet', reference },
+              channel_id: 'wallet_v2',
+              sound: 'nia_notif.wav',
+              title: 'Nia Coins Added',
+              body: `New ${coinsText} added to your wallet.`,
+              data: {
+                type: 'wallet',
+                route: 'wallet',
+                reference,
+                coinsAmount: creditedCoins > 0 ? creditedCoins : null,
+              },
             }),
           }).catch(() => {});
         }

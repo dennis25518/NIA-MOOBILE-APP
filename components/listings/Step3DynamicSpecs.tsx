@@ -40,6 +40,7 @@ import { PostFlowPickerModal } from './PostFlowPickerModal';
 import { MusicTrack } from '../../lib/media/musicService';
 import { CenteredConfirmDialog } from '../common/CenteredConfirmDialog';
 import { useTheme, ThemeColors } from '../../lib/core/themeContext';
+import { notifyFollowersNewPost } from '../../lib/notifications/pushService';
 
 const { width: SCREEN_WIDTH, height: SCREEN_HEIGHT } = Dimensions.get('window');
 
@@ -495,6 +496,19 @@ export const Step3DynamicSpecs: React.FC<Step3DynamicSpecsProps> = ({
 
         triggerHaptic(Haptics.ImpactFeedbackStyle.Heavy);
         snapOnPostCreated(newListing);
+
+        if (newListing?.id && snapSeller?.id) {
+          void notifyFollowersNewPost({
+            seller: snapSeller,
+            listingId: String(newListing.id),
+            listingTitle: String(newListing.title || snapTitle.trim() || 'New listing'),
+            listingImage: newListing.thumbnail_url || uploadedImageUrls[0] || null,
+            priceTzs:
+              typeof newListing.price_tzs === 'number'
+                ? newListing.price_tzs
+                : cleanPrice,
+          });
+        }
       },
     });
 

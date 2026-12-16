@@ -20,7 +20,12 @@
         "UIStatusBarStyle": "UIStatusBarStyleLightContent",
         "UIViewControllerBasedStatusBarAppearance": false,
         "NSLocationWhenInUseUsageDescription": "NIA needs your location to find local sellers and provide accurate delivery options.",
-        "NSContactsUsageDescription": "NIA uses your contacts to help you find friends and sellers you already know on NIA."
+        "NSContactsUsageDescription": "NIA uses your contacts to help you find friends and sellers you already know on NIA.",
+        "NSMicrophoneUsageDescription": "NIA uses your microphone for free in-app voice calls with buyers and sellers.",
+        "NSCameraUsageDescription": "NIA needs camera access so you can go live, post listings, and share stories.",
+        "UIBackgroundModes": [
+          "audio"
+        ]
       }
     },
     "android": {
@@ -32,6 +37,7 @@
         "READ_CONTACTS",
         "android.permission.POST_NOTIFICATIONS",
         "android.permission.RECORD_AUDIO",
+        "android.permission.CAMERA",
         "android.permission.MODIFY_AUDIO_SETTINGS",
         "android.permission.FOREGROUND_SERVICE",
         "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
@@ -80,9 +86,15 @@
         "expo-notifications",
         {
           "icon": "./assets/icons/android-foreground.png",
-          "color": "#0F172A"
+          "color": "#0F172A",
+          "sounds": [
+            "./assets/sounds/incoming_ring.wav",
+            "./assets/sounds/nia_notif.wav"
+          ]
         }
-      ]
+      ],
+      "@livekit/react-native-expo-plugin",
+      "@config-plugins/react-native-webrtc"
     ],
     "experiments": {
       "typedRoutes": true,

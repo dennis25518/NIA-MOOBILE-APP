@@ -22,6 +22,7 @@ import {
 } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { SafeAreaView, useSafeAreaInsets } from 'react-native-safe-area-context';
+import PagerView from 'react-native-pager-view';
 import { StatusBar } from 'expo-status-bar';
 import { Image } from 'expo-image';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
@@ -48,6 +49,9 @@ import {
   followSeller,
   unfollowSeller,
   bulkFollowSellers,
+  prefetchMutualFollowersForSellers,
+  prefetchSellerPostsCounts,
+  clearMutualFollowersCacheForViewer,
 } from '../../lib/auth/followService';
 import {
   BlockedRelationState,
@@ -79,6 +83,12 @@ import {
   FollowerPeriodStats,
 } from '../../lib/commerce/analyticsService';
 import {
+  hydrateBuyerOrders,
+  normalizeOrderStatus,
+  setLocalBuyerOrderStatus,
+  updateSellerOrderStatus,
+} from '../../lib/commerce/orderStatusStore';
+import {
   autoRefreshContactsIfNeeded,
   syncContactsOnNia,
   disableContactSync,
@@ -94,14 +104,19 @@ import { ContactSyncModal, ContactSyncModalStage } from '../profile/ContactSyncM
 import { PermissionsSetupModal, PERMISSIONS_PROMPTED_KEY } from '../profile/PermissionsSetupModal';
 import { EditListingModal, EditListingPayload } from '../listings/EditListingModal';
 import { EditProfileModal } from '../profile/EditProfileModal';
+import { AccountSwitcherSheet } from '../profile/AccountSwitcherSheet';
+import { AddAccountChoiceSheet } from '../profile/AddAccountChoiceSheet';
+import { AccountSwitchResult, SavedAccountEntry } from '../../lib/auth/accountVault';
 import { SearchExploreModal } from '../feed/SearchExploreModal';
 import { ListingDetailModal } from '../listings/ListingDetailModal';
 import { PublicProfileModal } from '../profile/PublicProfileModal';
+import { UserConnectionsPage } from '../profile/UserConnectionsPage';
 import { StoryItem } from '../feed/StoryViewerModal';
 import { UploadProgressBar } from '../common/UploadProgressBar';
 import { CenteredSuccessHud } from '../common/CenteredSuccessHud';
 import { CreateFlowSheet } from '../common/CreateFlowSheet';
 import { NotificationSummaryPopup } from '../common/NotificationSummaryPopup';
+import { SlidePageOverlay } from '../common/SlidePageOverlay';
 import { hydrateMediaRatioCache } from '../../lib/media/mediaRatioCache';
 import { HomeFeedTab } from './tabs/HomeFeedTab';
 import { ReelsTab } from './tabs/ReelsTab';
@@ -110,10 +125,30 @@ import { WalletTab } from './tabs/WalletTab';
 import { AnalyticsTab } from './tabs/AnalyticsTab';
 import { NotificationsTab } from './tabs/NotificationsTab';
 import { ProfileTab } from './tabs/ProfileTab';
+import { OrderDetailScreen, OrderDetailData } from '../orders/OrderDetailScreen';
+import { ReviewDetailScreen, ReviewDetailData } from '../orders/ReviewDetailScreen';
+import { CallOptionsSheet } from '../calls/CallOptionsSheet';
+import { useVoiceCall } from '../../lib/calls/voiceCallContext';
+import {
+  LiveBroadcasterScreen,
+  LiveEndedSummaryPayload,
+} from '../live/LiveBroadcasterScreen';
+import { LiveViewerScreen } from '../live/LiveViewerScreen';
+import { LiveAnalysisScreen } from '../live/LiveAnalysisScreen';
+import {
+  fetchActiveLiveStreams,
+  fetchLiveStreamById,
+  LiveStreamRecord,
+  subscribeToActiveLiveStreams,
+  subscribeToNewLiveStreams,
+} from '../../lib/live/liveStreamService';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 const DETAIL_IMAGE_HEIGHT = Math.round(SCREEN_WIDTH * 1.08);
 const triggerHaptic = (style = Haptics.ImpactFeedbackStyle.Light) => Haptics.impactAsync(style);
+
+const SWIPEABLE_TABS = ['home', 'reels', 'notifications', 'profile'] as const;
+const handledNotificationIds = new Set<string>();
 
 export const isListingBoostActive = (listing: any): boolean => {
   if (!listing || !listing.is_boosted) return false;
@@ -135,6 +170,18 @@ export type SocialFeedTab = 'for_you' | 'following';
 interface SellerDashboardProps {
   seller: any;
   onSignOut: () => void;
+  savedAccounts?: SavedAccountEntry[];
+  onSwitchAccount?: (
+    userId: string,
+    pendingPayload?: NotificationTapPayload
+  ) => Promise<AccountSwitchResult>;
+  onStartAddAccount?: (options?: {
+    intent?: 'existing' | 'create';
+    prefillPhone?: string | null;
+  }) => void;
+  initialNotificationPayload?: NotificationTapPayload | null;
+  onConsumeInitialNotification?: () => void;
+  onProfileUpdatedInVault?: (updatedSeller: any) => void;
 }
 
 const CATEGORIES = [
@@ -290,10 +337,18 @@ export const SUPPORTED_WALLET_CURRENCIES: Array<{
 export const SellerDashboard: React.FC<SellerDashboardProps> = ({
   seller: initialSeller,
   onSignOut,
+  savedAccounts = [],
+  onSwitchAccount,
+  onStartAddAccount,
+  initialNotificationPayload = null,
+  onConsumeInitialNotification,
+  onProfileUpdatedInVault,
 }) => {
   const insets = useSafeAreaInsets();
   const [currentSeller, setCurrentSeller] = useState<any>(initialSeller);
   const [activeTab, setActiveTab] = useState<SellerDashboardTab>('home');
+  const [showAccountSwitcher, setShowAccountSwitcher] = useState(false);
+  const [showAddAccountChoice, setShowAddAccountChoice] = useState(false);
 
   useEffect(() => {
     hydrateMediaRatioCache();
@@ -318,12 +373,14 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
 
   // Track Home Feed vertical scroll offset for Instagram-style smart Home tap
   const homeScrollOffsetRef = useRef<number>(0);
-  const handleScroll = (event: any) => {
+  const lastHomeTapAtRef = useRef<number>(0);
+  const handleHomeScroll = (event: any) => {
     const y = event?.nativeEvent?.contentOffset?.y;
     if (typeof y === 'number') {
       homeScrollOffsetRef.current = y;
     }
   };
+  const handleScroll = (_event: any) => {};
 
   const handleSelectFeedTab = (tab: SocialFeedTab) => {
     triggerHaptic();
@@ -343,7 +400,12 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
   const [inAppNotifications, setInAppNotifications] = useState<InAppNotificationRow[]>([]);
   const [listingEvents, setListingEvents] = useState<any[]>([]);
   const [loading, setLoading] = useState(true);
-  const [refreshing, setRefreshing] = useState(false);
+  const [refreshingTab, setRefreshingTab] = useState<
+    'home' | 'reels' | 'notifications' | 'profile' | 'analytics' | null
+  >(null);
+  const [isProgrammaticHomeRefresh, setIsProgrammaticHomeRefresh] = useState(false);
+  const refreshTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const isPagerDraggingRef = useRef(false);
 
   const listingsRef = useRef<any[]>([]);
   const allSellersRef = useRef<any[]>([]);
@@ -358,20 +420,155 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
     onSignOut();
   }, [currentSeller?.id, onSignOut]);
 
+  const { activeCall, startInAppCall, openIncomingCallById } = useVoiceCall();
+
   const handleNotificationRoute = useCallback(
     async (rawData: NotificationTapPayload | Record<string, any> | undefined) => {
       if (!rawData || typeof rawData !== 'object') return;
+      const targetRecipientId = rawData.recipientSellerId
+        ? String(rawData.recipientSellerId).trim()
+        : '';
+      if (
+        targetRecipientId &&
+        currentSeller?.id &&
+        targetRecipientId !== String(currentSeller.id) &&
+        savedAccounts.some((a) => a.userId === targetRecipientId) &&
+        onSwitchAccount
+      ) {
+        await onSwitchAccount(targetRecipientId, rawData as NotificationTapPayload);
+        return;
+      }
+
       const route = String(rawData.route || '');
       const type = String(rawData.type || '');
+      const callId = rawData.callId ? String(rawData.callId) : '';
       const listingId = rawData.listingId ? String(rawData.listingId) : '';
       const sellerId = rawData.sellerId ? String(rawData.sellerId) : '';
+
+      if (type === 'call' && callId) {
+        const result = await openIncomingCallById(callId);
+        if (result === 'opened') return;
+        setActiveTab('notifications');
+        return;
+      }
+
+      if ((type === 'live' || route === 'live') && rawData.liveStreamId) {
+        const stream = await fetchLiveStreamById(String(rawData.liveStreamId));
+        if (stream && stream.status === 'live') {
+          setActiveLiveViewerStream(stream);
+          return;
+        }
+        Alert.alert('Live Ended', 'This live stream has already ended.');
+        return;
+      }
+
+      const orderStatusRaw = rawData.orderStatus
+        ? String(rawData.orderStatus).toLowerCase()
+        : '';
+      if (
+        route === 'order' ||
+        (type === 'order' &&
+          (orderStatusRaw === 'confirmed' ||
+            orderStatusRaw === 'completed' ||
+            orderStatusRaw === 'declined'))
+      ) {
+        let resolvedListing = listingId
+          ? listingsRef.current.find((l) => String(l.id) === listingId) || null
+          : null;
+        if (!resolvedListing && listingId) {
+          try {
+            const { data } = await supabase
+              .from('listings')
+              .select(
+                '*, sellers:seller_id (id, full_name, avatar_url, location, is_verified, phone, whatsapp_phone, rating_score, followers_count, following_count, bio, category)'
+              )
+              .eq('id', listingId)
+              .maybeSingle();
+            if (data) resolvedListing = data;
+          } catch {}
+        }
+
+        let resolvedSeller = sellerId
+          ? allSellersRef.current.find((s) => String(s.id) === sellerId) ||
+            resolvedListing?.sellers ||
+            null
+          : resolvedListing?.sellers || null;
+        if (!resolvedSeller && sellerId) {
+          try {
+            const { data } = await supabase
+              .from('sellers')
+              .select('*')
+              .eq('id', sellerId)
+              .maybeSingle();
+            if (data) resolvedSeller = data;
+          } catch {}
+        }
+
+        const totalPriceNum =
+          typeof rawData.priceTzs === 'number' && rawData.priceTzs > 0
+            ? rawData.priceTzs
+            : resolvedListing?.price_tzs
+              ? Number(resolvedListing.price_tzs)
+              : null;
+        const itemTitle =
+          rawData.listingTitle || resolvedListing?.title || 'Ordered Item';
+        const productImage =
+          rawData.listingImage ||
+          resolvedListing?.thumbnail_url ||
+          (Array.isArray(resolvedListing?.images) ? resolvedListing.images[0] : null) ||
+          resolvedListing?.image_url ||
+          null;
+        const statusVal = normalizeOrderStatus(orderStatusRaw || 'confirmed');
+
+        setActiveOrderDetail({
+          id: rawData.orderId
+            ? String(rawData.orderId)
+            : `buyer-order-${listingId || Date.now()}`,
+          leadId: rawData.orderId ? String(rawData.orderId) : null,
+          viewerRole: 'buyer',
+          autoOpenRating: statusVal === 'completed',
+          orderStatus: statusVal,
+          isDirectOrder: true,
+          itemTitle,
+          priceLabel: totalPriceNum ? `${totalPriceNum.toLocaleString()} TZS` : '',
+          unitPriceNum: totalPriceNum,
+          totalPriceNum,
+          quantity: 1,
+          fulfillment: null,
+          productImage,
+          listingId: listingId || null,
+          matchedListing: resolvedListing || null,
+          buyerId: null,
+          buyerName: '',
+          buyerAvatar: null,
+          buyerPhone: null,
+          sellerId:
+            sellerId || (resolvedSeller?.id ? String(resolvedSeller.id) : null),
+          sellerName: rawData.actorName || resolvedSeller?.full_name || 'Seller',
+          sellerAvatar: rawData.actorAvatar || resolvedSeller?.avatar_url || null,
+          sellerPhone:
+            resolvedSeller?.phone || resolvedSeller?.whatsapp_phone || null,
+          sellerVerified: Boolean(resolvedSeller?.is_verified),
+          sellerLocation: resolvedSeller?.location || null,
+          sellerObj: resolvedSeller || null,
+          location: resolvedListing?.location || resolvedSeller?.location || null,
+          quickTags: [],
+          buyerNote: null,
+          timeLabel: 'Just now',
+        });
+        return;
+      }
 
       if (route === 'wallet' || type === 'wallet') {
         setActiveTab('coins');
         return;
       }
 
-      if ((route === 'listing' || (listingId && route !== 'notifications')) && listingId) {
+      if (
+        (route === 'listing' ||
+          (listingId && route !== 'notifications' && route !== 'profile')) &&
+        listingId
+      ) {
         const match = listingsRef.current.find((l) => String(l.id) === listingId);
         if (match) {
           setActiveDetailListing(match);
@@ -392,7 +589,7 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
         } catch {}
       }
 
-      if ((route === 'profile' || type === 'follower') && sellerId) {
+      if ((route === 'profile' || type === 'follower' || type === 'review') && sellerId) {
         if (sellerId === currentSeller?.id) {
           setActiveTab('profile');
           return;
@@ -417,8 +614,17 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
 
       setActiveTab('notifications');
     },
-    [currentSeller?.id]
+    [currentSeller?.id, openIncomingCallById, savedAccounts, onSwitchAccount]
   );
+
+  useEffect(() => {
+    if (!initialNotificationPayload) return;
+    onConsumeInitialNotification?.();
+    const timer = setTimeout(() => {
+      void handleNotificationRoute(initialNotificationPayload);
+    }, 150);
+    return () => clearTimeout(timer);
+  }, [initialNotificationPayload, onConsumeInitialNotification, handleNotificationRoute]);
 
   // Register Expo Push token when seller logs in
   useEffect(() => {
@@ -442,8 +648,34 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
     let responseSub: { remove: () => void } | null = null;
     let receivedSub: { remove: () => void } | null = null;
     try {
-      receivedSub = Notifications.addNotificationReceivedListener(() => {
-        if (currentSeller?.id) {
+      receivedSub = Notifications.addNotificationReceivedListener((notification) => {
+        const pushData = notification?.request?.content?.data as
+          | NotificationTapPayload
+          | undefined;
+        if (pushData?.type === 'call' && pushData?.callId) {
+          const targetRecipientId = pushData.recipientSellerId
+            ? String(pushData.recipientSellerId).trim()
+            : '';
+          if (
+            targetRecipientId &&
+            currentSeller?.id &&
+            targetRecipientId !== String(currentSeller.id) &&
+            savedAccounts.some((a) => a.userId === targetRecipientId) &&
+            onSwitchAccount
+          ) {
+            void onSwitchAccount(targetRecipientId, pushData);
+            return;
+          }
+          void openIncomingCallById(String(pushData.callId));
+        }
+
+        const pushRecipientId = pushData?.recipientSellerId
+          ? String(pushData.recipientSellerId).trim()
+          : '';
+        if (
+          currentSeller?.id &&
+          (!pushRecipientId || pushRecipientId === String(currentSeller.id))
+        ) {
           void fetchInAppNotifications(String(currentSeller.id)).then((rows) => {
             if (rows.length > 0) {
               setInAppNotifications(rows);
@@ -462,6 +694,11 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
       });
 
       responseSub = Notifications.addNotificationResponseReceivedListener((response) => {
+        const notifId = response?.notification?.request?.identifier;
+        if (notifId) {
+          if (handledNotificationIds.has(notifId)) return;
+          handledNotificationIds.add(notifId);
+        }
         const data = response?.notification?.request?.content?.data as
           | NotificationTapPayload
           | undefined;
@@ -470,6 +707,11 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
 
       Notifications.getLastNotificationResponseAsync()
         .then((response) => {
+          const notifId = response?.notification?.request?.identifier;
+          if (notifId) {
+            if (handledNotificationIds.has(notifId)) return;
+            handledNotificationIds.add(notifId);
+          }
           const data = response?.notification?.request?.content?.data as
             | NotificationTapPayload
             | undefined;
@@ -486,7 +728,7 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
         responseSub?.remove();
       } catch {}
     };
-  }, [handleNotificationRoute, currentSeller?.id]);
+  }, [handleNotificationRoute, currentSeller?.id, openIncomingCallById, savedAccounts, onSwitchAccount]);
 
   useEffect(() => {
     const sid = currentSeller?.id;
@@ -531,6 +773,51 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
     return communityStoryGroups.filter((g) => !excludedSellerSet.has(String(g.sellerId)));
   }, [communityStoryGroups, excludedSellerSet]);
 
+  const lastProfilePrefetchSigRef = useRef('');
+  useEffect(() => {
+    const idSet = new Set<string>();
+    for (const s of visibleAllSellers.slice(0, 50)) {
+      if (s?.id && String(s.id) !== String(currentSeller?.id || '')) {
+        idSet.add(String(s.id));
+      }
+    }
+    for (const item of visibleListings.slice(0, 40)) {
+      const sid = String(item?.seller_id || item?.sellers?.id || '');
+      if (sid && sid !== String(currentSeller?.id || '') && !excludedSellerSet.has(sid)) {
+        idSet.add(sid);
+      }
+    }
+    for (const g of visibleCommunityStoryGroups.slice(0, 20)) {
+      if (g?.sellerId && String(g.sellerId) !== String(currentSeller?.id || '')) {
+        idSet.add(String(g.sellerId));
+      }
+    }
+    const targetIds = Array.from(idSet).slice(0, 60);
+    if (targetIds.length === 0) return;
+
+    const sig = `${currentSeller?.id || ''}|${followedSellerIds.join(',')}|${blockedRelation.excludedIds.join(',')}|${targetIds.join(',')}`;
+    if (lastProfilePrefetchSigRef.current === sig) return;
+    lastProfilePrefetchSigRef.current = sig;
+
+    void prefetchSellerPostsCounts(targetIds);
+    if (currentSeller?.id) {
+      void prefetchMutualFollowersForSellers(
+        String(currentSeller.id),
+        targetIds,
+        followedSellerIds,
+        blockedRelation.excludedIds
+      );
+    }
+  }, [
+    currentSeller?.id,
+    visibleAllSellers,
+    visibleListings,
+    visibleCommunityStoryGroups,
+    followedSellerIds,
+    blockedRelation.excludedIds,
+    excludedSellerSet,
+  ]);
+
   const visibleInAppNotifications = useMemo(() => {
     if (excludedSellerSet.size === 0) return inAppNotifications;
     return inAppNotifications.filter(
@@ -556,6 +843,110 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
   }, [visibleInAppNotifications]);
 
   const [showNotifSummaryPopup, setShowNotifSummaryPopup] = useState(false);
+  const [activeOrderDetail, setActiveOrderDetail] = useState<OrderDetailData | null>(null);
+  const [activeReviewDetail, setActiveReviewDetail] = useState<ReviewDetailData | null>(null);
+  const [activeCallBackOrder, setActiveCallBackOrder] = useState<OrderDetailData | null>(null);
+  const [updatingOrderStatusId, setUpdatingOrderStatusId] = useState<string | null>(null);
+  const [isPagerDragging, setIsPagerDragging] = useState(false);
+
+  useEffect(() => {
+    if (currentSeller?.id) {
+      void hydrateBuyerOrders(String(currentSeller.id));
+    }
+  }, [currentSeller?.id]);
+
+  const handleUpdateOrderStatus = useCallback(
+    async (order: OrderDetailData, nextStatus: 'confirmed' | 'completed' | 'declined') => {
+      const leadId = order.leadId ? String(order.leadId) : '';
+      if (!leadId || updatingOrderStatusId === leadId) return;
+
+      setUpdatingOrderStatusId(leadId);
+      try {
+        const res = await updateSellerOrderStatus(leadId, nextStatus);
+        if (!res.ok) {
+          Alert.alert(
+            'Update Failed',
+            res.error || 'Could not update order status. Please try again.'
+          );
+          return;
+        }
+
+        const nowIso = new Date().toISOString();
+        setLeads((prev) =>
+          prev.map((l) =>
+            String(l.id) === leadId
+              ? { ...l, order_status: nextStatus, updated_at: nowIso }
+              : l
+          )
+        );
+        setActiveOrderDetail((prev) =>
+          prev && (prev.leadId === leadId || prev.id === leadId)
+            ? { ...prev, orderStatus: nextStatus }
+            : prev
+        );
+
+        try {
+          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        } catch {}
+
+        if (
+          order.buyerId &&
+          (!currentSeller?.id || String(order.buyerId) !== String(currentSeller.id))
+        ) {
+          const sellerName = sanitizeDisplayName(currentSeller?.full_name, 'The seller');
+          const itemTitle = order.itemTitle || 'your order';
+          const priceSuffix = order.priceLabel ? ` (${order.priceLabel})` : '';
+
+          let title = 'Order Update';
+          let body = `${sellerName} updated your order for "${itemTitle}".`;
+          const route: 'order' = 'order';
+
+          if (nextStatus === 'confirmed') {
+            title = 'Order Confirmed!';
+            body = `${sellerName} confirmed your order for "${itemTitle}"${priceSuffix}.`;
+          } else if (nextStatus === 'completed') {
+            title = 'Order Completed!';
+            body = `Your order for "${itemTitle}" is complete — tap to rate ${sellerName}.`;
+          } else if (nextStatus === 'declined') {
+            title = 'Order Unavailable';
+            body = `${sellerName} couldn't fulfill your order for "${itemTitle}" right now.`;
+          }
+
+          void sendPushNotification({
+            recipientSellerId: String(order.buyerId),
+            actorSellerId: currentSeller?.id ? String(currentSeller.id) : null,
+            type: 'order',
+            channelId: 'orders',
+            sound: 'nia_notif.wav',
+            title,
+            body,
+            data: {
+              route,
+              orderId: leadId,
+              orderStatus: nextStatus,
+              listingId: order.listingId || undefined,
+              listingTitle: itemTitle,
+              listingImage: order.productImage || null,
+              sellerId: currentSeller?.id ? String(currentSeller.id) : undefined,
+              actorName: sellerName,
+              actorAvatar: currentSeller?.avatar_url || null,
+              priceTzs: order.totalPriceNum ?? null,
+            },
+          });
+        }
+      } finally {
+        setUpdatingOrderStatusId((prev) => (prev === leadId ? null : prev));
+      }
+    },
+    [
+      updatingOrderStatusId,
+      currentSeller?.id,
+      currentSeller?.full_name,
+      currentSeller?.avatar_url,
+    ]
+  );
+  const mainPagerRef = useRef<PagerView | null>(null);
+  const lastSyncedPagerIndexRef = useRef(0);
   const hasShownLaunchNotifPopupRef = useRef(false);
   const notifPopupTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const activeTabRef = useRef(activeTab);
@@ -580,6 +971,10 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
       if (notifPopupTimerRef.current) {
         clearTimeout(notifPopupTimerRef.current);
         notifPopupTimerRef.current = null;
+      }
+      if (refreshTimeoutRef.current) {
+        clearTimeout(refreshTimeoutRef.current);
+        refreshTimeoutRef.current = null;
       }
     };
   }, []);
@@ -786,9 +1181,100 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
   // Notifications Filter
   const [notifFilter, setNotifFilter] = useState<'all' | 'leads' | 'boosts' | 'updates'>('all');
 
-  // Post Listing Flow Modal
+  // Post Listing Flow Modal & Live Streaming State
   const [showCreateSheet, setShowCreateSheet] = useState(false);
   const [showPostModal, setShowPostModal] = useState(false);
+  const [showLiveBroadcaster, setShowLiveBroadcaster] = useState(false);
+  const [liveAnalysisSummary, setLiveAnalysisSummary] =
+    useState<LiveEndedSummaryPayload | null>(null);
+  const [activeLiveViewerStream, setActiveLiveViewerStream] =
+    useState<LiveStreamRecord | null>(null);
+  const [activeLiveStreams, setActiveLiveStreams] = useState<LiveStreamRecord[]>([]);
+  const [ephemeralLiveBanner, setEphemeralLiveBanner] = useState<LiveStreamRecord | null>(null);
+  const ephemeralLiveBannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const seenLiveBannerIdsRef = useRef<Set<string>>(new Set());
+  const [ephemeralPostBanner, setEphemeralPostBanner] = useState<{
+    listingId: string;
+    title: string;
+    image: string | null;
+    priceTzs: number | null;
+    sellerName: string;
+    sellerAvatar: string | null;
+  } | null>(null);
+  const ephemeralPostBannerTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const seenPostBannerIdsRef = useRef<Set<string>>(new Set());
+  const [reviewSuccessSellerName, setReviewSuccessSellerName] = useState<string | null>(null);
+  const followedSellerIdsRef = useRef<string[]>([]);
+  const showLiveBroadcasterRef = useRef(false);
+  const activeLiveViewerStreamRef = useRef<LiveStreamRecord | null>(null);
+  const currentSellerIdRef = useRef<string | null>(null);
+
+  followedSellerIdsRef.current = followedSellerIds;
+  showLiveBroadcasterRef.current = showLiveBroadcaster;
+  activeLiveViewerStreamRef.current = activeLiveViewerStream;
+  currentSellerIdRef.current = currentSeller?.id ? String(currentSeller.id) : null;
+
+  const dismissEphemeralLiveBanner = useCallback(() => {
+    if (ephemeralLiveBannerTimerRef.current) {
+      clearTimeout(ephemeralLiveBannerTimerRef.current);
+      ephemeralLiveBannerTimerRef.current = null;
+    }
+    setEphemeralLiveBanner(null);
+  }, []);
+
+  const dismissEphemeralPostBanner = useCallback(() => {
+    if (ephemeralPostBannerTimerRef.current) {
+      clearTimeout(ephemeralPostBannerTimerRef.current);
+      ephemeralPostBannerTimerRef.current = null;
+    }
+    setEphemeralPostBanner(null);
+  }, []);
+
+  useEffect(() => {
+    let active = true;
+    void fetchActiveLiveStreams().then((streams) => {
+      if (active) setActiveLiveStreams(streams);
+    });
+    const unsubList = subscribeToActiveLiveStreams(() => {
+      void fetchActiveLiveStreams().then((streams) => {
+        if (!active) return;
+        setActiveLiveStreams(streams);
+        setEphemeralLiveBanner((prev) =>
+          prev && !streams.some((s) => s.id === prev.id) ? null : prev
+        );
+      });
+    });
+    const unsubNew = subscribeToNewLiveStreams((stream) => {
+      if (!active || !stream?.id) return;
+      const hostId = String(stream.host_seller_id || '');
+      if (!hostId || (currentSellerIdRef.current && hostId === currentSellerIdRef.current)) {
+        return;
+      }
+      if (excludedSellerSetRef.current.has(hostId)) return;
+      if (!followedSellerIdsRef.current.includes(hostId)) return;
+      if (showLiveBroadcasterRef.current || activeLiveViewerStreamRef.current) return;
+      if (seenLiveBannerIdsRef.current.has(stream.id)) return;
+
+      seenLiveBannerIdsRef.current.add(stream.id);
+      if (ephemeralLiveBannerTimerRef.current) {
+        clearTimeout(ephemeralLiveBannerTimerRef.current);
+      }
+      setEphemeralLiveBanner(stream);
+      ephemeralLiveBannerTimerRef.current = setTimeout(() => {
+        ephemeralLiveBannerTimerRef.current = null;
+        setEphemeralLiveBanner(null);
+      }, 5500);
+    });
+    return () => {
+      active = false;
+      unsubList();
+      unsubNew();
+      if (ephemeralLiveBannerTimerRef.current) {
+        clearTimeout(ephemeralLiveBannerTimerRef.current);
+        ephemeralLiveBannerTimerRef.current = null;
+      }
+    };
+  }, [currentSeller?.id]);
   const [postTitle, setPostTitle] = useState('');
   const [postPrice, setPostPrice] = useState('');
   const [postCategory, setPostCategory] = useState(CATEGORIES[0]);
@@ -862,6 +1348,14 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
   const [profileHistoryStack, setProfileHistoryStack] = useState<Array<{ seller: any | null; returnToTab?: 'followers' | 'following' }>>([]);
   const [restorePublicConnectionsTab, setRestorePublicConnectionsTab] = useState<'followers' | 'following' | null>(null);
   const [restoreMyProfileConnectionsTab, setRestoreMyProfileConnectionsTab] = useState<'followers' | 'following' | null>(null);
+  const [myConnectionsTab, setMyConnectionsTab] = useState<'followers' | 'following' | null>(null);
+
+  useEffect(() => {
+    if (restoreMyProfileConnectionsTab) {
+      setMyConnectionsTab(restoreMyProfileConnectionsTab);
+      setRestoreMyProfileConnectionsTab(null);
+    }
+  }, [restoreMyProfileConnectionsTab]);
 
   const handleOpenSellerWithHistory = (targetSeller: any, fromSeller: any | null, fromTab?: 'followers' | 'following') => {
     setProfileHistoryStack((prev) => [...prev, { seller: fromSeller, returnToTab: fromTab }]);
@@ -1298,6 +1792,10 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
           setIsLoadingStories(false);
         });
 
+      fetchActiveLiveStreams()
+        .then((streams) => setActiveLiveStreams(streams))
+        .catch(() => {});
+
       // 1. Refresh seller record + live following graph + full real sellers directory + live wallet + block graph
       if (sellerId) {
         const [refreshedRes, followingIds, directory, walletData, blockState] = await Promise.all([
@@ -1434,7 +1932,6 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
       console.warn('[dashboard] Fetch error:', err);
     } finally {
       setLoading(false);
-      setRefreshing(false);
     }
   };
 
@@ -1449,15 +1946,105 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
         if (payload?.new?.seller_id === currentSeller?.id || payload?.old?.seller_id === currentSeller?.id) {
           fetchDashboardData();
         }
+        // Ephemeral in-app banner when a followed seller creates a new active post (never written to Notifications tab)
+        if (payload?.eventType === 'INSERT' && payload?.new?.id) {
+          const row = payload.new;
+          const postId = String(row.id);
+          const sellerId = row.seller_id ? String(row.seller_id) : '';
+          if (
+            row.status === 'active' &&
+            sellerId &&
+            (!currentSellerIdRef.current || sellerId !== currentSellerIdRef.current) &&
+            !excludedSellerSetRef.current.has(sellerId) &&
+            followedSellerIdsRef.current.includes(sellerId) &&
+            !showLiveBroadcasterRef.current &&
+            !activeLiveViewerStreamRef.current &&
+            !seenPostBannerIdsRef.current.has(postId)
+          ) {
+            seenPostBannerIdsRef.current.add(postId);
+            const matchedSeller = allSellersRef.current.find(
+              (s) => String(s.id) === sellerId
+            );
+            const postImage =
+              row.thumbnail_url ||
+              (Array.isArray(row.images) ? row.images[0] : null) ||
+              row.image_url ||
+              null;
+            if (ephemeralPostBannerTimerRef.current) {
+              clearTimeout(ephemeralPostBannerTimerRef.current);
+            }
+            setEphemeralPostBanner({
+              listingId: postId,
+              title: String(row.title || 'New item'),
+              image: postImage,
+              priceTzs: typeof row.price_tzs === 'number' ? row.price_tzs : null,
+              sellerName: sanitizeDisplayName(
+                matchedSeller?.full_name,
+                'A seller you follow'
+              ),
+              sellerAvatar: matchedSeller?.avatar_url || null,
+            });
+            ephemeralPostBannerTimerRef.current = setTimeout(() => {
+              ephemeralPostBannerTimerRef.current = null;
+              setEphemeralPostBanner(null);
+            }, 5500);
+          }
+        }
       })
       .on('postgres_changes', { event: '*', schema: 'public', table: 'sellers' }, (payload: any) => {
         if (payload?.new?.id === currentSeller?.id) {
           fetchDashboardData();
         }
       })
-      .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'buyer_leads' }, (payload: any) => {
-        if (!currentSeller?.id || payload?.new?.seller_id === currentSeller?.id) {
-          fetchDashboardData();
+      .on('postgres_changes', { event: '*', schema: 'public', table: 'buyer_leads' }, (payload: any) => {
+        const row = payload?.new;
+        if (!row) return;
+
+        if (payload?.eventType === 'INSERT') {
+          if (row.seller_id && currentSeller?.id && String(row.seller_id) === String(currentSeller.id)) {
+            setLeads((prev) => {
+              if (prev.some((l) => String(l.id) === String(row.id))) return prev;
+              return [row, ...prev];
+            });
+            fetchDashboardData();
+          }
+          if (
+            row.buyer_id &&
+            currentSeller?.id &&
+            String(row.buyer_id) === String(currentSeller.id) &&
+            row.matched_listing_id
+          ) {
+            setLocalBuyerOrderStatus(
+              String(currentSeller.id),
+              String(row.matched_listing_id),
+              normalizeOrderStatus(row.order_status),
+              row.id ? String(row.id) : undefined
+            );
+          }
+        } else if (payload?.eventType === 'UPDATE') {
+          if (row.seller_id && currentSeller?.id && String(row.seller_id) === String(currentSeller.id)) {
+            setLeads((prev) =>
+              prev.map((l) => (String(l.id) === String(row.id) ? { ...l, ...row } : l))
+            );
+            setActiveOrderDetail((prev) =>
+              prev && (prev.leadId === String(row.id) || prev.id === String(row.id))
+                ? { ...prev, orderStatus: normalizeOrderStatus(row.order_status) }
+                : prev
+            );
+          }
+          if (
+            row.buyer_id &&
+            currentSeller?.id &&
+            String(row.buyer_id) === String(currentSeller.id) &&
+            row.matched_listing_id
+          ) {
+            setLocalBuyerOrderStatus(
+              String(currentSeller.id),
+              String(row.matched_listing_id),
+              normalizeOrderStatus(row.order_status),
+              row.id ? String(row.id) : undefined
+            );
+          }
         }
       })
       .on('postgres_changes', { event: 'INSERT', schema: 'public', table: 'notifications' }, (payload: any) => {
@@ -1537,10 +2124,125 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
     };
   }, []);
 
-  const onRefresh = () => {
-    setRefreshing(true);
-    setRefreshSeed((prev) => prev + 1);
-    fetchDashboardData();
+  const handleTabRefresh = async (
+    tab: 'home' | 'reels' | 'notifications' | 'profile' | 'analytics',
+    options?: { programmatic?: boolean }
+  ) => {
+    if (isPagerDraggingRef.current || refreshingTab === tab) return;
+
+    const isProgrammaticHome = tab === 'home' && Boolean(options?.programmatic);
+    setRefreshingTab(tab);
+    if (isProgrammaticHome) {
+      setIsProgrammaticHomeRefresh(true);
+    }
+
+    if (refreshTimeoutRef.current) {
+      clearTimeout(refreshTimeoutRef.current);
+    }
+    refreshTimeoutRef.current = setTimeout(() => {
+      refreshTimeoutRef.current = null;
+      setRefreshingTab((cur) => (cur === tab ? null : cur));
+      if (isProgrammaticHome) {
+        setIsProgrammaticHomeRefresh(false);
+      }
+    }, 8000);
+
+    const sellerId = currentSeller?.id ? String(currentSeller.id) : null;
+    try {
+      if (tab === 'notifications') {
+        if (sellerId) {
+          const [leadsRes, notifsData] = await Promise.all([
+            supabase
+              .from('buyer_leads')
+              .select('*')
+              .eq('seller_id', sellerId)
+              .order('created_at', { ascending: false })
+              .limit(30),
+            fetchInAppNotifications(sellerId),
+            hydrateBuyerOrders(sellerId),
+          ]);
+          if (leadsRes?.data) {
+            setLeads(leadsRes.data);
+          }
+          if (Array.isArray(notifsData)) {
+            setInAppNotifications(notifsData);
+            persistNotificationsCache(sellerId, notifsData);
+          }
+        }
+        return;
+      }
+
+      if (tab === 'profile') {
+        if (sellerId) {
+          const [sellerRes, ownListingsRes, storiesData, walletData] = await Promise.all([
+            supabase.from('sellers').select('*').eq('id', sellerId).maybeSingle(),
+            supabase
+              .from('listings')
+              .select(
+                '*, sellers:seller_id (id, full_name, avatar_url, location, is_verified, phone, whatsapp_phone, rating_score, followers_count, following_count, bio, category)'
+              )
+              .eq('seller_id', sellerId)
+              .order('created_at', { ascending: false })
+              .limit(30),
+            fetchActiveStories(sellerId, followedSellerIds),
+            fetchWalletState(sellerId),
+          ]);
+
+          if (sellerRes?.data) {
+            setCurrentSeller(sellerRes.data);
+          }
+          if (Array.isArray(ownListingsRes?.data) && ownListingsRes.data.length > 0) {
+            setListings((prev) => {
+              const byId = new Map<string, any>();
+              prev.forEach((item) => {
+                if (item?.id) byId.set(String(item.id), item);
+              });
+              ownListingsRes.data.forEach((ownItem: any) => {
+                if (ownItem?.id) byId.set(String(ownItem.id), ownItem);
+              });
+              return Array.from(byId.values());
+            });
+          }
+          if (storiesData) {
+            setUserStories(storiesData.ownStories);
+            setCommunityStoryGroups(storiesData.communityGroups);
+            persistStoriesCache(
+              sellerId,
+              storiesData.ownStories,
+              storiesData.communityGroups
+            );
+          }
+          if (walletData) {
+            setCoinsBalance(walletData.coinsBalance);
+            setWalletTransactions(walletData.transactions);
+          }
+        }
+        return;
+      }
+
+      if (tab === 'home' || tab === 'reels') {
+        setRefreshSeed((prev) => prev + 1);
+      }
+      if (isProgrammaticHome) {
+        await Promise.all([
+          fetchDashboardData(),
+          new Promise((resolve) => setTimeout(resolve, 650)),
+        ]);
+      } else {
+        await fetchDashboardData();
+      }
+    } catch (err) {
+      console.warn(`[dashboard] ${tab} refresh error:`, err);
+    } finally {
+      if (refreshTimeoutRef.current) {
+        clearTimeout(refreshTimeoutRef.current);
+        refreshTimeoutRef.current = null;
+      }
+      setRefreshingTab((cur) => (cur === tab ? null : cur));
+      if (isProgrammaticHome) {
+        setIsProgrammaticHomeRefresh(false);
+      }
+    }
   };
 
   // Infinite Scroll: Load next batch of 12 listings when user approaches bottom
@@ -1584,6 +2286,7 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
     const isCurrentlyFollowing = followedSellerIds.includes(sellerId);
     const delta = isCurrentlyFollowing ? -1 : 1;
 
+    clearMutualFollowersCacheForViewer(myId);
     setFollowedSellerIds((prev) =>
       isCurrentlyFollowing ? prev.filter((id) => id !== sellerId) : [...prev, sellerId]
     );
@@ -1789,12 +2492,14 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
         : parseInt(String(priceRaw).replace(/[^0-9]/g, ''), 10) || null;
 
       const orderPayload: any = {
+        buyer_id: currentSeller?.id ? String(currentSeller.id) : null,
         buyer_phone: orderBuyerPhone.trim(),
         item_requested: listing.title || 'Product Item',
         category: listing.category || 'general',
         budget_tzs: priceNum,
         location: orderLocation.trim() || 'Dar es Salaam',
         status: 'direct_order',
+        order_status: 'pending',
         source: 'app-order',
         seller_id: targetSellerId || null,
         matched_listing_id: listing.id,
@@ -2743,11 +3448,23 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
   const hasBlockingOverlay =
     showCreateSheet ||
     showPostModal ||
+    showProfileModal ||
+    activeTab === 'analytics' ||
+    activeTab === 'coins' ||
     Boolean(activePublicSeller) ||
+    Boolean(myConnectionsTab) ||
     Boolean(activeDetailListing) ||
+    Boolean(activeOrderDetail) ||
+    Boolean(activeReviewDetail) ||
+    Boolean(activeCallBackOrder) ||
     isSearchOpen ||
     showRechargeModal ||
-    showSettingsModal;
+    showSettingsModal ||
+    showAccountSwitcher ||
+    showAddAccountChoice ||
+    showLiveBroadcaster ||
+    Boolean(liveAnalysisSummary) ||
+    Boolean(activeLiveViewerStream);
 
   activeTabRef.current = activeTab;
   hasBlockingOverlayRef.current = hasBlockingOverlay;
@@ -2765,11 +3482,21 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
     }
   }, [showNotifSummaryPopup, activeTab, unreadNotificationsCount, hasBlockingOverlay]);
 
+  const isSubViewActive = activeTab === 'post';
+
+  useEffect(() => {
+    const targetIdx = SWIPEABLE_TABS.indexOf(activeTab as (typeof SWIPEABLE_TABS)[number]);
+    if (targetIdx !== -1 && targetIdx !== lastSyncedPagerIndexRef.current) {
+      lastSyncedPagerIndexRef.current = targetIdx;
+      mainPagerRef.current?.setPageWithoutAnimation(targetIdx);
+    }
+  }, [activeTab]);
+
   const isHomeFeedActive =
-    activeTab === 'home' && !hasBlockingOverlay;
+    activeTab === 'home' && !hasBlockingOverlay && !isPagerDragging;
 
   const isReelsActive =
-    activeTab === 'reels' && !hasBlockingOverlay;
+    activeTab === 'reels' && !hasBlockingOverlay && !isPagerDragging;
 
   const isImmersiveReels = activeTab === 'reels';
   const navBarBg = isImmersiveReels ? '#000000' : colors.navBg;
@@ -2813,244 +3540,350 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
   return (
     <SafeAreaView
       style={[styles.safeArea, { backgroundColor: isImmersiveReels ? '#000000' : colors.bg }]}
-      edges={isImmersiveReels ? ['left', 'right'] : ['top', 'left', 'right']}
+      edges={['left', 'right']}
     >
       <StatusBar style={isImmersiveReels ? 'light' : colors.statusBar} />
-      <UploadProgressBar topInset={isImmersiveReels ? insets.top : 0} />
+      <UploadProgressBar topInset={insets.top} />
 
-      {/* Active Tab Views (Memory Persisted to preserve scroll position and eliminate reload delay) */}
-      <View style={[styles.tabContentContainer, activeTab !== 'home' && styles.tabContentHidden]}>
-        <HomeFeedTab
-          isActive={isHomeFeedActive}
-          currentSeller={currentSeller}
-          followedSellerIds={followedSellerIds}
-          followedSellers={followedSellers}
-          forYouListings={forYouListings}
-          followingListings={followingListings}
-          allSellers={visibleAllSellers}
-          feedTab={feedTab}
-          setFeedTab={setFeedTab}
-          selectedStorySellerId={selectedStorySellerId}
-          setSelectedStorySellerId={setSelectedStorySellerId}
-          loading={loading}
-          refreshing={refreshing}
-          onRefresh={onRefresh}
-          onScroll={handleScroll}
-          onSelectFeedTab={handleSelectFeedTab}
-          scrollTrigger={homeScrollTrigger}
-          onOpenSearch={() => {
-            triggerHaptic();
-            setIsSearchOpen(true);
-          }}
-          onOpenProfile={() => {
-            triggerHaptic();
-            setActiveTab('profile');
-          }}
-          onOpenListingDetail={handleOpenListingDetail}
-          onOpenSellerProfile={(targetSeller) => {
-            if (targetSeller.id === currentSeller?.id) {
-              setActiveTab('profile');
-            } else {
-              setProfileHistoryStack([]);
-              setRestorePublicConnectionsTab(null);
-              setRestoreMyProfileConnectionsTab(null);
-              setActivePublicSeller(targetSeller);
+      {/* Swipeable Main Tabs (Home ↔ Videos ↔ Notifications ↔ Profile) */}
+      <PagerView
+        ref={mainPagerRef}
+        style={styles.tabContentContainer}
+        initialPage={0}
+        offscreenPageLimit={3}
+        overdrag={false}
+        scrollEnabled={!hasBlockingOverlay && !isSubViewActive}
+        onPageScrollStateChanged={(e) => {
+          const state = e.nativeEvent.pageScrollState;
+          const dragging = state === 'dragging';
+          isPagerDraggingRef.current = dragging;
+          setIsPagerDragging(dragging);
+        }}
+        onPageSelected={(e) => {
+          const pos = Math.round(e.nativeEvent.position);
+          const nextTab = SWIPEABLE_TABS[pos];
+          if (nextTab && nextTab !== activeTab) {
+            lastSyncedPagerIndexRef.current = pos;
+            setActiveTab(nextTab);
+            if (refreshTimeoutRef.current) {
+              clearTimeout(refreshTimeoutRef.current);
+              refreshTimeoutRef.current = null;
             }
-          }}
-          onToggleFollow={(sellerId, sellerName) => handleToggleFollow(sellerId, sellerName || '')}
-          isListingBoostActive={isListingBoostActive}
-          onOpenPostModal={() => {
-            triggerHaptic();
-            setPostModalInitialMode('post');
-            setShowPostModal(true);
-          }}
-          userStories={userStories}
-          communityStoryGroups={visibleCommunityStoryGroups}
-          isLoadingStories={isLoadingStories}
-          renderInlineListingDetail={renderInlineListingDetailModal}
-          onMarkStoryViewed={(storyId) => {
-            markStoryViewed(storyId, currentSeller?.id).catch(() => {});
-            setCommunityStoryGroups((prev) =>
-              prev.map((group) => {
-                if (!group.stories.some((st) => st.id === storyId)) return group;
-                const allViewed = group.stories.every((st) => st.id === storyId);
-                return allViewed ? { ...group, hasUnseen: false } : group;
-              })
-            );
-          }}
-          onPublishStory={(story) => setUserStories((prev) => [story, ...prev])}
-          onDeleteStory={(storyId) => setUserStories((prev) => prev.filter((s) => s.id !== storyId))}
-          onOpenCreateStoryCamera={() => {
-            triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
-            setPostModalInitialMode('story');
-            setShowPostModal(true);
-          }}
-          onEndReached={handleLoadMoreListings}
-          loadingMore={isLoadingMore}
-          matchedContacts={visibleMatchedContacts}
-          isContactsSynced={isContactsSynced}
-          isSyncingContacts={isSyncingContacts}
-          onSyncContacts={handleSyncContacts}
-        />
-      </View>
-
-      <View style={[styles.tabContentContainer, activeTab !== 'reels' && styles.tabContentHidden]}>
-        <ReelsTab
-          listings={forYouListings}
-          followingListings={followingListings}
-          currentSeller={currentSeller}
-          followedSellerIds={followedSellerIds}
-          savedListingIds={savedListingIds}
-          isActive={isReelsActive}
-          loading={loading}
-          refreshing={refreshing}
-          onRefresh={onRefresh}
-          onEndReached={handleLoadMoreListings}
-          onOpenListingDetail={handleOpenListingDetail}
-          onOpenSellerProfile={(targetSeller) => {
-            if (targetSeller.id === currentSeller?.id) {
-              setActiveTab('profile');
-            } else {
-              setProfileHistoryStack([]);
-              setRestorePublicConnectionsTab(null);
-              setRestoreMyProfileConnectionsTab(null);
-              setActivePublicSeller(targetSeller);
+            setRefreshingTab((cur) => (cur && cur !== nextTab ? null : cur));
+            if (nextTab !== 'home') {
+              setIsProgrammaticHomeRefresh(false);
             }
-          }}
-          onToggleFollow={(sellerId, sellerName) => handleToggleFollow(sellerId, sellerName || '')}
-          onToggleSave={(listingId) => handleToggleSaveListing(listingId)}
-          onOpenPostModal={() => {
-            triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
-            setPostModalInitialMode('post');
-            setShowPostModal(true);
-          }}
-          onRecordView={handleRecordListingView}
-          isListingBoostActive={isListingBoostActive}
-        />
-      </View>
-
-      <View style={[styles.tabContentContainer, activeTab !== 'coins' && styles.tabContentHidden]}>
-        <WalletTab
-          coinsBalance={coinsBalance}
-          transactions={walletTransactions}
-          walletCurrency={walletCurrency}
-          loading={loading}
-          onOpenRecharge={(pack) => {
-            triggerHaptic();
-            setSelectedRechargePack(pack || null);
-            setShowRechargeModal(true);
-          }}
-          onOpenSettings={() => {
-            triggerHaptic();
-            setShowWalletSettings(true);
-          }}
-          onBack={() => {
-            triggerHaptic();
-            setActiveTab('profile');
-            setShowSettingsModal(true);
-          }}
-          onScroll={handleScroll}
-        />
-      </View>
-
-      <View style={[styles.tabContentContainer, activeTab !== 'analytics' && styles.tabContentHidden]}>
-        <AnalyticsTab
-          stats={stats}
-          statsDuration={statsDuration}
-          setStatsDuration={setStatsDuration}
-          postsSortFilter={postsSortFilter}
-          setPostsSortFilter={setPostsSortFilter}
-          sortedMyPosts={sortedMyPosts}
-          resolvedReportsCount={resolvedReportsCount}
-          resolvedRatingScore={resolvedRatingScore}
-          loading={loading}
-          refreshing={refreshing}
-          onRefresh={onRefresh}
-          onScroll={handleScroll}
-          onBack={() => {
-            triggerHaptic();
-            setActiveTab('profile');
-          }}
-          onOpenListingDetail={handleOpenListingDetail}
-        />
-      </View>
-
-      <View style={[styles.tabContentContainer, activeTab !== 'post' && styles.tabContentHidden]}>
-        {renderPostCenterTab()}
-      </View>
-
-      <View style={[styles.tabContentContainer, activeTab !== 'notifications' && styles.tabContentHidden]}>
-        <NotificationsTab
-          leads={leads}
-          notifications={visibleInAppNotifications}
-          allSellers={visibleAllSellers}
-          listings={visibleListings}
-          followedSellerIds={followedSellerIds}
-          onToggleFollow={(sellerId, sellerName) => handleToggleFollow(sellerId, sellerName || '')}
-          onPressNotification={(notif) => {
-            void handleNotificationRoute(notif?.data);
-          }}
-          onMarkAllRead={() => {
-            if (!currentSeller?.id) return;
-            const updated = inAppNotifications.map((n) => ({ ...n, is_read: true }));
-            setInAppNotifications(updated);
-            persistNotificationsCache(String(currentSeller.id), updated);
-            void markInAppNotificationsRead(String(currentSeller.id));
-          }}
-          loading={loading}
-          refreshing={refreshing}
-          onRefresh={onRefresh}
-          onScroll={handleScroll}
-        />
-      </View>
-
-      <View
-        style={[
-          styles.tabContentContainer,
-          activeTab !== 'profile' && (activeTab as any) !== 'settings' && styles.tabContentHidden,
-        ]}
+          } else {
+            lastSyncedPagerIndexRef.current = pos;
+          }
+        }}
       >
-        <ProfileTab
-          currentSeller={currentSeller}
-          myListings={myListings}
-          followedSellerIds={followedSellerIds}
-          loading={loading}
-          refreshing={refreshing}
-          onRefresh={onRefresh}
-          onOpenEditProfile={handleOpenEditProfile}
-          onOpenSettings={() => {
-            triggerHaptic();
-            setShowSettingsModal(true);
-          }}
-          onOpenAnalytics={() => {
-            triggerHaptic();
-            setActiveTab('analytics');
-          }}
-          onOpenPostModal={() => {
-            triggerHaptic();
-            setPostModalInitialMode('post');
-            setShowPostModal(true);
-          }}
-          onOpenListingDetail={handleOpenListingDetail}
-          onBoostListing={handleBoostAction}
-          isListingBoostActive={isListingBoostActive}
-          onScroll={handleScroll}
-          onToggleFollow={(sellerId, sellerName) => handleToggleFollow(sellerId, sellerName || '')}
-          onSelectSeller={(target, fromTab) => handleOpenSellerWithHistory(target, null, fromTab)}
-          restoreConnectionsTab={restoreMyProfileConnectionsTab}
-          userStories={userStories}
-          onPublishStory={(story) => setUserStories((prev) => [story, ...prev])}
-          onDeleteStory={(storyId) => setUserStories((prev) => prev.filter((s) => s.id !== storyId))}
-          onOpenCreateStoryCamera={() => {
-            triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
-            setPostModalInitialMode('story');
-            setShowPostModal(true);
-          }}
-          allListings={visibleListings}
-          allSellers={visibleAllSellers}
-          renderInlineListingDetail={renderInlineListingDetailModal}
-        />
-      </View>
+        <View
+          key="home"
+          collapsable={false}
+          style={{ flex: 1, paddingTop: insets.top, backgroundColor: colors.bg }}
+        >
+          <HomeFeedTab
+            isActive={isHomeFeedActive}
+            currentSeller={currentSeller}
+            followedSellerIds={followedSellerIds}
+            followedSellers={followedSellers}
+            forYouListings={forYouListings}
+            followingListings={followingListings}
+            allSellers={visibleAllSellers}
+            feedTab={feedTab}
+            setFeedTab={setFeedTab}
+            selectedStorySellerId={selectedStorySellerId}
+            setSelectedStorySellerId={setSelectedStorySellerId}
+            loading={loading}
+            refreshing={
+              activeTab === 'home' &&
+              refreshingTab === 'home' &&
+              !isProgrammaticHomeRefresh
+            }
+            programmaticRefreshing={
+              activeTab === 'home' && isProgrammaticHomeRefresh
+            }
+            onRefresh={() => void handleTabRefresh('home')}
+            isPagerDragging={isPagerDragging}
+            onScroll={handleHomeScroll}
+            onSelectFeedTab={handleSelectFeedTab}
+            scrollTrigger={homeScrollTrigger}
+            onOpenSearch={() => {
+              triggerHaptic();
+              setIsSearchOpen(true);
+            }}
+            onOpenProfile={() => {
+              triggerHaptic();
+              setActiveTab('profile');
+            }}
+            onOpenListingDetail={handleOpenListingDetail}
+            onOpenSellerProfile={(targetSeller) => {
+              if (targetSeller.id === currentSeller?.id) {
+                setActiveTab('profile');
+              } else {
+                setProfileHistoryStack([]);
+                setRestorePublicConnectionsTab(null);
+                setRestoreMyProfileConnectionsTab(null);
+                setActivePublicSeller(targetSeller);
+              }
+            }}
+            onToggleFollow={(sellerId, sellerName) => handleToggleFollow(sellerId, sellerName || '')}
+            isListingBoostActive={isListingBoostActive}
+            onOpenPostModal={() => {
+              triggerHaptic();
+              setPostModalInitialMode('post');
+              setShowPostModal(true);
+            }}
+            userStories={userStories}
+            communityStoryGroups={visibleCommunityStoryGroups}
+            activeLiveStreams={activeLiveStreams.filter(
+              (s) => !excludedSellerSet.has(String(s.host_seller_id))
+            )}
+            onOpenLiveStream={(stream) => {
+              triggerHaptic();
+              setActiveLiveViewerStream(stream);
+            }}
+            isLoadingStories={isLoadingStories}
+            renderInlineListingDetail={renderInlineListingDetailModal}
+            onMarkStoryViewed={(storyId) => {
+              markStoryViewed(storyId, currentSeller?.id).catch(() => {});
+              setCommunityStoryGroups((prev) =>
+                prev.map((group) => {
+                  if (!group.stories.some((st) => st.id === storyId)) return group;
+                  const allViewed = group.stories.every((st) => st.id === storyId);
+                  return allViewed ? { ...group, hasUnseen: false } : group;
+                })
+              );
+            }}
+            onPublishStory={(story) => setUserStories((prev) => [story, ...prev])}
+            onDeleteStory={(storyId) => setUserStories((prev) => prev.filter((s) => s.id !== storyId))}
+            onOpenCreateStoryCamera={() => {
+              triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+              setPostModalInitialMode('story');
+              setShowPostModal(true);
+            }}
+            onEndReached={handleLoadMoreListings}
+            loadingMore={isLoadingMore}
+            matchedContacts={visibleMatchedContacts}
+            isContactsSynced={isContactsSynced}
+            isSyncingContacts={isSyncingContacts}
+            onSyncContacts={handleSyncContacts}
+          />
+        </View>
+
+        <View
+          key="reels"
+          collapsable={false}
+          style={{ flex: 1, backgroundColor: '#000000' }}
+        >
+          <ReelsTab
+            listings={forYouListings}
+            followingListings={followingListings}
+            currentSeller={currentSeller}
+            followedSellerIds={followedSellerIds}
+            savedListingIds={savedListingIds}
+            isActive={isReelsActive}
+            loading={loading}
+            refreshing={activeTab === 'reels' && refreshingTab === 'reels'}
+            onRefresh={() => void handleTabRefresh('reels')}
+            isPagerDragging={isPagerDragging}
+            onEndReached={handleLoadMoreListings}
+            onOpenListingDetail={handleOpenListingDetail}
+            onOpenSellerProfile={(targetSeller) => {
+              if (targetSeller.id === currentSeller?.id) {
+                setActiveTab('profile');
+              } else {
+                setProfileHistoryStack([]);
+                setRestorePublicConnectionsTab(null);
+                setRestoreMyProfileConnectionsTab(null);
+                setActivePublicSeller(targetSeller);
+              }
+            }}
+            onToggleFollow={(sellerId, sellerName) => handleToggleFollow(sellerId, sellerName || '')}
+            onToggleSave={(listingId) => handleToggleSaveListing(listingId)}
+            onOpenPostModal={() => {
+              triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+              setPostModalInitialMode('post');
+              setShowPostModal(true);
+            }}
+            onRecordView={handleRecordListingView}
+            isListingBoostActive={isListingBoostActive}
+            activeLiveStreams={activeLiveStreams.filter(
+              (s) => !excludedSellerSet.has(String(s.host_seller_id))
+            )}
+            onOpenLiveStream={(stream) => {
+              triggerHaptic();
+              setActiveLiveViewerStream(stream);
+            }}
+          />
+        </View>
+
+        <View
+          key="notifications"
+          collapsable={false}
+          style={{ flex: 1, paddingTop: insets.top, backgroundColor: colors.bg }}
+        >
+          <NotificationsTab
+            leads={leads}
+            notifications={visibleInAppNotifications}
+            allSellers={visibleAllSellers}
+            listings={visibleListings}
+            followedSellerIds={followedSellerIds}
+            currentSellerId={currentSeller?.id ? String(currentSeller.id) : null}
+            onToggleFollow={(sellerId, sellerName) => handleToggleFollow(sellerId, sellerName || '')}
+            onPressNotification={(notif) => {
+              void handleNotificationRoute(notif?.data);
+            }}
+            onOpenOrderDetail={(order) => {
+              setActiveOrderDetail(order);
+            }}
+            onOpenReviewDetail={(review) => {
+              setActiveReviewDetail(review);
+            }}
+            onCallBackOrder={(order) => {
+              setActiveCallBackOrder(order);
+            }}
+            onMarkAllRead={() => {
+              if (!currentSeller?.id) return;
+              const updated = inAppNotifications.map((n) => ({ ...n, is_read: true }));
+              setInAppNotifications(updated);
+              persistNotificationsCache(String(currentSeller.id), updated);
+              void markInAppNotificationsRead(String(currentSeller.id));
+            }}
+            loading={loading}
+            refreshing={activeTab === 'notifications' && refreshingTab === 'notifications'}
+            onRefresh={() => void handleTabRefresh('notifications')}
+            isPagerDragging={isPagerDragging}
+            onScroll={handleScroll}
+          />
+        </View>
+
+        <View
+          key="profile"
+          collapsable={false}
+          style={{ flex: 1, paddingTop: insets.top, backgroundColor: colors.bg }}
+        >
+          <ProfileTab
+            currentSeller={currentSeller}
+            myListings={myListings}
+            followedSellerIds={followedSellerIds}
+            loading={loading}
+            refreshing={activeTab === 'profile' && refreshingTab === 'profile'}
+            onRefresh={() => void handleTabRefresh('profile')}
+            isPagerDragging={isPagerDragging}
+            onOpenEditProfile={handleOpenEditProfile}
+            onOpenSettings={() => {
+              triggerHaptic();
+              setShowSettingsModal(true);
+            }}
+            onOpenAnalytics={() => {
+              triggerHaptic();
+              setActiveTab('analytics');
+            }}
+            onOpenPostModal={() => {
+              triggerHaptic();
+              setPostModalInitialMode('post');
+              setShowPostModal(true);
+            }}
+            onOpenListingDetail={handleOpenListingDetail}
+            onBoostListing={handleBoostAction}
+            isListingBoostActive={isListingBoostActive}
+            onScroll={handleScroll}
+            onToggleFollow={(sellerId, sellerName) => handleToggleFollow(sellerId, sellerName || '')}
+            onSelectSeller={(target, fromTab) => handleOpenSellerWithHistory(target, null, fromTab)}
+            restoreConnectionsTab={restoreMyProfileConnectionsTab}
+            userStories={userStories}
+            onPublishStory={(story) => setUserStories((prev) => [story, ...prev])}
+            onDeleteStory={(storyId) => setUserStories((prev) => prev.filter((s) => s.id !== storyId))}
+            onOpenCreateStoryCamera={() => {
+              triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+              setPostModalInitialMode('story');
+              setShowPostModal(true);
+            }}
+            allListings={visibleListings}
+            allSellers={visibleAllSellers}
+            onOpenConnections={(tab) => setMyConnectionsTab(tab)}
+            onOpenAccountSwitcher={() => setShowAccountSwitcher(true)}
+            savedAccountsCount={savedAccounts.length}
+            renderInlineListingDetail={renderInlineListingDetailModal}
+          />
+        </View>
+      </PagerView>
+
+      {/* Sub-Views Overlay (Legacy Post Center) */}
+      {isSubViewActive && (
+        <View
+          style={[
+            StyleSheet.absoluteFill,
+            { paddingTop: insets.top, backgroundColor: colors.bg, zIndex: 20 },
+          ]}
+        >
+          {activeTab === 'post' && renderPostCenterTab()}
+        </View>
+      )}
+
+      {/* RIGHT-TO-LEFT FULL-PAGE SLIDE: Analytics */}
+      <SlidePageOverlay
+        visible={activeTab === 'analytics'}
+        onClose={() => setActiveTab('profile')}
+        zIndex={275}
+        hasOverlayAbove={Boolean(activeDetailListing)}
+      >
+        <View style={{ flex: 1, paddingTop: insets.top, backgroundColor: colors.bg }}>
+          <AnalyticsTab
+            stats={stats}
+            statsDuration={statsDuration}
+            setStatsDuration={setStatsDuration}
+            postsSortFilter={postsSortFilter}
+            setPostsSortFilter={setPostsSortFilter}
+            sortedMyPosts={sortedMyPosts}
+            resolvedReportsCount={resolvedReportsCount}
+            resolvedRatingScore={resolvedRatingScore}
+            loading={loading}
+            refreshing={activeTab === 'analytics' && refreshingTab === 'analytics'}
+            onRefresh={() => void handleTabRefresh('analytics')}
+            onScroll={handleScroll}
+            onBack={() => {
+              triggerHaptic();
+              setActiveTab('profile');
+            }}
+            onOpenListingDetail={handleOpenListingDetail}
+          />
+        </View>
+      </SlidePageOverlay>
+
+      {/* RIGHT-TO-LEFT FULL-PAGE SLIDE: Wallet */}
+      <SlidePageOverlay
+        visible={activeTab === 'coins'}
+        onClose={() => setActiveTab('profile')}
+        zIndex={285}
+        hasOverlayAbove={showRechargeModal || showWalletSettings}
+      >
+        <View style={{ flex: 1, paddingTop: insets.top, backgroundColor: colors.bg }}>
+          <WalletTab
+            coinsBalance={coinsBalance}
+            transactions={walletTransactions}
+            walletCurrency={walletCurrency}
+            loading={loading}
+            onOpenRecharge={(pack) => {
+              triggerHaptic();
+              setSelectedRechargePack(pack || null);
+              setShowRechargeModal(true);
+            }}
+            onOpenSettings={() => {
+              triggerHaptic();
+              setShowWalletSettings(true);
+            }}
+            onRefresh={refreshWallet}
+            onBack={() => {
+              triggerHaptic();
+              setActiveTab('profile');
+            }}
+            onScroll={handleScroll}
+          />
+        </View>
+      </SlidePageOverlay>
 
       {/* ------------------------------------------------------------- */}
       {/* TIKTOK / INSTAGRAM-STYLE NOTIFICATION BREAKDOWN POPUP          */}
@@ -3088,12 +3921,18 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
         <TouchableOpacity
           style={styles.navBarSlot}
           onPress={() => {
+            const now = Date.now();
+            const isDoubleTap = now - lastHomeTapAtRef.current <= 450;
+            lastHomeTapAtRef.current = now;
+
             if (activeTab === 'home') {
               triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
-              if (homeScrollOffsetRef.current > 40) {
+              if (isDoubleTap || homeScrollOffsetRef.current <= 40) {
+                homeScrollOffsetRef.current = 0;
                 setHomeScrollTrigger((prev) => prev + 1);
+                void handleTabRefresh('home', { programmatic: true });
               } else {
-                onRefresh();
+                setHomeScrollTrigger((prev) => prev + 1);
               }
             } else {
               triggerHaptic();
@@ -3201,6 +4040,11 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
             triggerHaptic();
             setActiveTab('profile');
           }}
+          onLongPress={() => {
+            triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+            setShowAccountSwitcher(true);
+          }}
+          delayLongPress={320}
           activeOpacity={0.75}
         >
           <View
@@ -3250,6 +4094,7 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
         visible={showRechargeModal}
         onClose={() => setShowRechargeModal(false)}
         sellerId={currentSeller?.id}
+        sellerPhone={currentSeller?.phone}
         coinsBalance={coinsBalance}
         initialPack={selectedRechargePack}
         onRechargeSuccess={() => {
@@ -3299,6 +4144,10 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
           setShowCreateSheet(false);
           setPostModalInitialMode('story');
           setShowPostModal(true);
+        }}
+        onSelectLive={() => {
+          setShowCreateSheet(false);
+          setShowLiveBroadcaster(true);
         }}
       />
 
@@ -3357,6 +4206,7 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
         currentSeller={currentSeller}
         onProfileUpdated={(updated) => {
           setCurrentSeller(updated);
+          onProfileUpdatedInVault?.(updated);
         }}
       />
 
@@ -3402,7 +4252,11 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
           void handleCleanSignOut();
         }}
         onSellerUpdated={(updated) => {
-          setCurrentSeller((prev: any) => ({ ...prev, ...updated }));
+          setCurrentSeller((prev: any) => {
+            const merged = { ...prev, ...updated };
+            onProfileUpdatedInVault?.(merged);
+            return merged;
+          });
         }}
         onAlgorithmUpdated={(prefs) => {
           setAlgorithmPrefs(prefs);
@@ -3420,6 +4274,48 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
         }}
         onOpenWallet={() => {
           setActiveTab('coins');
+        }}
+        hasOverlayAbove={activeTab === 'coins' || showAddAccountChoice}
+        savedAccountsCount={savedAccounts.length}
+        onOpenAccountSwitcher={() => {
+          setShowAddAccountChoice(true);
+        }}
+      />
+
+      <AccountSwitcherSheet
+        visible={showAccountSwitcher}
+        onClose={() => setShowAccountSwitcher(false)}
+        accounts={savedAccounts}
+        activeAccountId={String(currentSeller?.id || '')}
+        onSwitchAccount={async (targetId) => {
+          if (!onSwitchAccount) {
+            return { success: false, error: 'Account switching is not ready.' };
+          }
+          return onSwitchAccount(targetId);
+        }}
+        onOpenAddAccountChoice={() => {
+          setShowAccountSwitcher(false);
+          setShowAddAccountChoice(true);
+        }}
+        onReverifyAccount={(prefillPhone) => {
+          setShowAccountSwitcher(false);
+          onStartAddAccount?.({ intent: 'existing', prefillPhone });
+        }}
+      />
+
+      <AddAccountChoiceSheet
+        visible={showAddAccountChoice}
+        onClose={() => setShowAddAccountChoice(false)}
+        savedAccountsCount={savedAccounts.length}
+        onSelectExisting={() => {
+          setShowAddAccountChoice(false);
+          setShowSettingsModal(false);
+          onStartAddAccount?.({ intent: 'existing' });
+        }}
+        onSelectCreate={() => {
+          setShowAddAccountChoice(false);
+          setShowSettingsModal(false);
+          onStartAddAccount?.({ intent: 'create' });
         }}
       />
 
@@ -3558,6 +4454,44 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
         }}
       />
 
+      {/* FULL-PAGE RIGHT-TO-LEFT FLOW: Own Followers & Following */}
+      <UserConnectionsPage
+        inline={true}
+        visible={Boolean(myConnectionsTab)}
+        onClose={() => setMyConnectionsTab(null)}
+        initialTab={myConnectionsTab || 'followers'}
+        user={currentSeller}
+        isMyOwnProfile={true}
+        followedSellerIds={followedSellerIds}
+        allSellers={visibleAllSellers}
+        currentSellerId={currentSeller?.id ? String(currentSeller.id) : null}
+        onToggleFollow={(sellerId, sellerName) => handleToggleFollow(sellerId, sellerName || '')}
+        renderStackedProfile={(selected, onCloseProfile) => (
+          <PublicProfileModal
+            inline={true}
+            visible={true}
+            seller={selected}
+            onClose={onCloseProfile}
+            currentSeller={currentSeller}
+            sellerListings={visibleListings.filter(
+              (l) => String(l.seller_id || l.sellers?.id) === String(selected.id)
+            )}
+            allListings={visibleListings}
+            allSellers={visibleAllSellers}
+            isFollowing={followedSellerIds.includes(String(selected.id))}
+            followedSellerIds={followedSellerIds}
+            onToggleFollow={(sid, sname) => handleToggleFollow(sid, sname || '')}
+            onOpenListingDetail={handleOpenListingDetail}
+            renderInlineListingDetail={renderInlineListingDetailModal}
+          />
+        )}
+        onSelectUser={(selected) => {
+          const returnTab = myConnectionsTab || 'followers';
+          setMyConnectionsTab(null);
+          handleOpenSellerWithHistory(selected, null, returnTab);
+        }}
+      />
+
       <CenteredSuccessHud
         inline={true}
         visible={Boolean(blockedSuccessName)}
@@ -3572,6 +4506,379 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
         iconBgColor="rgba(239, 68, 68, 0.14)"
         buttonText="Done"
         onDismiss={() => setBlockedSuccessName(null)}
+      />
+
+      <CenteredSuccessHud
+        inline={true}
+        visible={Boolean(reviewSuccessSellerName)}
+        title="Review Posted"
+        subtitle={
+          reviewSuccessSellerName
+            ? `Thanks for rating ${reviewSuccessSellerName}. Your review is now live.`
+            : 'Thanks for sharing your review.'
+        }
+        iconName="star"
+        iconColor="#F59E0B"
+        iconBgColor="rgba(245, 158, 11, 0.14)"
+        buttonText="Done"
+        onDismiss={() => setReviewSuccessSellerName(null)}
+      />
+
+      {/* FULL-PAGE ORDER DETAILS SCREEN */}
+      <OrderDetailScreen
+        visible={Boolean(activeOrderDetail)}
+        order={activeOrderDetail}
+        currentSeller={currentSeller}
+        hasOverlayAbove={Boolean(activeCallBackOrder || activeCall)}
+        isUpdatingStatus={Boolean(
+          activeOrderDetail?.leadId && updatingOrderStatusId === activeOrderDetail.leadId
+        )}
+        onClose={() => setActiveOrderDetail(null)}
+        onCallBack={(order) => {
+          setActiveCallBackOrder(order);
+        }}
+        onUpdateStatus={(order, nextStatus) => {
+          void handleUpdateOrderStatus(order, nextStatus);
+        }}
+        onViewPost={(order) => {
+          setActiveOrderDetail(null);
+          if (order.matchedListing) {
+            handleOpenListingDetail(order.matchedListing);
+          } else if (order.listingId) {
+            void handleNotificationRoute({
+              route: 'listing',
+              listingId: order.listingId,
+            });
+          } else if (order.notifForFallback?.data) {
+            void handleNotificationRoute(order.notifForFallback.data);
+          }
+        }}
+        onOpenBuyerProfile={(buyer) => {
+          setActiveOrderDetail(null);
+          handleOpenSellerWithHistory(buyer, null);
+        }}
+        onReviewSubmitted={(order) => {
+          setReviewSuccessSellerName(
+            sanitizeDisplayName(order.sellerName, 'this seller')
+          );
+        }}
+      />
+
+      {/* FULL-PAGE REVIEW DETAILS SCREEN */}
+      <ReviewDetailScreen
+        visible={Boolean(activeReviewDetail)}
+        review={activeReviewDetail}
+        hasOverlayAbove={Boolean(activeCall)}
+        onClose={() => setActiveReviewDetail(null)}
+        onViewPost={(review) => {
+          setActiveReviewDetail(null);
+          if (review.matchedListing) {
+            handleOpenListingDetail(review.matchedListing);
+          } else if (review.listingId) {
+            void handleNotificationRoute({
+              route: 'listing',
+              listingId: review.listingId,
+            });
+          } else if (review.notifForFallback?.data) {
+            void handleNotificationRoute(review.notifForFallback.data);
+          }
+        }}
+        onOpenReviewerProfile={(reviewer) => {
+          setActiveReviewDetail(null);
+          handleOpenSellerWithHistory(reviewer, null);
+        }}
+      />
+
+      {/* FULL-PAGE CALL COUNTERPARTY SCREEN (Seller Call Back or Buyer Call Seller) */}
+      <CallOptionsSheet
+        visible={Boolean(activeCallBackOrder)}
+        role={activeCallBackOrder?.viewerRole === 'buyer' ? 'seller' : 'buyer'}
+        seller={
+          activeCallBackOrder
+            ? activeCallBackOrder.viewerRole === 'buyer'
+              ? {
+                  id: activeCallBackOrder.sellerId || undefined,
+                  full_name: activeCallBackOrder.sellerName || 'Seller',
+                  avatar_url: activeCallBackOrder.sellerAvatar || null,
+                  phone: activeCallBackOrder.sellerPhone || null,
+                  whatsapp_phone: activeCallBackOrder.sellerPhone || null,
+                  location: activeCallBackOrder.sellerLocation || activeCallBackOrder.location,
+                  is_verified: activeCallBackOrder.sellerVerified,
+                }
+              : {
+                  id: activeCallBackOrder.buyerId || undefined,
+                  full_name: activeCallBackOrder.buyerName,
+                  avatar_url: activeCallBackOrder.buyerAvatar,
+                  phone: activeCallBackOrder.buyerPhone,
+                  whatsapp_phone: activeCallBackOrder.buyerPhone,
+                  location: activeCallBackOrder.buyerLocation || activeCallBackOrder.location,
+                  is_verified: activeCallBackOrder.buyerVerified,
+                }
+            : null
+        }
+        listing={
+          activeCallBackOrder
+            ? activeCallBackOrder.matchedListing ||
+              (activeCallBackOrder.itemTitle
+                ? {
+                    id: activeCallBackOrder.listingId,
+                    title: activeCallBackOrder.itemTitle,
+                    price_tzs: activeCallBackOrder.totalPriceNum,
+                    thumbnail_url: activeCallBackOrder.productImage,
+                  }
+                : undefined)
+            : undefined
+        }
+        onClose={() => setActiveCallBackOrder(null)}
+        onCallInApp={() => {
+          if (!activeCallBackOrder) return;
+          const isBuyer = activeCallBackOrder.viewerRole === 'buyer';
+          const targetId = isBuyer
+            ? activeCallBackOrder.sellerId
+            : activeCallBackOrder.buyerId;
+          const targetName = isBuyer
+            ? activeCallBackOrder.sellerName || 'Seller'
+            : activeCallBackOrder.buyerName;
+          const targetAvatar = isBuyer
+            ? activeCallBackOrder.sellerAvatar || null
+            : activeCallBackOrder.buyerAvatar;
+          const targetPhone = isBuyer
+            ? activeCallBackOrder.sellerPhone || null
+            : activeCallBackOrder.buyerPhone;
+          const targetVerified = isBuyer
+            ? activeCallBackOrder.sellerVerified
+            : activeCallBackOrder.buyerVerified;
+
+          if (!targetId) {
+            Alert.alert(
+              'NIA Call Unavailable',
+              isBuyer
+                ? 'Seller account information is unavailable.'
+                : 'This buyer placed an order without a linked NIA account.'
+            );
+            return;
+          }
+          if (currentSeller?.id && String(targetId) === String(currentSeller.id)) {
+            Alert.alert('Your Order', 'You cannot place an in-app call to yourself.');
+            return;
+          }
+          void startInAppCall({
+            callee: {
+              id: targetId,
+              full_name: targetName,
+              avatar_url: targetAvatar,
+              phone: targetPhone,
+              is_verified: targetVerified,
+            },
+            listing:
+              activeCallBackOrder.matchedListing ||
+              (activeCallBackOrder.itemTitle
+                ? {
+                    id: activeCallBackOrder.listingId,
+                    title: activeCallBackOrder.itemTitle,
+                    price_tzs: activeCallBackOrder.totalPriceNum,
+                    thumbnail_url: activeCallBackOrder.productImage,
+                  }
+                : undefined),
+          });
+        }}
+        onCallPhone={() => {
+          const isBuyer = activeCallBackOrder?.viewerRole === 'buyer';
+          const phone = String(
+            (isBuyer
+              ? activeCallBackOrder?.sellerPhone
+              : activeCallBackOrder?.buyerPhone) || ''
+          ).trim();
+          if (!phone) {
+            Alert.alert(
+              'Phone Unavailable',
+              isBuyer
+                ? 'Phone number not available for this seller.'
+                : 'Phone number not available for this buyer.'
+            );
+            return;
+          }
+          Linking.openURL(`tel:${phone}`).catch(() => {
+            Alert.alert('Dial Failed', `Could not start phone call to ${phone}.`);
+          });
+        }}
+      />
+
+      {/* EPHEMERAL FOLLOWED SELLER NEW POST BANNER (never saved to Notifications tab) */}
+      {ephemeralPostBanner &&
+        !ephemeralLiveBanner &&
+        !showLiveBroadcaster &&
+        !activeLiveViewerStream && (
+          <View
+            style={[
+              styles.ephemeralLiveBanner,
+              { top: Math.max(insets.top, 10) + 6, zIndex: 378 },
+            ]}
+          >
+            <View style={styles.ephemeralLiveLeft}>
+              {ephemeralPostBanner.image ? (
+                <Image
+                  source={{ uri: ephemeralPostBanner.image }}
+                  style={styles.ephemeralPostThumb}
+                  contentFit="cover"
+                />
+              ) : ephemeralPostBanner.sellerAvatar ? (
+                <Image
+                  source={{ uri: ephemeralPostBanner.sellerAvatar }}
+                  style={styles.ephemeralLiveAvatar}
+                  contentFit="cover"
+                />
+              ) : (
+                <DefaultUserAvatar size={36} />
+              )}
+              <View style={styles.ephemeralLiveTextWrap}>
+                <Text style={styles.ephemeralLiveTitle} numberOfLines={1}>
+                  {ephemeralPostBanner.sellerName} posted a new item
+                </Text>
+                <Text style={styles.ephemeralLiveSub} numberOfLines={1}>
+                  {ephemeralPostBanner.title}
+                </Text>
+              </View>
+            </View>
+            <View style={styles.ephemeralLiveActions}>
+              <TouchableOpacity
+                style={styles.ephemeralViewBtn}
+                onPress={() => {
+                  const lid = ephemeralPostBanner.listingId;
+                  dismissEphemeralPostBanner();
+                  triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+                  void handleNotificationRoute({ route: 'listing', listingId: lid });
+                }}
+                activeOpacity={0.85}
+              >
+                <Text style={styles.ephemeralViewText}>View</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.ephemeralDismissBtn}
+                onPress={dismissEphemeralPostBanner}
+                hitSlop={8}
+              >
+                <Ionicons name="close" size={16} color="rgba(255,255,255,0.75)" />
+              </TouchableOpacity>
+            </View>
+          </View>
+        )}
+
+      {/* EPHEMERAL LIVE STREAM BANNER (never saved to Notifications tab) */}
+      {ephemeralLiveBanner && !showLiveBroadcaster && !activeLiveViewerStream && (
+        <View
+          style={[
+            styles.ephemeralLiveBanner,
+            { top: Math.max(insets.top, 10) + 6 },
+          ]}
+        >
+          <View style={styles.ephemeralLiveLeft}>
+            {ephemeralLiveBanner.host_avatar ? (
+              <Image
+                source={{ uri: ephemeralLiveBanner.host_avatar }}
+                style={styles.ephemeralLiveAvatar}
+                contentFit="cover"
+              />
+            ) : (
+              <DefaultUserAvatar size={36} />
+            )}
+            <View style={styles.ephemeralLiveTextWrap}>
+              <Text style={styles.ephemeralLiveTitle} numberOfLines={1}>
+                {sanitizeDisplayName(ephemeralLiveBanner.host_name, 'Nia Seller')} is live now
+              </Text>
+              {Boolean(ephemeralLiveBanner.title) && (
+                <Text style={styles.ephemeralLiveSub} numberOfLines={1}>
+                  {ephemeralLiveBanner.title}
+                </Text>
+              )}
+            </View>
+          </View>
+          <View style={styles.ephemeralLiveActions}>
+            <TouchableOpacity
+              style={styles.ephemeralJoinBtn}
+              onPress={() => {
+                const target = ephemeralLiveBanner;
+                dismissEphemeralLiveBanner();
+                triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+                setActiveLiveViewerStream(target);
+              }}
+              activeOpacity={0.85}
+            >
+              <Text style={styles.ephemeralJoinText}>Join</Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.ephemeralDismissBtn}
+              onPress={dismissEphemeralLiveBanner}
+              hitSlop={8}
+            >
+              <Ionicons name="close" size={16} color="rgba(255,255,255,0.75)" />
+            </TouchableOpacity>
+          </View>
+        </View>
+      )}
+
+      {/* FULL-SCREEN LIVE SHOPPING BROADCASTER STUDIO */}
+      <LiveBroadcasterScreen
+        visible={showLiveBroadcaster}
+        currentSeller={currentSeller}
+        myListings={myListings}
+        allSellers={visibleAllSellers}
+        onClose={() => setShowLiveBroadcaster(false)}
+        onStreamCreated={(stream) => {
+          setActiveLiveStreams((prev) => [
+            stream,
+            ...prev.filter((s) => s.id !== stream.id),
+          ]);
+        }}
+        onStreamEnded={(streamId) => {
+          setActiveLiveStreams((prev) => prev.filter((s) => s.id !== streamId));
+        }}
+        onShowLiveAnalysis={(payload) => {
+          setShowLiveBroadcaster(false);
+          setLiveAnalysisSummary(payload);
+        }}
+      />
+
+      {/* FULL-SCREEN LIVE SHOPPING VIEWER PLAYER */}
+      <LiveViewerScreen
+        stream={activeLiveViewerStream}
+        currentSeller={currentSeller}
+        followedSellerIds={followedSellerIds}
+        allListings={visibleListings}
+        onClose={() => setActiveLiveViewerStream(null)}
+        onToggleFollow={(sellerId, sellerName) =>
+          handleToggleFollow(sellerId, sellerName || '')
+        }
+        onOpenSellerProfile={(targetSeller) => {
+          if (String(targetSeller.id) === String(currentSeller?.id)) {
+            setActiveLiveViewerStream(null);
+            setActiveTab('profile');
+          } else {
+            handleOpenSellerWithHistory(targetSeller, null);
+          }
+        }}
+        onOpenListingDetail={(listing) => {
+          handleOpenListingDetail(listing);
+        }}
+      />
+
+      {/* FULL-PAGE RIGHT-TO-LEFT LIVE ANALYSIS */}
+      <LiveAnalysisScreen
+        summary={liveAnalysisSummary}
+        currentSeller={currentSeller}
+        followedSellerIds={followedSellerIds}
+        onClose={() => setLiveAnalysisSummary(null)}
+        onToggleFollow={(sellerId, sellerName) =>
+          handleToggleFollow(sellerId, sellerName || '')
+        }
+        onOpenSellerProfile={(targetSeller) => {
+          if (String(targetSeller.id) === String(currentSeller?.id)) {
+            setLiveAnalysisSummary(null);
+            setActiveTab('profile');
+          } else {
+            handleOpenSellerWithHistory(targetSeller, null);
+          }
+        }}
       />
 
     </SafeAreaView>
@@ -3599,6 +4906,8 @@ const styles = StyleSheet.create({
     left: 0,
     right: 0,
     width: '100%',
+    zIndex: 40,
+    elevation: 12,
     backgroundColor: '#FFFFFF',
     borderTopWidth: StyleSheet.hairlineWidth,
     borderTopColor: '#E2E8F0',
@@ -3786,5 +5095,93 @@ const styles = StyleSheet.create({
     color: '#64748B',
     marginTop: 2,
     lineHeight: 17,
+  },
+  ephemeralLiveBanner: {
+    position: 'absolute',
+    left: 14,
+    right: 14,
+    zIndex: 380,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    backgroundColor: 'rgba(15, 23, 42, 0.94)',
+    borderRadius: 16,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderWidth: 1,
+    borderColor: 'rgba(255,255,255,0.12)',
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 6 },
+    shadowOpacity: 0.25,
+    shadowRadius: 12,
+    elevation: 10,
+  },
+  ephemeralLiveLeft: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  ephemeralLiveAvatar: {
+    width: 36,
+    height: 36,
+    borderRadius: 18,
+    borderWidth: 1.5,
+    borderColor: '#EC265A',
+  },
+  ephemeralLiveTextWrap: {
+    flex: 1,
+  },
+  ephemeralLiveTitle: {
+    color: '#FFFFFF',
+    fontSize: 13.5,
+    fontWeight: '800',
+  },
+  ephemeralLiveSub: {
+    color: 'rgba(255,255,255,0.7)',
+    fontSize: 11.5,
+    fontWeight: '500',
+    marginTop: 1,
+  },
+  ephemeralLiveActions: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 6,
+  },
+  ephemeralJoinBtn: {
+    backgroundColor: '#EC265A',
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 14,
+  },
+  ephemeralJoinText: {
+    color: '#FFFFFF',
+    fontSize: 12.5,
+    fontWeight: '800',
+  },
+  ephemeralDismissBtn: {
+    width: 26,
+    height: 26,
+    borderRadius: 13,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  ephemeralPostThumb: {
+    width: 38,
+    height: 38,
+    borderRadius: 10,
+    backgroundColor: '#1E293B',
+  },
+  ephemeralViewBtn: {
+    backgroundColor: '#FFFFFF',
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 14,
+  },
+  ephemeralViewText: {
+    color: '#0F172A',
+    fontSize: 12.5,
+    fontWeight: '800',
   },
 });

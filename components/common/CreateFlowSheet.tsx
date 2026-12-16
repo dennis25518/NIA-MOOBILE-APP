@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
 import {
   Animated,
+  BackHandler,
   Platform,
   StyleSheet,
   Text,
@@ -18,6 +19,7 @@ export interface CreateFlowSheetProps {
   onClose: () => void;
   onSelectPost: () => void;
   onSelectStory: () => void;
+  onSelectLive?: () => void;
 }
 
 export const CreateFlowSheet: React.FC<CreateFlowSheetProps> = ({
@@ -25,6 +27,7 @@ export const CreateFlowSheet: React.FC<CreateFlowSheetProps> = ({
   onClose,
   onSelectPost,
   onSelectStory,
+  onSelectLive,
 }) => {
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useTheme();
@@ -32,8 +35,12 @@ export const CreateFlowSheet: React.FC<CreateFlowSheetProps> = ({
   const backdropOpacity = useRef(new Animated.Value(0)).current;
   const translateY = useRef(new Animated.Value(220)).current;
   const isClosingRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
-  const triggerHaptic = (style: Haptics.ImpactFeedbackStyle = Haptics.ImpactFeedbackStyle.Light) => {
+  const triggerHaptic = (
+    style: Haptics.ImpactFeedbackStyle = Haptics.ImpactFeedbackStyle.Light
+  ) => {
     try {
       Haptics.impactAsync(style);
     } catch {}
@@ -79,6 +86,15 @@ export const CreateFlowSheet: React.FC<CreateFlowSheetProps> = ({
     }
   }, [visible, backdropOpacity, translateY, mounted]);
 
+  useEffect(() => {
+    if (!visible) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      onCloseRef.current();
+      return true;
+    });
+    return () => sub.remove();
+  }, [visible]);
+
   const handleClose = useCallback(() => {
     triggerHaptic();
     onClose();
@@ -94,14 +110,19 @@ export const CreateFlowSheet: React.FC<CreateFlowSheetProps> = ({
     onSelectStory();
   }, [onSelectStory]);
 
+  const handleChooseLive = useCallback(() => {
+    triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+    onSelectLive?.();
+  }, [onSelectLive]);
+
   if (!mounted) return null;
 
   return (
-    <View style={[StyleSheet.absoluteFill, styles.host]} pointerEvents="box-none">
+    <View style={styles.host} pointerEvents="box-none">
       <TouchableWithoutFeedback onPress={handleClose}>
         <Animated.View
           style={[
-            StyleSheet.absoluteFill,
+            styles.backdrop,
             { backgroundColor: colors.backdrop, opacity: backdropOpacity },
           ]}
         />
@@ -122,15 +143,9 @@ export const CreateFlowSheet: React.FC<CreateFlowSheetProps> = ({
         <View style={[styles.handleBar, { backgroundColor: colors.border }]} />
 
         <View style={styles.headerRow}>
-          <Text style={[styles.headerTitle, { color: colors.textPrimary }]}>Create</Text>
-          <TouchableOpacity
-            style={[styles.closeBtn, { backgroundColor: colors.surface }]}
-            onPress={handleClose}
-            activeOpacity={0.75}
-            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-          >
-            <Ionicons name="close" size={18} color={colors.textPrimary} />
-          </TouchableOpacity>
+          <Text style={[styles.headerTitle, { color: colors.textPrimary }]}>
+            Create
+          </Text>
         </View>
 
         <View style={styles.optionsList}>
@@ -142,19 +157,48 @@ export const CreateFlowSheet: React.FC<CreateFlowSheetProps> = ({
                 borderColor: colors.borderSubtle,
               },
             ]}
+            onPress={handleChooseLive}
+            activeOpacity={0.82}
+          >
+            <View
+              style={[styles.optionIconBox, { backgroundColor: colors.iconBg }]}
+            >
+              <Ionicons name="radio" size={22} color={colors.textPrimary} />
+            </View>
+            <Text style={[styles.optionTitle, { color: colors.textPrimary }]}>
+              Live
+            </Text>
+            <Ionicons
+              name="chevron-forward"
+              size={18}
+              color={colors.textMuted}
+            />
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[
+              styles.optionRow,
+              {
+                backgroundColor: colors.surface,
+                borderColor: colors.borderSubtle,
+              },
+            ]}
             onPress={handleChoosePost}
             activeOpacity={0.82}
           >
-            <View style={[styles.optionIconBox, { backgroundColor: colors.iconBg }]}>
-              <Ionicons name="grid-outline" size={22} color={colors.textPrimary} />
+            <View
+              style={[styles.optionIconBox, { backgroundColor: colors.iconBg }]}
+            >
+              <Ionicons name="grid" size={21} color={colors.textPrimary} />
             </View>
-            <View style={styles.optionTextCol}>
-              <Text style={[styles.optionTitle, { color: colors.textPrimary }]}>Post</Text>
-              <Text style={[styles.optionSubtitle, { color: colors.textSecondary }]} numberOfLines={2}>
-                List a product with photos or video, price & specs
-              </Text>
-            </View>
-            <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+            <Text style={[styles.optionTitle, { color: colors.textPrimary }]}>
+              Post
+            </Text>
+            <Ionicons
+              name="chevron-forward"
+              size={18}
+              color={colors.textMuted}
+            />
           </TouchableOpacity>
 
           <TouchableOpacity
@@ -168,16 +212,19 @@ export const CreateFlowSheet: React.FC<CreateFlowSheetProps> = ({
             onPress={handleChooseStory}
             activeOpacity={0.82}
           >
-            <View style={[styles.optionIconBox, { backgroundColor: colors.iconBg }]}>
-              <Ionicons name="sparkles-outline" size={22} color={colors.textPrimary} />
+            <View
+              style={[styles.optionIconBox, { backgroundColor: colors.iconBg }]}
+            >
+              <Ionicons name="add-circle" size={23} color={colors.textPrimary} />
             </View>
-            <View style={styles.optionTextCol}>
-              <Text style={[styles.optionTitle, { color: colors.textPrimary }]}>Story</Text>
-              <Text style={[styles.optionSubtitle, { color: colors.textSecondary }]} numberOfLines={2}>
-                Share a quick 24-hour photo or video update
-              </Text>
-            </View>
-            <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+            <Text style={[styles.optionTitle, { color: colors.textPrimary }]}>
+              Story
+            </Text>
+            <Ionicons
+              name="chevron-forward"
+              size={18}
+              color={colors.textMuted}
+            />
           </TouchableOpacity>
         </View>
       </Animated.View>
@@ -187,9 +234,21 @@ export const CreateFlowSheet: React.FC<CreateFlowSheetProps> = ({
 
 const styles = StyleSheet.create({
   host: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
     zIndex: 9998,
     elevation: 9998,
     justifyContent: 'flex-end',
+  },
+  backdrop: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
   },
   sheetCard: {
     borderTopLeftRadius: 24,
@@ -218,21 +277,15 @@ const styles = StyleSheet.create({
   headerRow: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'space-between',
-    marginBottom: 14,
+    justifyContent: 'center',
+    marginBottom: 22,
     paddingHorizontal: 2,
   },
   headerTitle: {
     fontSize: 18,
     fontWeight: '800',
     letterSpacing: -0.3,
-  },
-  closeBtn: {
-    width: 32,
-    height: 32,
-    borderRadius: 16,
-    alignItems: 'center',
-    justifyContent: 'center',
+    textAlign: 'center',
   },
   optionsList: {
     gap: 10,
@@ -243,27 +296,19 @@ const styles = StyleSheet.create({
     borderRadius: 16,
     borderWidth: 1,
     paddingHorizontal: 14,
-    paddingVertical: 13,
+    paddingVertical: 12,
   },
   optionIconBox: {
-    width: 46,
-    height: 46,
-    borderRadius: 14,
+    width: 42,
+    height: 42,
+    borderRadius: 12,
     alignItems: 'center',
     justifyContent: 'center',
     marginRight: 13,
   },
-  optionTextCol: {
-    flex: 1,
-    marginRight: 8,
-  },
   optionTitle: {
+    flex: 1,
     fontSize: 15.5,
     fontWeight: '700',
-    marginBottom: 2,
-  },
-  optionSubtitle: {
-    fontSize: 12.5,
-    lineHeight: 17,
   },
 });

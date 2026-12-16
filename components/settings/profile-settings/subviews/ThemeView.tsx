@@ -36,9 +36,6 @@ export const ThemeView: React.FC<ThemeViewProps> = ({ selectedTheme, onSelectThe
           </View>
           <View style={{ flex: 1 }}>
             <Text style={[styles.title, { color: colors.textPrimary }]}>Light Mode</Text>
-            <Text style={[styles.subtitle, { color: colors.textSecondary }]}>
-              Crisp white canvas with black accents
-            </Text>
           </View>
           {selectedTheme === 'light' ? (
             <Ionicons name="checkmark-circle" size={22} color={colors.textPrimary} />
@@ -69,9 +66,6 @@ export const ThemeView: React.FC<ThemeViewProps> = ({ selectedTheme, onSelectThe
           </View>
           <View style={{ flex: 1 }}>
             <Text style={[styles.title, { color: colors.textPrimary }]}>Dark Mode</Text>
-            <Text style={[styles.subtitle, { color: colors.textSecondary }]}>
-              OLED black canvas with white accents for night use
-            </Text>
           </View>
           {selectedTheme === 'dark' ? (
             <Ionicons name="checkmark-circle" size={22} color={colors.textPrimary} />
@@ -110,10 +104,6 @@ const styles = StyleSheet.create({
   title: {
     fontSize: 15,
     fontWeight: '700',
-  },
-  subtitle: {
-    fontSize: 12,
-    marginTop: 2,
   },
   radioUnselected: {
     width: 20,

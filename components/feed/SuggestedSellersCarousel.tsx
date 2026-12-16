@@ -95,6 +95,7 @@ export const SuggestedSellersCarousel: React.FC<SuggestedSellersCarouselProps> =
           horizontal
           showsHorizontalScrollIndicator={false}
           nestedScrollEnabled={true}
+          directionalLockEnabled={true}
           contentContainerStyle={styles.scrollContent}
         >
           {/* Privacy-First Contact Sync Discovery Card */}

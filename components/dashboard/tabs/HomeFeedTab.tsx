@@ -30,6 +30,7 @@ import { StoryViewerModal, StoryItem } from '../../feed/StoryViewerModal';
 import { PublicProfileModal } from '../../profile/PublicProfileModal';
 import { StoryVideoLayer } from '../../feed/StoryVideoLayer';
 import { StoryGroup } from '../../../lib/media/storyService';
+import { LiveStreamRecord } from '../../../lib/live/liveStreamService';
 import { prewarmVideo } from '../../../lib/media/videoPlayerPool';
 import {
   SuggestedSellersCarousel,
@@ -68,7 +69,9 @@ interface HomeFeedTabProps {
   setSelectedStorySellerId: React.Dispatch<React.SetStateAction<string | null>>;
   loading?: boolean;
   refreshing: boolean;
+  programmaticRefreshing?: boolean;
   onRefresh: () => void;
+  isPagerDragging?: boolean;
   onScroll?: (e: any) => void;
   onSelectFeedTab?: (tab: SocialFeedTab) => void;
   onOpenSearch: () => void;
@@ -89,6 +92,8 @@ interface HomeFeedTabProps {
   onPublishStory?: (story: StoryItem) => void;
   onDeleteStory?: (storyId: string) => void;
   onOpenCreateStoryCamera?: () => void;
+  activeLiveStreams?: LiveStreamRecord[];
+  onOpenLiveStream?: (stream: LiveStreamRecord) => void;
   matchedContacts?: SuggestedSellerItem[];
   isContactsSynced?: boolean;
   isSyncingContacts?: boolean;
@@ -100,32 +105,80 @@ const StoriesBar = React.memo(({
   currentSeller,
   hasOwnStory,
   storyGroups = [],
+  activeLiveStreams = [],
   isLoadingStories = false,
   onSelectStoryGroup,
+  onSelectLiveStream,
   onViewOwnStory,
   onOpenCreateStory,
 }: {
   currentSeller: SellerProfile | null;
   hasOwnStory: boolean;
   storyGroups?: StoryGroup[];
+  activeLiveStreams?: LiveStreamRecord[];
   isLoadingStories?: boolean;
   onSelectStoryGroup: (group: StoryGroup) => void;
+  onSelectLiveStream?: (stream: LiveStreamRecord) => void;
   onViewOwnStory: () => void;
   onOpenCreateStory: () => void;
 }) => {
   const { colors } = useTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
+  const liveHostIds = useMemo(
+    () => new Set(activeLiveStreams.map((s) => String(s.host_seller_id))),
+    [activeLiveStreams]
+  );
+  const filteredStoryGroups = useMemo(
+    () => storyGroups.filter((g) => !liveHostIds.has(String(g.sellerId))),
+    [storyGroups, liveHostIds]
+  );
 
   return (
     <View style={styles.storiesContainer}>
-      {/* 1. HORIZONTAL SCROLL FOR REAL LIVE 24H STORIES (Passing behind sticky left) */}
+      {/* 1. HORIZONTAL SCROLL FOR LIVE SELLERS & 24H STORIES (Passing behind sticky left) */}
       <ScrollView
         horizontal
         showsHorizontalScrollIndicator={false}
         contentContainerStyle={styles.storiesScrollContent}
         nestedScrollEnabled={true}
+        directionalLockEnabled={true}
       >
-        {isLoadingStories && storyGroups.length === 0
+        {activeLiveStreams.map((stream) => (
+          <TouchableOpacity
+            key={`live_${stream.id}`}
+            style={styles.storyItem}
+            onPress={() => onSelectLiveStream?.(stream)}
+            activeOpacity={0.82}
+          >
+            <View style={styles.storyYourAvatarContainer}>
+              <View style={[styles.storyAvatarRing, styles.liveStoryAvatarRing]}>
+                {stream.host_avatar ? (
+                  <View style={styles.storyAvatarClip}>
+                    <Image
+                      source={{ uri: stream.host_avatar }}
+                      style={styles.storyAvatarImage}
+                      contentFit="cover"
+                      cachePolicy="memory-disk"
+                      transition={0}
+                    />
+                  </View>
+                ) : (
+                  <DefaultUserAvatar size={60} />
+                )}
+              </View>
+              <View style={styles.liveStoryBadge}>
+                <Text style={styles.liveStoryBadgeText}>LIVE</Text>
+              </View>
+            </View>
+            <Text
+              style={[styles.storySellerName, styles.storySellerNameActive]}
+              numberOfLines={1}
+            >
+              {sanitizeDisplayName(stream.host_name, 'Live')}
+            </Text>
+          </TouchableOpacity>
+        ))}
+        {isLoadingStories && filteredStoryGroups.length === 0 && activeLiveStreams.length === 0
           ? [0, 1, 2, 3].map((idx) => (
               <View key={`story-skel-${idx}`} style={styles.storyItem}>
                 <View style={{ padding: 3, alignItems: 'center', justifyContent: 'center' }}>
@@ -134,7 +187,7 @@ const StoriesBar = React.memo(({
                 <Skeleton width={50} height={10} borderRadius={5} style={{ marginTop: 6 }} />
               </View>
             ))
-          : storyGroups.map((group) => {
+          : filteredStoryGroups.map((group) => {
           return (
             <TouchableOpacity
               key={group.sellerId}
@@ -354,6 +407,7 @@ const FeedCardImageCarousel = ({
             pagingEnabled
             showsHorizontalScrollIndicator={false}
             nestedScrollEnabled={true}
+            directionalLockEnabled={true}
             onScroll={handleCarouselScroll}
             scrollEventThrottle={16}
             bounces={false}
@@ -617,7 +671,9 @@ export const HomeFeedTab: React.FC<HomeFeedTabProps> = ({
   setSelectedStorySellerId,
   loading = false,
   refreshing,
+  programmaticRefreshing = false,
   onRefresh,
+  isPagerDragging = false,
   onScroll,
   onSelectFeedTab,
   onOpenSearch,
@@ -638,6 +694,8 @@ export const HomeFeedTab: React.FC<HomeFeedTabProps> = ({
   onPublishStory: externalOnPublishStory,
   onDeleteStory: externalOnDeleteStory,
   onOpenCreateStoryCamera,
+  activeLiveStreams = [],
+  onOpenLiveStream,
   matchedContacts = [],
   isContactsSynced = false,
   isSyncingContacts = false,
@@ -778,12 +836,17 @@ export const HomeFeedTab: React.FC<HomeFeedTabProps> = ({
       currentSeller={currentSeller}
       hasOwnStory={userStories.length > 0}
       storyGroups={communityStoryGroups}
+      activeLiveStreams={activeLiveStreams}
       isLoadingStories={isLoadingStories}
       onSelectStoryGroup={handleSelectStoryGroup}
+      onSelectLiveStream={(stream) => {
+        triggerHaptic();
+        onOpenLiveStream?.(stream);
+      }}
       onViewOwnStory={handleViewOwnStory}
       onOpenCreateStory={handleOpenCreateStory}
     />
-  ), [currentSeller, userStories.length, communityStoryGroups, isLoadingStories, handleSelectStoryGroup, handleViewOwnStory, handleOpenCreateStory]);
+  ), [currentSeller, userStories.length, communityStoryGroups, activeLiveStreams, isLoadingStories, handleSelectStoryGroup, onOpenLiveStream, handleViewOwnStory, handleOpenCreateStory]);
 
   // In-Feed Suggested Profiles Carousel State
   const [dismissedSuggestionIds, setDismissedSuggestionIds] = useState<string[]>([]);
@@ -1051,6 +1114,16 @@ export const HomeFeedTab: React.FC<HomeFeedTabProps> = ({
     },
     [toggleSpeakerForPost, toggleMute]
   );
+
+  const programmaticRefreshAnim = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    Animated.timing(programmaticRefreshAnim, {
+      toValue: programmaticRefreshing ? 1 : 0,
+      duration: 180,
+      useNativeDriver: false,
+    }).start();
+  }, [programmaticRefreshing, programmaticRefreshAnim]);
 
   useEffect(() => {
     if (scrollTrigger && scrollTrigger > 0) {
@@ -1322,6 +1395,24 @@ export const HomeFeedTab: React.FC<HomeFeedTabProps> = ({
         </TouchableOpacity>
       </View>
 
+      {/* Programmatic Refresh Loader (for Home tab double-tap without fighting UIRefreshControl) */}
+      <Animated.View
+        pointerEvents="none"
+        style={{
+          height: programmaticRefreshAnim.interpolate({
+            inputRange: [0, 1],
+            outputRange: [0, 44],
+          }),
+          opacity: programmaticRefreshAnim,
+          alignItems: 'center',
+          justifyContent: 'center',
+          overflow: 'hidden',
+          backgroundColor: colors.bg,
+        }}
+      >
+        <ActivityIndicator size="small" color={colors.textPrimary} />
+      </Animated.View>
+
       {/* 2. UNIFIED FEED: FlatList with Stories Tray Header & In-Feed Suggested Profiles */}
       <FlatList
         ref={feedFlatListRef}
@@ -1365,6 +1456,7 @@ export const HomeFeedTab: React.FC<HomeFeedTabProps> = ({
           />
         }
         showsVerticalScrollIndicator={false}
+        scrollEnabled={!isPagerDragging}
         nestedScrollEnabled={true}
         onScroll={handleFeedScroll}
         scrollEventThrottle={16}
@@ -1550,6 +1642,27 @@ const createStyles = (colors: ThemeColors) =>
   },
   storyAvatarRingInactive: {
     borderColor: 'transparent',
+  },
+  liveStoryAvatarRing: {
+    borderWidth: 2.5,
+    borderColor: '#EF4444',
+  },
+  liveStoryBadge: {
+    position: 'absolute',
+    bottom: -2,
+    alignSelf: 'center',
+    backgroundColor: '#EF4444',
+    paddingHorizontal: 6,
+    paddingVertical: 1.5,
+    borderRadius: 6,
+    borderWidth: 1.5,
+    borderColor: colors.bg,
+  },
+  liveStoryBadgeText: {
+    color: '#FFFFFF',
+    fontSize: 9,
+    fontWeight: '900',
+    letterSpacing: 0.4,
   },
   storyAvatarClip: {
     width: 60,

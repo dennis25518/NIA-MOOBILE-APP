@@ -4,12 +4,8 @@ import {
   Text,
   StyleSheet,
   TouchableOpacity,
-  TouchableWithoutFeedback,
   ScrollView,
   RefreshControl,
-  Alert,
-  Linking,
-  Modal,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
@@ -17,9 +13,17 @@ import { Image } from 'expo-image';
 import * as Haptics from 'expo-haptics';
 import { NotificationsSkeleton } from '../../skeletons/NotificationsSkeleton';
 import { DefaultUserAvatar } from '../../common/DefaultUserAvatar';
+import { OrderDetailData } from '../../orders/OrderDetailScreen';
+import { ReviewDetailData } from '../../orders/ReviewDetailScreen';
 import { useTheme, ThemeColors } from '../../../lib/core/themeContext';
 import { sanitizeDisplayName } from '../../../lib/core/textNormalize';
+import {
+  normalizeOrderStatus,
+  OrderStatus,
+} from '../../../lib/commerce/orderStatusStore';
 import { InAppNotificationRow } from '../../../lib/notifications/pushService';
+
+const NIA_COIN_SVG = require('../../../assets/coin.svg');
 
 type NotifFilter = 'all' | 'orders' | 'social' | 'wallet';
 
@@ -29,12 +33,17 @@ interface NotificationsTabProps {
   allSellers?: any[];
   listings?: any[];
   followedSellerIds?: string[];
+  currentSellerId?: string | null;
   onToggleFollow?: (sellerId: string, sellerName?: string) => void;
   onPressNotification?: (notif: InAppNotificationRow) => void;
+  onOpenOrderDetail?: (order: OrderDetailData) => void;
+  onOpenReviewDetail?: (review: ReviewDetailData) => void;
+  onCallBackOrder?: (order: OrderDetailData) => void;
   onMarkAllRead?: () => void;
   loading?: boolean;
   refreshing: boolean;
   onRefresh: () => void;
+  isPagerDragging?: boolean;
   onScroll?: (e: any) => void;
 }
 
@@ -98,10 +107,84 @@ const getListingCover = (listing: any): string | null => {
   return listing.image_url || null;
 };
 
-const parseBuyerFromLeadNotes = (notes?: string | null): string | null => {
-  if (!notes) return null;
-  const match = String(notes).match(/Buyer:\s*([^|]+)/i);
-  return match && match[1] ? match[1].trim() : null;
+const normalizePhoneMatchKey = (raw?: string | null): string => {
+  const digits = String(raw || '').replace(/[^0-9]/g, '');
+  if (digits.length < 7) return '';
+  return digits.slice(-9);
+};
+
+interface ParsedOrderNotes {
+  quantity: number;
+  fulfillment: 'Pickup' | 'Delivery' | null;
+  buyerName: string | null;
+  quickTags: string[];
+  customNote: string | null;
+}
+
+const parseOrderNotes = (rawNotes?: string | null): ParsedOrderNotes => {
+  let quantity = 1;
+  let fulfillment: 'Pickup' | 'Delivery' | null = null;
+  let buyerName: string | null = null;
+  let quickTags: string[] = [];
+  const noteParts: string[] = [];
+
+  if (!rawNotes) {
+    return { quantity, fulfillment, buyerName, quickTags, customNote: null };
+  }
+
+  const segments = String(rawNotes)
+    .split('|')
+    .map((s) => s.trim())
+    .filter(Boolean);
+
+  for (const seg of segments) {
+    const qtyMatch = seg.match(/^Qty:\s*(\d+)$/i);
+    if (qtyMatch) {
+      const parsed = parseInt(qtyMatch[1], 10);
+      if (Number.isFinite(parsed) && parsed > 0) quantity = parsed;
+      continue;
+    }
+
+    const fulMatch = seg.match(/^Fulfillment:\s*(.+)$/i);
+    if (fulMatch) {
+      const val = fulMatch[1].toLowerCase();
+      if (val.includes('pickup')) fulfillment = 'Pickup';
+      else if (val.includes('delivery')) fulfillment = 'Delivery';
+      continue;
+    }
+
+    const buyerMatch = seg.match(/^Buyer:\s*(.+)$/i);
+    if (buyerMatch) {
+      buyerName = buyerMatch[1].trim() || null;
+      continue;
+    }
+
+    const tagsMatch = seg.match(/^Tags:\s*(.+)$/i);
+    if (tagsMatch) {
+      quickTags = tagsMatch[1]
+        .split(',')
+        .map((t) => t.trim())
+        .filter(Boolean);
+      continue;
+    }
+
+    const notesMatch = seg.match(/^Notes:\s*(.+)$/i);
+    if (notesMatch) {
+      const n = notesMatch[1].trim();
+      if (n) noteParts.push(n);
+      continue;
+    }
+
+    noteParts.push(seg);
+  }
+
+  return {
+    quantity,
+    fulfillment,
+    buyerName,
+    quickTags,
+    customNote: noteParts.length > 0 ? noteParts.join(' · ') : null,
+  };
 };
 
 const parseFollowerNameFromBody = (body?: string | null): string | null => {
@@ -113,18 +196,65 @@ const parseFollowerNameFromBody = (body?: string | null): string | null => {
   return null;
 };
 
-const dialPhone = (phone?: string | null, fallbackName?: string) => {
-  const cleaned = String(phone || '').trim();
-  if (!cleaned) {
-    Alert.alert(
-      'Phone Unavailable',
-      `${fallbackName || 'This user'} has not added a public phone number yet.`
-    );
-    return;
+const parseRatingFromText = (
+  title?: string | null,
+  body?: string | null
+): number | null => {
+  const combined = `${title || ''} ${body || ''}`;
+  const match =
+    combined.match(/([1-5])\s*★/) ||
+    combined.match(/\b([1-5])\s*(?:stars?|\/\s*5)\b/i);
+  if (!match) return null;
+  const num = parseInt(match[1], 10);
+  return num >= 1 && num <= 5 ? num : null;
+};
+
+const parseReviewerNameFromBody = (body?: string | null): string | null => {
+  const raw = String(body || '').trim();
+  if (!raw) return null;
+  const ratedIdx = raw.toLowerCase().indexOf(' rated your store');
+  if (ratedIdx > 0) {
+    return raw.slice(0, ratedIdx).trim();
   }
-  Linking.openURL(`tel:${cleaned}`).catch(() => {
-    Alert.alert('Dial Failed', `Could not start phone call to ${cleaned}.`);
-  });
+  const colonIdx = raw.indexOf(':');
+  if (colonIdx > 1 && colonIdx < 50) {
+    return raw.slice(0, colonIdx).trim();
+  }
+  return null;
+};
+
+const extractReviewPreview = (
+  body?: string | null,
+  reviewerName?: string | null
+): string | null => {
+  const raw = String(body || '').trim();
+  if (!raw) return null;
+  if (/rated your store\s+[1-5]\s+stars?\.?$/i.test(raw)) {
+    return null;
+  }
+  const colonIdx = raw.indexOf(':');
+  let cleaned = raw;
+  if (colonIdx > 0 && colonIdx < 60) {
+    const prefix = raw.slice(0, colonIdx).trim().toLowerCase();
+    const target = String(reviewerName || '').trim().toLowerCase();
+    if (
+      !target ||
+      prefix === target ||
+      target.includes(prefix) ||
+      prefix.includes(target)
+    ) {
+      cleaned = raw.slice(colonIdx + 1).trim();
+    }
+  }
+  cleaned = cleaned.replace(/^"+|"+$/g, '').trim();
+  return cleaned || null;
+};
+
+const parseCoinsAmountFromBody = (body?: string | null): number | null => {
+  const match = String(body || '').match(/([0-9,]+)\s+nia\s+coins?/i);
+  if (!match) return null;
+  const parsed = parseInt(match[1].replace(/,/g, ''), 10);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : null;
 };
 
 const getSystemVisual = (
@@ -151,11 +281,17 @@ const getSystemVisual = (
         color: '#0EA5E9',
         bg: isDark ? 'rgba(14, 165, 233, 0.18)' : '#F0F9FF',
       };
+    case 'call':
+      return {
+        icon: 'call-outline',
+        color: defaultIconColor,
+        bg: isDark ? 'rgba(148, 163, 184, 0.16)' : '#F1F5F9',
+      };
     case 'order':
       return {
-        icon: 'bag-handle',
-        color: '#2563EB',
-        bg: isDark ? 'rgba(37, 99, 235, 0.18)' : '#EFF6FF',
+        icon: 'bag-handle-outline',
+        color: defaultIconColor,
+        bg: isDark ? 'rgba(148, 163, 184, 0.16)' : '#F1F5F9',
       };
     default:
       return {
@@ -166,36 +302,57 @@ const getSystemVisual = (
   }
 };
 
+const getOrderStatusPillStyle = (
+  status: OrderStatus,
+  isDark: boolean
+): { label: string; bg: string; color: string } | null => {
+  switch (status) {
+    case 'confirmed':
+      return {
+        label: 'Confirmed',
+        bg: isDark ? 'rgba(59, 130, 246, 0.22)' : 'rgba(37, 99, 235, 0.12)',
+        color: isDark ? '#60A5FA' : '#2563EB',
+      };
+    case 'completed':
+      return {
+        label: 'Completed',
+        bg: isDark ? 'rgba(16, 185, 129, 0.22)' : 'rgba(5, 150, 105, 0.12)',
+        color: isDark ? '#34D399' : '#059669',
+      };
+    case 'declined':
+      return {
+        label: 'Declined',
+        bg: isDark ? 'rgba(239, 68, 68, 0.2)' : 'rgba(220, 38, 38, 0.1)',
+        color: isDark ? '#F87171' : '#DC2626',
+      };
+    default:
+      return null;
+  }
+};
+
 export const NotificationsTab: React.FC<NotificationsTabProps> = ({
   leads,
   notifications = [],
   allSellers = [],
   listings = [],
   followedSellerIds = [],
+  currentSellerId = null,
   onToggleFollow,
   onPressNotification,
+  onOpenOrderDetail,
+  onOpenReviewDetail,
+  onCallBackOrder,
   onMarkAllRead,
   loading = false,
   refreshing,
   onRefresh,
+  isPagerDragging = false,
   onScroll,
 }) => {
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useTheme();
   const styles = useMemo(() => createStyles(colors, isDark), [colors, isDark]);
   const [notifFilter, setNotifFilter] = useState<NotifFilter>('all');
-  const [selectedOrderDetail, setSelectedOrderDetail] = useState<{
-    isDirectOrder: boolean;
-    itemTitle: string;
-    priceLabel: string;
-    productImage: string | null;
-    buyerName: string;
-    buyerPhone: string | null;
-    location: string | null;
-    notes: string | null;
-    timeLabel: string;
-    notifForFallback?: InAppNotificationRow;
-  } | null>(null);
 
   const triggerHaptic = () => {
     try {
@@ -203,18 +360,22 @@ export const NotificationsTab: React.FC<NotificationsTabProps> = ({
     } catch {}
   };
 
-  const sellerById = useMemo(() => {
-    const map = new Map<string, any>();
-    allSellers.forEach((s) => {
-      if (s?.id) map.set(String(s.id), s);
-    });
-    listings.forEach((l) => {
-      const s = l?.sellers;
-      if (s?.id && !map.has(String(s.id))) {
-        map.set(String(s.id), s);
+  const { sellerById, sellerByPhone } = useMemo(() => {
+    const idMap = new Map<string, any>();
+    const phoneMap = new Map<string, any>();
+    const addSeller = (s: any) => {
+      if (!s) return;
+      if (s.id && !idMap.has(String(s.id))) {
+        idMap.set(String(s.id), s);
       }
-    });
-    return map;
+      const pk1 = normalizePhoneMatchKey(s.phone);
+      if (pk1 && !phoneMap.has(pk1)) phoneMap.set(pk1, s);
+      const pk2 = normalizePhoneMatchKey(s.whatsapp_phone);
+      if (pk2 && !phoneMap.has(pk2)) phoneMap.set(pk2, s);
+    };
+    allSellers.forEach(addSeller);
+    listings.forEach((l) => addSeller(l?.sellers));
+    return { sellerById: idMap, sellerByPhone: phoneMap };
   }, [allSellers, listings]);
 
   const listingById = useMemo(() => {
@@ -224,6 +385,27 @@ export const NotificationsTab: React.FC<NotificationsTabProps> = ({
     });
     return map;
   }, [listings]);
+
+  const { orderImageByListingId, orderImageByTitle } = useMemo(() => {
+    const idMap = new Map<string, string>();
+    const titleMap = new Map<string, string>();
+    notifications.forEach((n) => {
+      if (String(n.type || '') !== 'order') return;
+      const p = n.data || {};
+      const img = p.listingImage ? String(p.listingImage) : '';
+      if (!img) return;
+      if (p.listingId && !idMap.has(String(p.listingId))) {
+        idMap.set(String(p.listingId), img);
+      }
+      if (p.listingTitle) {
+        const key = String(p.listingTitle).toLowerCase().trim();
+        if (key && !titleMap.has(key)) {
+          titleMap.set(key, img);
+        }
+      }
+    });
+    return { orderImageByListingId: idMap, orderImageByTitle: titleMap };
+  }, [notifications]);
 
   const unreadCount = useMemo(
     () => notifications.filter((n) => !n.is_read).length,
@@ -257,15 +439,33 @@ export const NotificationsTab: React.FC<NotificationsTabProps> = ({
           (t === 'wallet' || t === 'boost' || t === 'verification' || t === 'system'));
       if (!matchesFilter) return;
 
-      // Avoid duplicate order rows when direct lead already exists with full Call Buyer details
+      // Avoid duplicate order rows when direct lead already exists with full details
       const notifTs = notif.created_at ? new Date(notif.created_at).getTime() : Date.now();
+      const notifOrderId = notif.data?.orderId ? String(notif.data.orderId) : '';
       const notifListingId = notif.data?.listingId ? String(notif.data.listingId) : '';
-      if (t === 'order' && notifListingId && includeLead) {
+      const bodyStr = String(notif.body || '');
+      const bodyLower = bodyStr.toLowerCase();
+      const bodyQuotedTitle = bodyStr.match(/"([^"]+)"/)?.[1] || '';
+      const notifTitleKey = String(notif.data?.listingTitle || bodyQuotedTitle)
+        .toLowerCase()
+        .trim();
+      const isBuyerOrderStatusUpdate = Boolean(notif.data?.orderStatus);
+      if (t === 'order' && includeLead && !isBuyerOrderStatusUpdate) {
         const hasMatchingLead = leads.some((lead) => {
-          const leadListingId = lead?.matched_listing_id ? String(lead.matched_listing_id) : '';
-          if (!leadListingId || leadListingId !== notifListingId) return false;
+          if (notifOrderId && String(lead.id) === notifOrderId) {
+            return true;
+          }
           const leadTs = lead?.created_at ? new Date(lead.created_at).getTime() : 0;
-          return Math.abs(leadTs - notifTs) <= 90 * 1000;
+          if (Math.abs(leadTs - notifTs) > 5 * 60 * 1000) return false;
+          const leadListingId = lead?.matched_listing_id ? String(lead.matched_listing_id) : '';
+          if (notifListingId && leadListingId && leadListingId === notifListingId) {
+            return true;
+          }
+          const leadTitleKey = String(lead?.item_requested || '').toLowerCase().trim();
+          if (notifTitleKey && leadTitleKey && leadTitleKey === notifTitleKey) {
+            return true;
+          }
+          return Boolean(leadTitleKey.length >= 2 && bodyLower.includes(leadTitleKey));
         });
         if (hasMatchingLead) return;
       }
@@ -303,16 +503,7 @@ export const NotificationsTab: React.FC<NotificationsTabProps> = ({
   }
 
   return (
-    <ScrollView
-      style={{ flex: 1, backgroundColor: colors.bg }}
-      contentContainerStyle={[styles.scrollContent, { paddingBottom: 110 + insets.bottom }]}
-      refreshControl={
-        <RefreshControl refreshing={refreshing} onRefresh={onRefresh} tintColor={colors.textPrimary} />
-      }
-      showsVerticalScrollIndicator={false}
-      onScroll={onScroll}
-      scrollEventThrottle={16}
-    >
+    <View style={{ flex: 1, backgroundColor: colors.bg }}>
       <View style={styles.notificationsHeaderCard}>
         <View style={styles.headerTitleRow}>
           <Text style={styles.notificationsTitle}>Notifications</Text>
@@ -352,6 +543,24 @@ export const NotificationsTab: React.FC<NotificationsTabProps> = ({
         </View>
       </View>
 
+      <ScrollView
+        style={{ flex: 1 }}
+        contentContainerStyle={[styles.scrollContent, { paddingBottom: 110 + insets.bottom }]}
+        refreshControl={
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={onRefresh}
+            tintColor={colors.textPrimary}
+            colors={[colors.textPrimary]}
+            progressBackgroundColor={colors.surfaceElevated}
+          />
+        }
+        scrollEnabled={!isPagerDragging}
+        showsVerticalScrollIndicator={false}
+        onScroll={onScroll}
+        scrollEventThrottle={16}
+      >
+
       {timelineSections.map((section) => (
         <View key={section.label} style={styles.sectionBlock}>
           <Text style={styles.notifSectionLabel}>{section.label}</Text>
@@ -360,38 +569,98 @@ export const NotificationsTab: React.FC<NotificationsTabProps> = ({
             if (entry.kind === 'lead') {
               const lead = entry.lead;
               const isDirectOrder = lead.source === 'app-order' || lead.status === 'direct_order';
+              const orderStatus = normalizeOrderStatus(lead.order_status);
+              const statusPill = isDirectOrder
+                ? getOrderStatusPillStyle(orderStatus, isDark)
+                : null;
               const listingId = lead.matched_listing_id ? String(lead.matched_listing_id) : '';
               const matchedListing = listingId ? listingById.get(listingId) : null;
-              const productImage = getListingCover(matchedListing);
+              const itemTitle = lead.item_requested || matchedListing?.title || lead.query_text || 'your product';
+              const parsed = parseOrderNotes(lead.notes);
+              const buyerIdFromLead = lead.buyer_id ? String(lead.buyer_id) : null;
+              const buyerPhone = lead.buyer_phone ? String(lead.buyer_phone).trim() : null;
+              const matchedBuyer =
+                (buyerIdFromLead ? sellerById.get(buyerIdFromLead) : null) ||
+                (buyerPhone ? sellerByPhone.get(normalizePhoneMatchKey(buyerPhone)) : null) ||
+                null;
               const buyerName = sanitizeDisplayName(
-                parseBuyerFromLeadNotes(lead.notes) || lead.buyer_phone || 'A buyer',
+                parsed.buyerName || matchedBuyer?.full_name || buyerPhone || 'A buyer',
                 'A buyer'
               );
-              const itemTitle = lead.item_requested || matchedListing?.title || lead.query_text || 'your product';
-              const priceLabel = lead.budget_tzs ? formatTzs(lead.budget_tzs) : '';
+              const productImage =
+                getListingCover(matchedListing) ||
+                (listingId ? orderImageByListingId.get(listingId) : null) ||
+                orderImageByTitle.get(String(itemTitle).toLowerCase().trim()) ||
+                null;
+              const totalPriceNum =
+                typeof lead.budget_tzs === 'number' && lead.budget_tzs > 0
+                  ? lead.budget_tzs
+                  : null;
+              const unitRaw = matchedListing?.price_tzs ?? matchedListing?.price ?? null;
+              const unitPriceNum =
+                typeof unitRaw === 'number' && unitRaw > 0
+                  ? unitRaw
+                  : parseInt(String(unitRaw ?? '').replace(/[^0-9]/g, ''), 10) ||
+                    (totalPriceNum && parsed.quantity > 0
+                      ? Math.round(totalPriceNum / parsed.quantity)
+                      : null);
+              const priceLabel = totalPriceNum ? formatTzs(totalPriceNum) : '';
               const timeStr = formatInstaTime(lead.created_at);
+              const cleanedLocation = lead.location
+                ? String(lead.location).replace(/^(Meet & )?Pickup\s*\((.+)\)$/i, '$2').trim()
+                : null;
 
-              const handleOpenLeadModal = () => {
-                triggerHaptic();
-                setSelectedOrderDetail({
-                  isDirectOrder,
-                  itemTitle,
-                  priceLabel,
-                  productImage,
-                  buyerName,
-                  buyerPhone: lead.buyer_phone || null,
-                  location: lead.location || null,
-                  notes: lead.notes || (lead.query_text && lead.query_text !== itemTitle ? lead.query_text : null),
-                  timeLabel: timeStr,
-                });
+              const customNote =
+                parsed.customNote ||
+                (!isDirectOrder && lead.query_text && lead.query_text !== itemTitle
+                  ? lead.query_text
+                  : null);
+
+              const orderDetail: OrderDetailData = {
+                id: String(lead.id),
+                leadId: String(lead.id),
+                orderStatus,
+                isDirectOrder,
+                itemTitle,
+                priceLabel,
+                unitPriceNum,
+                totalPriceNum,
+                quantity: parsed.quantity,
+                fulfillment:
+                  parsed.fulfillment ||
+                  (String(lead.location || '').toLowerCase().includes('pickup')
+                    ? 'Pickup'
+                    : null),
+                productImage,
+                listingId: listingId || null,
+                matchedListing: matchedListing || null,
+                buyerId: buyerIdFromLead || (matchedBuyer?.id ? String(matchedBuyer.id) : null),
+                buyerName,
+                buyerAvatar: matchedBuyer?.avatar_url || null,
+                buyerPhone: buyerPhone || matchedBuyer?.phone || matchedBuyer?.whatsapp_phone || null,
+                buyerVerified: Boolean(matchedBuyer?.is_verified),
+                buyerLocation: matchedBuyer?.location || null,
+                buyerObj: matchedBuyer || null,
+                location:
+                  cleanedLocation && cleanedLocation.toLowerCase() !== 'pickup'
+                    ? cleanedLocation
+                    : null,
+                quickTags: parsed.quickTags,
+                buyerNote: customNote,
+                timeLabel: timeStr,
               };
+
+              const canCallBack = Boolean(orderDetail.buyerPhone || orderDetail.buyerId);
 
               return (
                 <TouchableOpacity
                   key={entry.id}
                   style={styles.instaRow}
                   activeOpacity={0.78}
-                  onPress={handleOpenLeadModal}
+                  onPress={() => {
+                    triggerHaptic();
+                    onOpenOrderDetail?.(orderDetail);
+                  }}
                 >
                   {productImage ? (
                     <Image
@@ -400,46 +669,102 @@ export const NotificationsTab: React.FC<NotificationsTabProps> = ({
                       contentFit="cover"
                       cachePolicy="memory-disk"
                     />
+                  ) : orderDetail.buyerAvatar ? (
+                    <Image
+                      source={{ uri: orderDetail.buyerAvatar }}
+                      style={styles.avatarLeft}
+                      contentFit="cover"
+                      cachePolicy="memory-disk"
+                    />
                   ) : (
-                    <View
-                      style={[
-                        styles.iconCircleLeft,
-                        { backgroundColor: isDark ? 'rgba(37, 99, 235, 0.18)' : '#EFF6FF' },
-                      ]}
-                    >
+                    <View style={styles.neutralIconCircleLeft}>
                       <Ionicons
-                        name={isDirectOrder ? 'bag-handle' : 'sparkles'}
+                        name={isDirectOrder ? 'bag-handle-outline' : 'sparkles-outline'}
                         size={20}
-                        color={isDirectOrder ? '#2563EB' : '#059669'}
+                        color={colors.textPrimary}
                       />
                     </View>
                   )}
 
-                  <Text style={styles.rowInlineText} numberOfLines={3}>
-                    <Text style={styles.rowBoldText}>{buyerName}</Text>
-                    {isDirectOrder ? ' ordered ' : ' requested '}
-                    <Text style={styles.rowBoldText}>{itemTitle}</Text>
-                    {priceLabel ? ` (${priceLabel})` : ''}.{' '}
-                    <Text style={styles.rowTimeText}>{timeStr}</Text>
-                  </Text>
-
-                  <TouchableOpacity
-                    style={styles.orderCallBtn}
-                    onPress={(e) => {
-                      e.stopPropagation?.();
-                      triggerHaptic();
-                      if (lead.buyer_phone) {
-                        dialPhone(lead.buyer_phone, buyerName);
-                      } else {
-                        handleOpenLeadModal();
-                      }
-                    }}
-                    activeOpacity={0.8}
-                  >
-                    <Text style={styles.orderCallBtnText}>
-                      {lead.buyer_phone ? 'Call' : 'View'}
+                  <View style={styles.rowTextColumn}>
+                    <Text style={styles.rowInlineTextNested} numberOfLines={3}>
+                      <Text style={styles.rowBoldText}>{buyerName}</Text>
+                      {isDirectOrder ? ' ordered ' : ' requested '}
+                      {parsed.quantity > 1 ? `${parsed.quantity}× ` : ''}
+                      <Text style={styles.rowBoldText}>{itemTitle}</Text>
+                      {priceLabel ? ` (${priceLabel})` : ''}.{' '}
+                      <Text style={styles.rowTimeText}>{timeStr}</Text>
                     </Text>
-                  </TouchableOpacity>
+                    {statusPill && (
+                      <View
+                        style={[
+                          styles.inlineStatusPill,
+                          { backgroundColor: statusPill.bg },
+                        ]}
+                      >
+                        <Text
+                          style={[
+                            styles.inlineStatusPillText,
+                            { color: statusPill.color },
+                          ]}
+                        >
+                          {statusPill.label}
+                        </Text>
+                      </View>
+                    )}
+                  </View>
+
+                  {isDirectOrder ? (
+                    orderStatus === 'pending' ? (
+                      <TouchableOpacity
+                        style={styles.orderReviewBtn}
+                        onPress={(e) => {
+                          e.stopPropagation?.();
+                          triggerHaptic();
+                          onOpenOrderDetail?.(orderDetail);
+                        }}
+                        activeOpacity={0.82}
+                      >
+                        <Text style={styles.orderReviewBtnText}>Review</Text>
+                      </TouchableOpacity>
+                    ) : orderStatus === 'confirmed' ? (
+                      <TouchableOpacity
+                        style={styles.orderCallBtn}
+                        onPress={(e) => {
+                          e.stopPropagation?.();
+                          triggerHaptic();
+                          if (canCallBack && onCallBackOrder) {
+                            onCallBackOrder(orderDetail);
+                          } else {
+                            onOpenOrderDetail?.(orderDetail);
+                          }
+                        }}
+                        activeOpacity={0.8}
+                      >
+                        <Text style={styles.orderCallBtnText}>
+                          {canCallBack ? 'Call Back' : 'View'}
+                        </Text>
+                      </TouchableOpacity>
+                    ) : null
+                  ) : (
+                    <TouchableOpacity
+                      style={styles.orderCallBtn}
+                      onPress={(e) => {
+                        e.stopPropagation?.();
+                        triggerHaptic();
+                        if (canCallBack && onCallBackOrder) {
+                          onCallBackOrder(orderDetail);
+                        } else {
+                          onOpenOrderDetail?.(orderDetail);
+                        }
+                      }}
+                      activeOpacity={0.8}
+                    >
+                      <Text style={styles.orderCallBtnText}>
+                        {canCallBack ? 'Call Back' : 'View'}
+                      </Text>
+                    </TouchableOpacity>
+                  )}
                 </TouchableOpacity>
               );
             }
@@ -516,38 +841,242 @@ export const NotificationsTab: React.FC<NotificationsTabProps> = ({
               );
             }
 
-            // 2. ORDER NOTIFICATION (real product image on left | straight inline copy | Call / View)
+            // 2. ORDER NOTIFICATION (buyer-side status update OR seller-side incoming order)
             if (type === 'order') {
               const listingId = payload.listingId ? String(payload.listingId) : '';
               const matchedListing = listingId ? listingById.get(listingId) : null;
-              const productImage = payload.listingImage || getListingCover(matchedListing);
-              const buyerName = sanitizeDisplayName(payload.buyerName || 'A buyer', 'A buyer');
               const listingTitle = payload.listingTitle || matchedListing?.title || 'your product';
-              const priceLabel = payload.priceTzs ? formatTzs(payload.priceTzs) : '';
-              const buyerPhone = payload.buyerPhone || null;
+              const actorId = notif.actor_id ? String(notif.actor_id) : '';
+              const buyerStatusUpdate = payload.orderStatus
+                ? String(payload.orderStatus).toLowerCase()
+                : '';
 
-              const openOrderDetailCard = () => {
-                triggerHaptic();
-                setSelectedOrderDetail({
+              if (
+                buyerStatusUpdate === 'confirmed' ||
+                buyerStatusUpdate === 'completed' ||
+                buyerStatusUpdate === 'declined'
+              ) {
+                const statusPill = getOrderStatusPillStyle(
+                  buyerStatusUpdate as OrderStatus,
+                  isDark
+                );
+                const sellerId =
+                  actorId || (payload.sellerId ? String(payload.sellerId) : '');
+                const sellerActor = sellerId ? sellerById.get(sellerId) : null;
+                const sellerName = sanitizeDisplayName(
+                  payload.actorName || sellerActor?.full_name || 'Seller',
+                  'Seller'
+                );
+                const sellerAvatar =
+                  payload.actorAvatar || sellerActor?.avatar_url || null;
+                const productImage =
+                  payload.listingImage ||
+                  getListingCover(matchedListing) ||
+                  orderImageByTitle.get(String(listingTitle).toLowerCase().trim()) ||
+                  null;
+                const totalPriceNum =
+                  typeof payload.priceTzs === 'number' && payload.priceTzs > 0
+                    ? payload.priceTzs
+                    : matchedListing?.price_tzs
+                      ? Number(matchedListing.price_tzs)
+                      : null;
+                const priceLabel = totalPriceNum ? formatTzs(totalPriceNum) : '';
+
+                const buyerOrderDetail: OrderDetailData = {
+                  id: payload.orderId ? String(payload.orderId) : String(notif.id),
+                  leadId: payload.orderId ? String(payload.orderId) : null,
+                  viewerRole: 'buyer',
+                  orderStatus: buyerStatusUpdate as OrderStatus,
                   isDirectOrder: true,
                   itemTitle: listingTitle,
                   priceLabel,
+                  unitPriceNum: totalPriceNum,
+                  totalPriceNum,
+                  quantity: 1,
+                  fulfillment: null,
                   productImage,
-                  buyerName,
-                  buyerPhone,
-                  location: matchedListing?.location || null,
-                  notes: notif.body || null,
+                  listingId: listingId || null,
+                  matchedListing: matchedListing || null,
+                  buyerId: null,
+                  buyerName: '',
+                  buyerAvatar: null,
+                  buyerPhone: null,
+                  sellerId: sellerId || null,
+                  sellerName,
+                  sellerAvatar,
+                  sellerPhone:
+                    sellerActor?.phone || sellerActor?.whatsapp_phone || null,
+                  sellerVerified: Boolean(sellerActor?.is_verified),
+                  sellerLocation: sellerActor?.location || null,
+                  sellerObj:
+                    sellerActor ||
+                    (sellerId
+                      ? {
+                          id: sellerId,
+                          full_name: sellerName,
+                          avatar_url: sellerAvatar,
+                        }
+                      : null),
+                  location:
+                    matchedListing?.location || sellerActor?.location || null,
+                  quickTags: [],
+                  buyerNote: null,
                   timeLabel: timeStr,
                   notifForFallback: notif,
-                });
+                };
+
+                return (
+                  <TouchableOpacity
+                    key={entry.id}
+                    style={[styles.instaRow, unreadBg]}
+                    activeOpacity={0.78}
+                    onPress={() => {
+                      triggerHaptic();
+                      if (onOpenOrderDetail) {
+                        onOpenOrderDetail({
+                          ...buyerOrderDetail,
+                          autoOpenRating: false,
+                        });
+                      } else {
+                        onPressNotification?.(notif);
+                      }
+                    }}
+                  >
+                    {productImage ? (
+                      <Image
+                        source={{ uri: productImage }}
+                        style={styles.productThumbLeft}
+                        contentFit="cover"
+                        cachePolicy="memory-disk"
+                      />
+                    ) : sellerAvatar ? (
+                      <Image
+                        source={{ uri: sellerAvatar }}
+                        style={styles.avatarLeft}
+                        contentFit="cover"
+                        cachePolicy="memory-disk"
+                      />
+                    ) : (
+                      <View style={styles.neutralIconCircleLeft}>
+                        <Ionicons
+                          name="bag-handle-outline"
+                          size={20}
+                          color={colors.textPrimary}
+                        />
+                      </View>
+                    )}
+
+                    <View style={styles.rowTextColumn}>
+                      <Text style={styles.rowInlineTextNested} numberOfLines={3}>
+                        {notif.body}{' '}
+                        <Text style={styles.rowTimeText}>{timeStr}</Text>
+                      </Text>
+                      {statusPill && (
+                        <View
+                          style={[
+                            styles.inlineStatusPill,
+                            { backgroundColor: statusPill.bg },
+                          ]}
+                        >
+                          <Text
+                            style={[
+                              styles.inlineStatusPillText,
+                              { color: statusPill.color },
+                            ]}
+                          >
+                            {statusPill.label}
+                          </Text>
+                        </View>
+                      )}
+                    </View>
+
+                    <TouchableOpacity
+                      style={styles.orderCallBtn}
+                      onPress={(e) => {
+                        e.stopPropagation?.();
+                        triggerHaptic();
+                        if (onOpenOrderDetail) {
+                          onOpenOrderDetail({
+                            ...buyerOrderDetail,
+                            autoOpenRating: buyerStatusUpdate === 'completed',
+                          });
+                        } else {
+                          onPressNotification?.(notif);
+                        }
+                      }}
+                      activeOpacity={0.8}
+                    >
+                      <Text style={styles.orderCallBtnText}>
+                        {buyerStatusUpdate === 'completed' ? 'Rate' : 'View'}
+                      </Text>
+                    </TouchableOpacity>
+                  </TouchableOpacity>
+                );
+              }
+
+              const buyerPhoneRaw = payload.buyerPhone ? String(payload.buyerPhone).trim() : null;
+              const buyerFromId = actorId ? sellerById.get(actorId) : null;
+              const buyerFromPhone = buyerPhoneRaw
+                ? sellerByPhone.get(normalizePhoneMatchKey(buyerPhoneRaw))
+                : null;
+              const matchedBuyer = buyerFromId || buyerFromPhone || null;
+              const buyerName = sanitizeDisplayName(
+                payload.buyerName || matchedBuyer?.full_name || 'A buyer',
+                'A buyer'
+              );
+              const buyerAvatar = payload.actorAvatar || matchedBuyer?.avatar_url || null;
+              const productImage =
+                payload.listingImage ||
+                getListingCover(matchedListing) ||
+                orderImageByTitle.get(String(listingTitle).toLowerCase().trim()) ||
+                null;
+              const totalPriceNum =
+                typeof payload.priceTzs === 'number' && payload.priceTzs > 0
+                  ? payload.priceTzs
+                  : null;
+              const priceLabel = totalPriceNum ? formatTzs(totalPriceNum) : '';
+              const resolvedBuyerPhone =
+                buyerPhoneRaw || matchedBuyer?.phone || matchedBuyer?.whatsapp_phone || null;
+
+              const orderDetail: OrderDetailData = {
+                id: String(notif.id),
+                leadId: payload.orderId ? String(payload.orderId) : null,
+                orderStatus: 'pending',
+                isDirectOrder: true,
+                itemTitle: listingTitle,
+                priceLabel,
+                unitPriceNum: totalPriceNum,
+                totalPriceNum,
+                quantity: 1,
+                fulfillment: null,
+                productImage,
+                listingId: listingId || null,
+                matchedListing: matchedListing || null,
+                buyerId: matchedBuyer?.id ? String(matchedBuyer.id) : actorId || null,
+                buyerName,
+                buyerAvatar,
+                buyerPhone: resolvedBuyerPhone,
+                buyerVerified: Boolean(matchedBuyer?.is_verified),
+                buyerLocation: matchedBuyer?.location || null,
+                buyerObj: matchedBuyer || null,
+                location: matchedListing?.location || null,
+                quickTags: [],
+                buyerNote: notif.body || null,
+                timeLabel: timeStr,
+                notifForFallback: notif,
               };
+
+              const canCallBack = Boolean(orderDetail.buyerPhone || orderDetail.buyerId);
 
               return (
                 <TouchableOpacity
                   key={entry.id}
                   style={[styles.instaRow, unreadBg]}
                   activeOpacity={0.78}
-                  onPress={openOrderDetailCard}
+                  onPress={() => {
+                    triggerHaptic();
+                    onOpenOrderDetail?.(orderDetail);
+                  }}
                 >
                   {productImage ? (
                     <Image
@@ -556,14 +1085,16 @@ export const NotificationsTab: React.FC<NotificationsTabProps> = ({
                       contentFit="cover"
                       cachePolicy="memory-disk"
                     />
+                  ) : buyerAvatar ? (
+                    <Image
+                      source={{ uri: buyerAvatar }}
+                      style={styles.avatarLeft}
+                      contentFit="cover"
+                      cachePolicy="memory-disk"
+                    />
                   ) : (
-                    <View
-                      style={[
-                        styles.iconCircleLeft,
-                        { backgroundColor: isDark ? 'rgba(37, 99, 235, 0.18)' : '#EFF6FF' },
-                      ]}
-                    >
-                      <Ionicons name="bag-handle" size={20} color="#2563EB" />
+                    <View style={styles.neutralIconCircleLeft}>
+                      <Ionicons name="bag-handle-outline" size={20} color={colors.textPrimary} />
                     </View>
                   )}
 
@@ -582,36 +1113,66 @@ export const NotificationsTab: React.FC<NotificationsTabProps> = ({
                   </Text>
 
                   <TouchableOpacity
-                    style={styles.orderCallBtn}
+                    style={styles.orderReviewBtn}
                     onPress={(e) => {
                       e.stopPropagation?.();
                       triggerHaptic();
-                      if (buyerPhone) {
-                        dialPhone(buyerPhone, buyerName);
-                      } else {
-                        openOrderDetailCard();
-                      }
+                      onOpenOrderDetail?.(orderDetail);
                     }}
-                    activeOpacity={0.8}
+                    activeOpacity={0.82}
                   >
-                    <Text style={styles.orderCallBtnText}>{buyerPhone ? 'Call' : 'View'}</Text>
+                    <Text style={styles.orderReviewBtnText}>Review</Text>
                   </TouchableOpacity>
                 </TouchableOpacity>
               );
             }
 
-            // 3. REVIEW NOTIFICATION (reviewer avatar left | inline text | product thumbnail right)
-            if (type === 'review') {
+            // 2b. MISSED CALL NOTIFICATION
+            if (type === 'call') {
               const actorId = notif.actor_id ? String(notif.actor_id) : '';
-              const sellerObj = actorId ? sellerById.get(actorId) : null;
-              const actorAvatar = payload.actorAvatar || sellerObj?.avatar_url || null;
-              const reviewerName = sanitizeDisplayName(
-                payload.actorName || sellerObj?.full_name || 'A buyer',
+              const matchedCaller = actorId
+                ? sellerById.get(actorId)
+                : payload.actorPhone
+                ? sellerByPhone.get(normalizePhoneMatchKey(payload.actorPhone))
+                : null;
+              const callerAvatar = payload.actorAvatar || matchedCaller?.avatar_url || null;
+              const callerName = sanitizeDisplayName(
+                payload.actorName || matchedCaller?.full_name || 'A buyer',
                 'A buyer'
               );
+              const callerPhone =
+                payload.actorPhone || matchedCaller?.phone || matchedCaller?.whatsapp_phone || null;
               const listingId = payload.listingId ? String(payload.listingId) : '';
               const matchedListing = listingId ? listingById.get(listingId) : null;
               const productImage = payload.listingImage || getListingCover(matchedListing);
+
+              const callBackData: OrderDetailData = {
+                id: String(notif.id),
+                orderStatus: 'pending',
+                isDirectOrder: false,
+                itemTitle: payload.listingTitle || matchedListing?.title || 'NIA Voice Call',
+                priceLabel: matchedListing?.price_tzs ? formatTzs(matchedListing.price_tzs) : '',
+                unitPriceNum: null,
+                totalPriceNum: null,
+                quantity: 1,
+                fulfillment: null,
+                productImage,
+                listingId: listingId || null,
+                matchedListing: matchedListing || null,
+                buyerId: matchedCaller?.id ? String(matchedCaller.id) : actorId || null,
+                buyerName: callerName,
+                buyerAvatar: callerAvatar,
+                buyerPhone: callerPhone,
+                buyerVerified: Boolean(matchedCaller?.is_verified),
+                buyerLocation: matchedCaller?.location || null,
+                buyerObj: matchedCaller || null,
+                location: null,
+                quickTags: [],
+                buyerNote: notif.body || null,
+                timeLabel: timeStr,
+                notifForFallback: notif,
+              };
+              const canCallBack = Boolean(callBackData.buyerPhone || callBackData.buyerId);
 
               return (
                 <TouchableOpacity
@@ -620,8 +1181,128 @@ export const NotificationsTab: React.FC<NotificationsTabProps> = ({
                   activeOpacity={0.78}
                   onPress={() => {
                     triggerHaptic();
-                    onPressNotification?.(notif);
+                    if (canCallBack && onCallBackOrder) {
+                      onCallBackOrder(callBackData);
+                    } else {
+                      onPressNotification?.(notif);
+                    }
                   }}
+                >
+                  {callerAvatar ? (
+                    <Image
+                      source={{ uri: callerAvatar }}
+                      style={styles.avatarLeft}
+                      contentFit="cover"
+                      cachePolicy="memory-disk"
+                    />
+                  ) : (
+                    <DefaultUserAvatar size={44} />
+                  )}
+
+                  <Text style={styles.rowInlineText} numberOfLines={3}>
+                    {notif.body || `${callerName} tried calling you.`}{' '}
+                    <Text style={styles.rowTimeText}>{timeStr}</Text>
+                  </Text>
+
+                  {canCallBack && (
+                    <TouchableOpacity
+                      style={styles.orderCallBtn}
+                      onPress={(e) => {
+                        e.stopPropagation?.();
+                        triggerHaptic();
+                        onCallBackOrder?.(callBackData);
+                      }}
+                      activeOpacity={0.8}
+                    >
+                      <Text style={styles.orderCallBtnText}>Call Back</Text>
+                    </TouchableOpacity>
+                  )}
+                </TouchableOpacity>
+              );
+            }
+
+            // 3. REVIEW NOTIFICATION (reviewer avatar left | stars + preview | thumbnail or View)
+            if (type === 'review') {
+              const actorId = notif.actor_id ? String(notif.actor_id) : '';
+              const sellerObj =
+                (actorId ? sellerById.get(actorId) : null) ||
+                (payload.actorPhone
+                  ? sellerByPhone.get(normalizePhoneMatchKey(payload.actorPhone))
+                  : null) ||
+                null;
+              const actorAvatar = payload.actorAvatar || sellerObj?.avatar_url || null;
+              const reviewerName = sanitizeDisplayName(
+                payload.actorName ||
+                  sellerObj?.full_name ||
+                  parseReviewerNameFromBody(notif.body) ||
+                  'A buyer',
+                'A buyer'
+              );
+              const listingId = payload.listingId ? String(payload.listingId) : '';
+              const matchedListing = listingId ? listingById.get(listingId) : null;
+              const productImage = payload.listingImage || getListingCover(matchedListing);
+              const listingTitle =
+                payload.listingTitle || matchedListing?.title || null;
+              const listingPriceRaw =
+                matchedListing?.price_tzs ?? matchedListing?.price ?? null;
+              const listingPriceNum =
+                typeof listingPriceRaw === 'number' && listingPriceRaw > 0
+                  ? listingPriceRaw
+                  : parseInt(String(listingPriceRaw ?? '').replace(/[^0-9]/g, ''), 10) ||
+                    null;
+
+              const rawRating =
+                typeof payload.rating === 'number' && payload.rating > 0
+                  ? payload.rating
+                  : parseRatingFromText(notif.title, notif.body);
+              const resolvedRating =
+                rawRating && rawRating >= 1 && rawRating <= 5
+                  ? Math.round(rawRating)
+                  : null;
+              const previewNote =
+                (payload.reviewComment
+                  ? String(payload.reviewComment).replace(/\s*\n+\s*/g, ' · ').trim()
+                  : null) || extractReviewPreview(notif.body, reviewerName);
+
+              const reviewDetail: ReviewDetailData = {
+                id: String(notif.id),
+                reviewId: payload.reviewId ? String(payload.reviewId) : null,
+                sellerId: currentSellerId || (notif.recipient_id ? String(notif.recipient_id) : null),
+                listingId: listingId || null,
+                matchedListing: matchedListing || null,
+                itemTitle: listingTitle,
+                priceLabel: listingPriceNum ? formatTzs(listingPriceNum) : null,
+                productImage,
+                rating: resolvedRating,
+                comment: payload.reviewComment
+                  ? String(payload.reviewComment)
+                  : previewNote,
+                reviewerId: sellerObj?.id ? String(sellerObj.id) : actorId || null,
+                reviewerName,
+                reviewerAvatar: actorAvatar,
+                reviewerVerified: Boolean(sellerObj?.is_verified),
+                reviewerLocation: sellerObj?.location || null,
+                reviewerObj: sellerObj || null,
+                timeLabel: timeStr,
+                createdAt: notif.created_at || null,
+                notifForFallback: notif,
+              };
+
+              const handleOpenReview = () => {
+                triggerHaptic();
+                if (onOpenReviewDetail) {
+                  onOpenReviewDetail(reviewDetail);
+                } else {
+                  onPressNotification?.(notif);
+                }
+              };
+
+              return (
+                <TouchableOpacity
+                  key={entry.id}
+                  style={[styles.instaRow, unreadBg]}
+                  activeOpacity={0.78}
+                  onPress={handleOpenReview}
                 >
                   {actorAvatar ? (
                     <Image
@@ -634,25 +1315,58 @@ export const NotificationsTab: React.FC<NotificationsTabProps> = ({
                     <DefaultUserAvatar size={44} />
                   )}
 
-                  <Text style={styles.rowInlineText} numberOfLines={3}>
-                    {payload.rating ? (
-                      <>
-                        <Text style={styles.rowBoldText}>{reviewerName}</Text>
-                        {` left a ${payload.rating}★ review. `}
-                      </>
-                    ) : (
-                      `${notif.body} `
-                    )}
-                    <Text style={styles.rowTimeText}>{timeStr}</Text>
-                  </Text>
+                  <View style={styles.rowTextColumn}>
+                    <Text style={styles.rowInlineTextNested} numberOfLines={2}>
+                      <Text style={styles.rowBoldText}>{reviewerName}</Text>
+                      {listingTitle ? (
+                        <>
+                          {' reviewed '}
+                          <Text style={styles.rowBoldText}>{listingTitle}</Text>
+                          {'. '}
+                        </>
+                      ) : (
+                        ' rated your store. '
+                      )}
+                      <Text style={styles.rowTimeText}>{timeStr}</Text>
+                    </Text>
 
-                  {productImage && (
+                    {(resolvedRating !== null || Boolean(previewNote)) && (
+                      <View style={styles.reviewMetaRow}>
+                        {resolvedRating !== null && (
+                          <View style={styles.reviewStarPill}>
+                            <Ionicons name="star" size={11} color="#F59E0B" />
+                            <Text style={styles.reviewStarPillText}>
+                              {resolvedRating}
+                            </Text>
+                          </View>
+                        )}
+                        {Boolean(previewNote) && (
+                          <Text style={styles.reviewPreviewText} numberOfLines={1}>
+                            &ldquo;{previewNote}&rdquo;
+                          </Text>
+                        )}
+                      </View>
+                    )}
+                  </View>
+
+                  {productImage ? (
                     <Image
                       source={{ uri: productImage }}
                       style={styles.productThumbRight}
                       contentFit="cover"
                       cachePolicy="memory-disk"
                     />
+                  ) : (
+                    <TouchableOpacity
+                      style={styles.orderCallBtn}
+                      onPress={(e) => {
+                        e.stopPropagation?.();
+                        handleOpenReview();
+                      }}
+                      activeOpacity={0.8}
+                    >
+                      <Text style={styles.orderCallBtnText}>View</Text>
+                    </TouchableOpacity>
                   )}
                 </TouchableOpacity>
               );
@@ -702,7 +1416,61 @@ export const NotificationsTab: React.FC<NotificationsTabProps> = ({
               );
             }
 
-            // 5. WALLET / VERIFICATION / SYSTEM (clean inline row)
+            // 5. WALLET NOTIFICATION (branded coin icon left | Option 3 copy | View button)
+            if (type === 'wallet') {
+              const resolvedCoins =
+                typeof payload.coinsAmount === 'number' && payload.coinsAmount > 0
+                  ? Math.round(payload.coinsAmount)
+                  : parseCoinsAmountFromBody(notif.body);
+
+              return (
+                <TouchableOpacity
+                  key={entry.id}
+                  style={[styles.instaRow, unreadBg]}
+                  activeOpacity={0.78}
+                  onPress={() => {
+                    triggerHaptic();
+                    onPressNotification?.(notif);
+                  }}
+                >
+                  <Image
+                    source={NIA_COIN_SVG}
+                    style={styles.coinIconLeft}
+                    contentFit="contain"
+                  />
+
+                  {resolvedCoins !== null ? (
+                    <Text style={styles.rowInlineText} numberOfLines={3}>
+                      {'New '}
+                      <Text style={styles.rowBoldText}>
+                        {`${resolvedCoins.toLocaleString()} Nia Coins`}
+                      </Text>
+                      {' added to your wallet. '}
+                      <Text style={styles.rowTimeText}>{timeStr}</Text>
+                    </Text>
+                  ) : (
+                    <Text style={styles.rowInlineText} numberOfLines={3}>
+                      {notif.body || notif.title}{' '}
+                      <Text style={styles.rowTimeText}>{timeStr}</Text>
+                    </Text>
+                  )}
+
+                  <TouchableOpacity
+                    style={styles.orderCallBtn}
+                    onPress={(e) => {
+                      e.stopPropagation?.();
+                      triggerHaptic();
+                      onPressNotification?.(notif);
+                    }}
+                    activeOpacity={0.8}
+                  >
+                    <Text style={styles.orderCallBtnText}>View</Text>
+                  </TouchableOpacity>
+                </TouchableOpacity>
+              );
+            }
+
+            // 6. VERIFICATION / SYSTEM (clean inline row)
             const visual = getSystemVisual(type, isDark, colors.textPrimary);
             return (
               <TouchableOpacity
@@ -743,169 +1511,21 @@ export const NotificationsTab: React.FC<NotificationsTabProps> = ({
           </Text>
         </View>
       )}
-
-      {/* PROPER ORDER DETAILS MODAL CARD */}
-      <Modal
-        visible={Boolean(selectedOrderDetail)}
-        transparent
-        animationType="fade"
-        statusBarTranslucent
-        onRequestClose={() => setSelectedOrderDetail(null)}
-      >
-        <TouchableWithoutFeedback onPress={() => setSelectedOrderDetail(null)}>
-          <View style={styles.orderModalBackdrop}>
-            <TouchableWithoutFeedback>
-              <View style={styles.orderModalCard}>
-                {/* Header */}
-                <View style={styles.orderModalHeader}>
-                  <View style={styles.orderModalBadge}>
-                    <Ionicons
-                      name={selectedOrderDetail?.isDirectOrder ? 'bag-handle' : 'sparkles'}
-                      size={16}
-                      color={colors.textPrimary}
-                    />
-                    <Text style={styles.orderModalHeaderTitle}>
-                      {selectedOrderDetail?.isDirectOrder ? 'Order Details' : 'Buyer Inquiry'}
-                    </Text>
-                  </View>
-                  <TouchableOpacity
-                    style={styles.orderModalCloseIconBtn}
-                    onPress={() => setSelectedOrderDetail(null)}
-                    hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-                  >
-                    <Ionicons name="close" size={20} color={colors.textMuted} />
-                  </TouchableOpacity>
-                </View>
-
-                {/* Product Summary Strip */}
-                <View style={styles.orderProductStrip}>
-                  {selectedOrderDetail?.productImage ? (
-                    <Image
-                      source={{ uri: selectedOrderDetail.productImage }}
-                      style={styles.orderModalProductImg}
-                      contentFit="cover"
-                      cachePolicy="memory-disk"
-                    />
-                  ) : (
-                    <View
-                      style={[
-                        styles.orderModalProductImg,
-                        { alignItems: 'center', justifyContent: 'center' },
-                      ]}
-                    >
-                      <Ionicons name="cube-outline" size={24} color={colors.textMuted} />
-                    </View>
-                  )}
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.orderModalItemTitle} numberOfLines={2}>
-                      {selectedOrderDetail?.itemTitle || 'Product Item'}
-                    </Text>
-                    {Boolean(selectedOrderDetail?.priceLabel) && (
-                      <Text style={styles.orderModalPrice}>{selectedOrderDetail?.priceLabel}</Text>
-                    )}
-                  </View>
-                </View>
-
-                {/* Structured Info Rows */}
-                <View style={styles.orderInfoList}>
-                  <View style={styles.orderInfoRow}>
-                    <Ionicons name="person-outline" size={16} color={colors.textMuted} />
-                    <Text style={styles.orderInfoLabel}>Buyer</Text>
-                    <Text style={styles.orderInfoValue} numberOfLines={1}>
-                      {selectedOrderDetail?.buyerName || 'Customer'}
-                    </Text>
-                  </View>
-
-                  <View style={styles.orderInfoRow}>
-                    <Ionicons name="call-outline" size={16} color={colors.textMuted} />
-                    <Text style={styles.orderInfoLabel}>Phone</Text>
-                    <Text style={styles.orderInfoValue}>
-                      {selectedOrderDetail?.buyerPhone || 'Not provided'}
-                    </Text>
-                  </View>
-
-                  {Boolean(selectedOrderDetail?.location) && (
-                    <View style={styles.orderInfoRow}>
-                      <Ionicons name="location-outline" size={16} color={colors.textMuted} />
-                      <Text style={styles.orderInfoLabel}>Location</Text>
-                      <Text style={styles.orderInfoValue} numberOfLines={2}>
-                        {selectedOrderDetail?.location}
-                      </Text>
-                    </View>
-                  )}
-
-                  {Boolean(selectedOrderDetail?.notes) && (
-                    <View style={styles.orderInfoRow}>
-                      <Ionicons name="document-text-outline" size={16} color={colors.textMuted} />
-                      <Text style={styles.orderInfoLabel}>Details</Text>
-                      <Text style={styles.orderInfoValue} numberOfLines={3}>
-                        {selectedOrderDetail?.notes}
-                      </Text>
-                    </View>
-                  )}
-
-                  <View style={styles.orderInfoRow}>
-                    <Ionicons name="time-outline" size={16} color={colors.textMuted} />
-                    <Text style={styles.orderInfoLabel}>Received</Text>
-                    <Text style={styles.orderInfoValue}>{selectedOrderDetail?.timeLabel}</Text>
-                  </View>
-                </View>
-
-                {/* Actions */}
-                <View style={styles.orderModalActions}>
-                  <TouchableOpacity
-                    style={styles.orderModalSecondaryBtn}
-                    onPress={() => {
-                      const fallbackNotif = selectedOrderDetail?.notifForFallback;
-                      setSelectedOrderDetail(null);
-                      if (fallbackNotif) {
-                        onPressNotification?.(fallbackNotif);
-                      }
-                    }}
-                    activeOpacity={0.8}
-                  >
-                    <Text style={styles.orderModalSecondaryText}>
-                      {selectedOrderDetail?.notifForFallback ? 'View Post' : 'Close'}
-                    </Text>
-                  </TouchableOpacity>
-
-                  {Boolean(selectedOrderDetail?.buyerPhone) && (
-                    <TouchableOpacity
-                      style={styles.orderModalPrimaryBtn}
-                      onPress={() => {
-                        const phone = selectedOrderDetail?.buyerPhone;
-                        const name = selectedOrderDetail?.buyerName;
-                        setSelectedOrderDetail(null);
-                        dialPhone(phone, name);
-                      }}
-                      activeOpacity={0.85}
-                    >
-                      <Ionicons name="call" size={16} color={colors.primaryText} />
-                      <Text style={styles.orderModalPrimaryText}>Call Buyer</Text>
-                    </TouchableOpacity>
-                  )}
-                </View>
-              </View>
-            </TouchableWithoutFeedback>
-          </View>
-        </TouchableWithoutFeedback>
-      </Modal>
-    </ScrollView>
+      </ScrollView>
+    </View>
   );
 };
 
 const createStyles = (colors: ThemeColors, isDark: boolean) =>
   StyleSheet.create({
     scrollContent: {
-      paddingTop: 8,
+      paddingTop: 4,
     },
     notificationsHeaderCard: {
       paddingHorizontal: 16,
-      paddingVertical: 14,
+      paddingTop: 14,
+      paddingBottom: 10,
       backgroundColor: colors.bg,
-      borderBottomWidth: 1,
-      borderBottomColor: colors.borderSubtle,
-      marginBottom: 8,
     },
     headerTitleRow: {
       flexDirection: 'row',
@@ -1000,11 +1620,73 @@ const createStyles = (colors: ThemeColors, isDark: boolean) =>
       alignItems: 'center',
       justifyContent: 'center',
     },
+    coinIconLeft: {
+      width: 44,
+      height: 44,
+    },
+    neutralIconCircleLeft: {
+      width: 46,
+      height: 46,
+      borderRadius: 10,
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.borderSubtle,
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
     rowInlineText: {
       flex: 1,
       fontSize: 13.5,
       lineHeight: 18.5,
       color: colors.textPrimary,
+    },
+    rowInlineTextNested: {
+      fontSize: 13.5,
+      lineHeight: 18.5,
+      color: colors.textPrimary,
+    },
+    rowTextColumn: {
+      flex: 1,
+      justifyContent: 'center',
+    },
+    inlineStatusPill: {
+      alignSelf: 'flex-start',
+      marginTop: 5,
+      paddingHorizontal: 8,
+      paddingVertical: 2.5,
+      borderRadius: 10,
+    },
+    inlineStatusPillText: {
+      fontSize: 11,
+      fontWeight: '700',
+    },
+    reviewMetaRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      marginTop: 5,
+      gap: 7,
+    },
+    reviewStarPill: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 3,
+      paddingHorizontal: 7,
+      paddingVertical: 2,
+      borderRadius: 10,
+      backgroundColor: isDark
+        ? 'rgba(245, 158, 11, 0.2)'
+        : 'rgba(245, 158, 11, 0.14)',
+    },
+    reviewStarPillText: {
+      fontSize: 11,
+      fontWeight: '800',
+      color: isDark ? '#FBBF24' : '#D97706',
+    },
+    reviewPreviewText: {
+      flex: 1,
+      fontSize: 12.5,
+      fontWeight: '500',
+      color: colors.textSecondary,
     },
     rowBoldText: {
       fontWeight: '700',
@@ -1029,145 +1711,35 @@ const createStyles = (colors: ThemeColors, isDark: boolean) =>
       fontSize: 12.5,
       fontWeight: '700',
     },
-    orderCallBtn: {
-      backgroundColor: isDark ? 'rgba(255, 255, 255, 0.08)' : '#FFFFFF',
-      borderWidth: 1.5,
-      borderColor: isDark ? 'rgba(255, 255, 255, 0.45)' : '#0F172A',
-      paddingHorizontal: 16,
+    orderReviewBtn: {
+      backgroundColor: colors.primaryBg,
+      paddingHorizontal: 14,
       height: 32,
       borderRadius: 8,
       alignItems: 'center',
       justifyContent: 'center',
-      minWidth: 74,
+      minWidth: 82,
+    },
+    orderReviewBtnText: {
+      color: colors.primaryText,
+      fontSize: 12.5,
+      fontWeight: '700',
+    },
+    orderCallBtn: {
+      backgroundColor: isDark ? 'rgba(255, 255, 255, 0.08)' : '#FFFFFF',
+      borderWidth: 1.5,
+      borderColor: isDark ? 'rgba(255, 255, 255, 0.45)' : '#0F172A',
+      paddingHorizontal: 14,
+      height: 32,
+      borderRadius: 8,
+      alignItems: 'center',
+      justifyContent: 'center',
+      minWidth: 82,
     },
     orderCallBtnText: {
       color: colors.textPrimary,
       fontSize: 12.5,
       fontWeight: '700',
-    },
-    orderModalBackdrop: {
-      flex: 1,
-      backgroundColor: 'rgba(15, 23, 42, 0.56)',
-      alignItems: 'center',
-      justifyContent: 'center',
-      paddingHorizontal: 20,
-    },
-    orderModalCard: {
-      width: '100%',
-      maxWidth: 380,
-      backgroundColor: colors.cardBg,
-      borderRadius: 20,
-      borderWidth: 1,
-      borderColor: colors.border,
-      padding: 18,
-    },
-    orderModalHeader: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'space-between',
-      marginBottom: 14,
-    },
-    orderModalBadge: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 7,
-    },
-    orderModalHeaderTitle: {
-      fontSize: 16,
-      fontWeight: '800',
-      color: colors.textPrimary,
-    },
-    orderModalCloseIconBtn: {
-      width: 30,
-      height: 30,
-      borderRadius: 15,
-      backgroundColor: colors.surface,
-      alignItems: 'center',
-      justifyContent: 'center',
-    },
-    orderProductStrip: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      gap: 12,
-      padding: 10,
-      borderRadius: 14,
-      backgroundColor: colors.surface,
-      borderWidth: 1,
-      borderColor: colors.borderSubtle,
-      marginBottom: 14,
-    },
-    orderModalProductImg: {
-      width: 54,
-      height: 54,
-      borderRadius: 10,
-      backgroundColor: colors.bg,
-    },
-    orderModalItemTitle: {
-      fontSize: 14,
-      fontWeight: '700',
-      color: colors.textPrimary,
-      marginBottom: 3,
-    },
-    orderModalPrice: {
-      fontSize: 13.5,
-      fontWeight: '800',
-      color: '#059669',
-    },
-    orderInfoList: {
-      gap: 10,
-      marginBottom: 18,
-    },
-    orderInfoRow: {
-      flexDirection: 'row',
-      alignItems: 'flex-start',
-      gap: 8,
-    },
-    orderInfoLabel: {
-      width: 66,
-      fontSize: 12.5,
-      fontWeight: '600',
-      color: colors.textMuted,
-    },
-    orderInfoValue: {
-      flex: 1,
-      fontSize: 13,
-      fontWeight: '600',
-      color: colors.textPrimary,
-      lineHeight: 18,
-    },
-    orderModalActions: {
-      flexDirection: 'row',
-      gap: 10,
-    },
-    orderModalSecondaryBtn: {
-      flex: 1,
-      height: 44,
-      borderRadius: 12,
-      backgroundColor: colors.surface,
-      borderWidth: 1,
-      borderColor: colors.border,
-      alignItems: 'center',
-      justifyContent: 'center',
-    },
-    orderModalSecondaryText: {
-      fontSize: 13.5,
-      fontWeight: '700',
-      color: colors.textPrimary,
-    },
-    orderModalPrimaryBtn: {
-      flex: 1.4,
-      height: 44,
-      borderRadius: 12,
-      backgroundColor: colors.primaryBg,
-      flexDirection: 'row',
-      alignItems: 'center',
-      justifyContent: 'center',
-      gap: 6,
-    },
-    orderModalPrimaryText: {
-      fontSize: 13.5,
-      fontWeight: '700',
-      color: colors.primaryText,
     },
     unreadDot: {
       width: 8,

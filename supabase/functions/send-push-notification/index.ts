@@ -49,6 +49,10 @@ Deno.serve(async (req: Request) => {
     const data = bodyJson?.data && typeof bodyJson.data === 'object' ? bodyJson.data : {};
     const channelId = String(bodyJson?.channel_id || 'default').trim();
     const saveInApp = bodyJson?.save_in_app !== false;
+    const requestedSound = bodyJson?.sound ? String(bodyJson.sound).trim() : '';
+    const sound =
+      requestedSound ||
+      (type === 'call' && !saveInApp ? 'incoming_ring.wav' : 'nia_notif.wav');
 
     if (!recipientSellerId || !title || !body) {
       return new Response(
@@ -103,7 +107,7 @@ Deno.serve(async (req: Request) => {
           type,
           title,
           body,
-          data: { ...data, type },
+          data: { ...data, type, recipientSellerId },
         });
       } catch (inAppErr) {
         console.warn('notifications insert warning:', inAppErr);
@@ -139,15 +143,59 @@ Deno.serve(async (req: Request) => {
       });
     }
 
-    const messages = validTokens.map((to) => ({
-      to,
-      sound: 'default',
-      priority: 'high',
-      channelId,
-      title,
-      body,
-      data: { ...data, type },
-    }));
+    // Detect tokens shared by multiple accounts on the same device so push titles identify the target account
+    const tokenAccountMap = new Map<string, Set<string>>();
+    try {
+      const { data: sharedRows } = await supabaseAdmin
+        .from('user_push_tokens')
+        .select('expo_push_token, seller_id')
+        .in('expo_push_token', validTokens);
+
+      for (const row of sharedRows || []) {
+        const tok = String((row as any)?.expo_push_token || '').trim();
+        const sid = String((row as any)?.seller_id || '').trim();
+        if (!tok || !sid) continue;
+        let set = tokenAccountMap.get(tok);
+        if (!set) {
+          set = new Set<string>();
+          tokenAccountMap.set(tok, set);
+        }
+        set.add(sid);
+      }
+    } catch {}
+
+    const hasSharedToken = validTokens.some(
+      (tok) => (tokenAccountMap.get(tok)?.size || 0) > 1
+    );
+
+    let recipientName = '';
+    if (hasSharedToken) {
+      try {
+        const { data: sellerRow } = await supabaseAdmin
+          .from('sellers')
+          .select('full_name')
+          .eq('id', recipientSellerId)
+          .maybeSingle();
+        recipientName = String(sellerRow?.full_name || '').trim();
+      } catch {}
+    }
+
+    const messages = validTokens.map((to) => {
+      const isSharedDevice = (tokenAccountMap.get(to)?.size || 0) > 1;
+      const shouldPrefix =
+        isSharedDevice &&
+        recipientName.length > 0 &&
+        !title.toLowerCase().includes(recipientName.toLowerCase());
+      return {
+        to,
+        sound,
+        priority: 'high',
+        channelId,
+        title: shouldPrefix ? `[${recipientName}] ${title}` : title,
+        body,
+        data: { ...data, type, recipientSellerId },
+      };
+    });
 
     const deadTokens: string[] = [];
     let sentCount = 0;

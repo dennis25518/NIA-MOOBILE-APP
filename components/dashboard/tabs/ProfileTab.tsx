@@ -31,6 +31,7 @@ interface ProfileTabProps {
   loading?: boolean;
   refreshing?: boolean;
   onRefresh?: () => void;
+  isPagerDragging?: boolean;
   onOpenEditProfile: () => void;
   onOpenSettings: () => void;
   onOpenAnalytics: () => void;
@@ -48,6 +49,9 @@ interface ProfileTabProps {
   onOpenCreateStoryCamera?: () => void;
   allListings?: any[];
   allSellers?: SellerProfile[];
+  onOpenConnections?: (tab: 'followers' | 'following') => void;
+  onOpenAccountSwitcher?: () => void;
+  savedAccountsCount?: number;
   renderInlineListingDetail?: (listing: any, onCloseDetail: () => void) => React.ReactNode;
 }
 
@@ -87,6 +91,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
   loading = false,
   refreshing: externalRefreshing,
   onRefresh: onExternalRefresh,
+  isPagerDragging = false,
   onOpenEditProfile,
   onOpenSettings,
   onOpenAnalytics,
@@ -104,6 +109,8 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
   onOpenCreateStoryCamera,
   allListings = [],
   allSellers = [],
+  onOpenConnections,
+  onOpenAccountSwitcher,
   renderInlineListingDetail,
 }) => {
   const insets = useSafeAreaInsets();
@@ -145,6 +152,10 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
 
   const handleOpenConnections = (tab: 'followers' | 'following') => {
     triggerHaptic(Haptics.ImpactFeedbackStyle.Light);
+    if (onOpenConnections) {
+      onOpenConnections(tab);
+      return;
+    }
     setConnectionsInitialTab(tab);
     setConnectionsModalVisible(true);
   };
@@ -172,6 +183,33 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.bg }}>
+      {/* TOP BAR: Fixed Add/Switch Account (+) Top Left & Settings Menu Top Right */}
+      <View style={styles.profileTopBar}>
+        <TouchableOpacity
+          style={styles.profileSettingsGearBtn}
+          onPress={() => {
+            triggerHaptic();
+            onOpenAccountSwitcher?.();
+          }}
+          activeOpacity={0.7}
+          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          accessibilityLabel="Switch or add account"
+        >
+          <Ionicons name="add" size={30} color={colors.textPrimary} />
+        </TouchableOpacity>
+        <TouchableOpacity
+          style={styles.profileSettingsGearBtn}
+          onPress={() => {
+            triggerHaptic();
+            onOpenSettings();
+          }}
+          activeOpacity={0.7}
+          hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+        >
+          <Ionicons name="menu" size={28} color={colors.textPrimary} />
+        </TouchableOpacity>
+      </View>
+
       <ScrollView
         ref={scrollViewRef}
         contentContainerStyle={[
@@ -179,6 +217,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
           { paddingTop: 2, paddingBottom: 110 + insets.bottom },
         ]}
         showsVerticalScrollIndicator={false}
+        scrollEnabled={!isPagerDragging}
         onScroll={onScroll}
         scrollEventThrottle={16}
         refreshControl={
@@ -190,21 +229,6 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
           />
         }
       >
-        {/* TOP BAR: Settings Gear on Top Right */}
-        <View style={styles.profileTopBar}>
-          <View style={{ width: 40 }} />
-          <TouchableOpacity
-            style={styles.profileSettingsGearBtn}
-            onPress={() => {
-              triggerHaptic();
-              onOpenSettings();
-            }}
-            activeOpacity={0.7}
-            hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
-          >
-            <Ionicons name="menu" size={28} color={colors.textPrimary} />
-          </TouchableOpacity>
-        </View>
 
         {/* CENTERED PROFILE SECTION */}
         <View style={styles.profileCenterSection}>
@@ -337,12 +361,9 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
         {myListings.length === 0 ? (
           <View style={styles.profileEmptyPosts}>
             <View style={styles.profileEmptyIconCircle}>
-              <Ionicons name="camera-outline" size={38} color="#94A3B8" />
+              <Ionicons name="camera-outline" size={34} color={colors.textMuted} />
             </View>
-            <Text style={styles.profileEmptyTitle}>No Posts Yet</Text>
-            <Text style={styles.profileEmptySub}>
-              When you share product listings, they will appear in your profile grid.
-            </Text>
+            <Text style={styles.profileEmptyTitle}>No posts yet</Text>
             <TouchableOpacity
               style={styles.profileCreatePostBtn}
               onPress={() => {
@@ -351,8 +372,8 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
               }}
               activeOpacity={0.85}
             >
-              <Ionicons name="add" size={16} color="#FFFFFF" style={{ marginRight: 6 }} />
-              <Text style={styles.profileCreatePostBtnText}>Create Your First Post</Text>
+              <Ionicons name="add" size={16} color={colors.primaryText} style={{ marginRight: 5 }} />
+              <Text style={styles.profileCreatePostBtnText}>Start Posting</Text>
             </TouchableOpacity>
           </View>
         ) : (
@@ -471,41 +492,43 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
         )}
       </ScrollView>
 
-      {/* FULL-PAGE FLOW: Followers & Following */}
-      <UserConnectionsPage
-        visible={connectionsModalVisible}
-        onClose={() => setConnectionsModalVisible(false)}
-        initialTab={connectionsInitialTab}
-        user={currentSeller}
-        isMyOwnProfile={true}
-        followedSellerIds={followedSellerIds}
-        onToggleFollow={onToggleFollow || (() => {})}
-        renderStackedProfile={(selected, onCloseProfile) => (
-          <PublicProfileModal
-            inline={true}
-            visible={true}
-            seller={selected}
-            onClose={onCloseProfile}
-            currentSeller={currentSeller}
-            sellerListings={allListings.filter(
-              (l) => String(l.seller_id || l.sellers?.id) === String(selected.id)
-            )}
-            allListings={allListings}
-            allSellers={allSellers}
-            isFollowing={followedSellerIds.includes(String(selected.id))}
-            followedSellerIds={followedSellerIds}
-            onToggleFollow={onToggleFollow || (() => {})}
-            onOpenListingDetail={onOpenListingDetail}
-            renderInlineListingDetail={renderInlineListingDetail}
-          />
-        )}
-        onSelectUser={(selected) => {
-          setConnectionsModalVisible(false);
-          if (onSelectSeller) {
-            onSelectSeller(selected, connectionsInitialTab);
-          }
-        }}
-      />
+      {/* FULL-PAGE FLOW: Followers & Following (fallback if not hoisted to root) */}
+      {!onOpenConnections && (
+        <UserConnectionsPage
+          visible={connectionsModalVisible}
+          onClose={() => setConnectionsModalVisible(false)}
+          initialTab={connectionsInitialTab}
+          user={currentSeller}
+          isMyOwnProfile={true}
+          followedSellerIds={followedSellerIds}
+          onToggleFollow={onToggleFollow || (() => {})}
+          renderStackedProfile={(selected, onCloseProfile) => (
+            <PublicProfileModal
+              inline={true}
+              visible={true}
+              seller={selected}
+              onClose={onCloseProfile}
+              currentSeller={currentSeller}
+              sellerListings={allListings.filter(
+                (l) => String(l.seller_id || l.sellers?.id) === String(selected.id)
+              )}
+              allListings={allListings}
+              allSellers={allSellers}
+              isFollowing={followedSellerIds.includes(String(selected.id))}
+              followedSellerIds={followedSellerIds}
+              onToggleFollow={onToggleFollow || (() => {})}
+              onOpenListingDetail={onOpenListingDetail}
+              renderInlineListingDetail={renderInlineListingDetail}
+            />
+          )}
+          onSelectUser={(selected) => {
+            setConnectionsModalVisible(false);
+            if (onSelectSeller) {
+              onSelectSeller(selected, connectionsInitialTab);
+            }
+          }}
+        />
+      )}
 
       {/* PROFILE STORY VIEWER */}
       <StoryViewerModal
@@ -556,8 +579,9 @@ const createStyles = (colors: ThemeColors) =>
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 16,
-    paddingTop: 8,
-    marginBottom: 4,
+    paddingTop: 6,
+    paddingBottom: 4,
+    backgroundColor: colors.bg,
   },
   profileSettingsGearBtn: {
     padding: 6,
@@ -849,13 +873,6 @@ const createStyles = (colors: ThemeColors) =>
     fontSize: 18,
     fontWeight: '800',
     color: colors.textPrimary,
-    marginBottom: 6,
-  },
-  profileEmptySub: {
-    fontSize: 13,
-    color: colors.textSecondary,
-    textAlign: 'center',
-    lineHeight: 18,
     marginBottom: 18,
   },
   profileCreatePostBtn: {

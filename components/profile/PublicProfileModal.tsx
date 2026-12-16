@@ -1,6 +1,10 @@
 import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
+  Animated,
+  BackHandler,
+  Easing,
   Modal,
+  PanResponder,
   View,
   Text,
   StyleSheet,
@@ -25,6 +29,8 @@ import { DefaultUserAvatar } from '../common/DefaultUserAvatar';
 import { CenteredConfirmDialog } from '../common/CenteredConfirmDialog';
 import { UserConnectionsPage } from './UserConnectionsPage';
 import { SuggestedSellersCarousel, SuggestedSellerItem } from '../feed/SuggestedSellersCarousel';
+import { CallOptionsSheet } from '../calls/CallOptionsSheet';
+import { useVoiceCall } from '../../lib/calls/voiceCallContext';
 import { useTheme, ThemeColors } from '../../lib/core/themeContext';
 import { sanitizeDisplayName, sanitizePlainText } from '../../lib/core/textNormalize';
 import { supabase } from '../../lib/core/supabase';
@@ -35,6 +41,14 @@ import {
   subscribeToBlockChanges,
   unblockSeller,
 } from '../../lib/auth/blockService';
+import {
+  fetchMutualFollowers,
+  getCachedMutualFollowers,
+  getCachedSellerPostsCount,
+  MutualFollowersResult,
+  setCachedMutualFollowers,
+  setCachedSellerPostsCount,
+} from '../../lib/auth/followService';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 
@@ -45,6 +59,10 @@ const visitedProfileCache = new Map<
     bio: string | null;
     followersCount: number;
     followingCount: number;
+    phone?: string | null;
+    whatsappPhone?: string | null;
+    postsCount?: number;
+    listings?: any[];
   }
 >();
 
@@ -257,7 +275,7 @@ export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
     LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
     setShowSuggestedTray((prev) => !prev);
   };
-  const [connectionsInitialTab, setConnectionsInitialTab] = useState<'followers' | 'following'>('followers');
+  const [connectionsInitialTab, setConnectionsInitialTab] = useState<'mutual' | 'followers' | 'following'>('followers');
   const [showOptionsMenu, setShowOptionsMenu] = useState(false);
   const [showBlockDialog, setShowBlockDialog] = useState(false);
   const [isBlocking, setIsBlocking] = useState(false);
@@ -279,6 +297,7 @@ export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
     setShowBlockDialog(false);
     setIsBlocking(false);
     setIsUnblocking(false);
+    setShowCallSheet(false);
   }, [seller?.id, visible]);
 
   // Restore connections page when navigating back from visited profile
@@ -295,12 +314,17 @@ export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
     [allSellers, activeSellerId]
   );
 
+  const { activeCall, startInAppCall } = useVoiceCall();
+  const [showCallSheet, setShowCallSheet] = useState(false);
+
   const [liveSnapshot, setLiveSnapshot] = useState<{
     sellerId: string;
     followersCount: number;
     followingCount: number;
     category: string | null;
     bio: string | null;
+    phone?: string | null;
+    whatsappPhone?: string | null;
   } | null>(null);
   const [followDelta, setFollowDelta] = useState<{ sellerId: string; delta: number }>({
     sellerId: '',
@@ -313,6 +337,21 @@ export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
   const [refreshing, setRefreshing] = useState(false);
 
   const cachedProfile = activeSellerId ? visitedProfileCache.get(activeSellerId) : undefined;
+  const mutualsCacheKey =
+    currentSeller?.id && activeSellerId ? `${currentSeller.id}:${activeSellerId}` : '';
+  const [mutualsSnapshot, setMutualsSnapshot] = useState<{
+    key: string;
+    data: MutualFollowersResult;
+  } | null>(null);
+  const activeMutuals: MutualFollowersResult = useMemo(() => {
+    if (!mutualsCacheKey || !currentSeller?.id || String(currentSeller.id) === activeSellerId) {
+      return { mutuals: [], totalCount: 0 };
+    }
+    if (mutualsSnapshot && mutualsSnapshot.key === mutualsCacheKey) {
+      return mutualsSnapshot.data;
+    }
+    return getCachedMutualFollowers(currentSeller.id, activeSellerId) ?? { mutuals: [], totalCount: 0 };
+  }, [mutualsCacheKey, currentSeller?.id, activeSellerId, mutualsSnapshot]);
   const activeLive =
     liveSnapshot && liveSnapshot.sellerId === activeSellerId ? liveSnapshot : null;
   const activeDelta = followDelta.sellerId === activeSellerId ? followDelta.delta : 0;
@@ -332,6 +371,32 @@ export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
     : directorySeller?.bio !== undefined
     ? directorySeller.bio || null
     : cachedProfile?.bio ?? null;
+
+  const resolvedSellerPhone = String(
+    activeLive?.phone ||
+      activeLive?.whatsappPhone ||
+      seller?.phone ||
+      seller?.whatsapp_phone ||
+      directorySeller?.phone ||
+      directorySeller?.whatsapp_phone ||
+      cachedProfile?.phone ||
+      cachedProfile?.whatsappPhone ||
+      ''
+  ).trim();
+
+  const hydratedSellerForCall = useMemo(() => {
+    if (!seller) return seller;
+    return {
+      ...seller,
+      phone: resolvedSellerPhone || null,
+      whatsapp_phone:
+        activeLive?.whatsappPhone ||
+        seller?.whatsapp_phone ||
+        directorySeller?.whatsapp_phone ||
+        cachedProfile?.whatsappPhone ||
+        null,
+    };
+  }, [seller, resolvedSellerPhone, activeLive?.whatsappPhone, directorySeller?.whatsapp_phone, cachedProfile?.whatsappPhone]);
 
   const baseFollowersCount = activeLive
     ? activeLive.followersCount
@@ -354,57 +419,96 @@ export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
   const displayListings =
     liveListingsSnapshot && liveListingsSnapshot.sellerId === activeSellerId
       ? liveListingsSnapshot.items
-      : sellerListings;
+      : cachedProfile?.listings ?? sellerListings;
 
-  const fetchLiveProfileData = useCallback(async (targetSellerId: string) => {
-    try {
-      const [sellerRes, listingsRes] = await Promise.all([
-        supabase
-          .from('sellers')
-          .select('*')
-          .eq('id', targetSellerId)
-          .maybeSingle(),
-        supabase
-          .from('listings')
-          .select(
-            '*, sellers:seller_id (id, full_name, avatar_url, location, is_verified, phone, whatsapp_phone, rating_score, followers_count, following_count, bio, category)'
-          )
-          .eq('seller_id', targetSellerId)
-          .order('created_at', { ascending: false })
-          .limit(80),
-      ]);
+  const prefetchedPostsCount = activeSellerId
+    ? getCachedSellerPostsCount(activeSellerId)
+    : undefined;
 
-      if (sellerRes.data) {
-        const snapshot = {
-          sellerId: targetSellerId,
-          followersCount: Math.max(0, Number(sellerRes.data.followers_count ?? 0)),
-          followingCount: Math.max(0, Number(sellerRes.data.following_count ?? 0)),
-          category: sellerRes.data.category || null,
-          bio: sellerRes.data.bio || null,
-        };
-        visitedProfileCache.set(targetSellerId, {
-          category: snapshot.category,
-          bio: snapshot.bio,
-          followersCount: snapshot.followersCount,
-          followingCount: snapshot.followingCount,
-        });
-        setLiveSnapshot(snapshot);
-        setFollowDelta((prev) =>
-          prev.sellerId === targetSellerId ? { sellerId: '', delta: 0 } : prev
-        );
+  const postsCount =
+    liveListingsSnapshot && liveListingsSnapshot.sellerId === activeSellerId
+      ? liveListingsSnapshot.items.length
+      : cachedProfile?.postsCount != null
+      ? cachedProfile.postsCount
+      : prefetchedPostsCount != null
+      ? prefetchedPostsCount
+      : displayListings.length;
+
+  const fetchLiveProfileData = useCallback(
+    async (targetSellerId: string) => {
+      try {
+        const viewerId = currentSeller?.id ? String(currentSeller.id) : '';
+        const shouldFetchMutuals = Boolean(viewerId && viewerId !== targetSellerId);
+        const excludeIds = viewerId ? [viewerId, ...blockedRelation.excludedIds] : [];
+
+        const [sellerRes, listingsRes, mutualsRes] = await Promise.all([
+          supabase.from('sellers').select('*').eq('id', targetSellerId).maybeSingle(),
+          supabase
+            .from('listings')
+            .select(
+              '*, sellers:seller_id (id, full_name, avatar_url, location, is_verified, phone, whatsapp_phone, rating_score, followers_count, following_count, bio, category)'
+            )
+            .eq('seller_id', targetSellerId)
+            .order('created_at', { ascending: false })
+            .limit(80),
+          shouldFetchMutuals
+            ? fetchMutualFollowers(targetSellerId, followedSellerIds, excludeIds)
+            : Promise.resolve<MutualFollowersResult | null>(null),
+        ]);
+
+        const nextListings =
+          !listingsRes.error && Array.isArray(listingsRes.data) ? listingsRes.data : null;
+        if (nextListings) {
+          setCachedSellerPostsCount(targetSellerId, nextListings.length);
+          setLiveListingsSnapshot({ sellerId: targetSellerId, items: nextListings });
+        }
+
+        if (sellerRes.data) {
+          const prevCached = visitedProfileCache.get(targetSellerId);
+          const nextPostsCount = nextListings
+            ? nextListings.length
+            : prevCached?.postsCount ?? getCachedSellerPostsCount(targetSellerId);
+          const snapshot = {
+            sellerId: targetSellerId,
+            followersCount: Math.max(0, Number(sellerRes.data.followers_count ?? 0)),
+            followingCount: Math.max(0, Number(sellerRes.data.following_count ?? 0)),
+            category: sellerRes.data.category || null,
+            bio: sellerRes.data.bio || null,
+            phone: sellerRes.data.phone || null,
+            whatsappPhone: sellerRes.data.whatsapp_phone || null,
+          };
+          visitedProfileCache.set(targetSellerId, {
+            category: snapshot.category,
+            bio: snapshot.bio,
+            followersCount: snapshot.followersCount,
+            followingCount: snapshot.followingCount,
+            phone: snapshot.phone,
+            whatsappPhone: snapshot.whatsappPhone,
+            postsCount: nextPostsCount,
+            listings: nextListings || prevCached?.listings,
+          });
+          setLiveSnapshot(snapshot);
+          setFollowDelta((prev) =>
+            prev.sellerId === targetSellerId ? { sellerId: '', delta: 0 } : prev
+          );
+        }
+
+        if (shouldFetchMutuals && mutualsRes) {
+          const key = `${viewerId}:${targetSellerId}`;
+          setCachedMutualFollowers(viewerId, targetSellerId, mutualsRes);
+          setMutualsSnapshot({ key, data: mutualsRes });
+        }
+      } catch {
+        // Keep prop-provided listings on transient network error
       }
-      if (!listingsRes.error && listingsRes.data) {
-        setLiveListingsSnapshot({ sellerId: targetSellerId, items: listingsRes.data });
-      }
-    } catch {
-      // Keep prop-provided listings on transient network error
-    }
-  }, []);
+    },
+    [currentSeller?.id, followedSellerIds, blockedRelation.excludedIds]
+  );
 
-  // Refresh live counts & full post list silently in background when opened
+  // Refresh live counts, full post list, and mutual followers together in one parallel batch
   useEffect(() => {
     if (!visible || !seller?.id) return;
-    fetchLiveProfileData(String(seller.id));
+    void fetchLiveProfileData(String(seller.id));
   }, [visible, seller?.id, fetchLiveProfileData]);
 
   const triggerHaptic = (style: Haptics.ImpactFeedbackStyle = Haptics.ImpactFeedbackStyle.Light) => {
@@ -418,7 +522,7 @@ export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
     scrollViewRef.current?.scrollTo({ y: Math.max(0, gridY - 10), animated: true });
   };
 
-  const handleOpenConnections = (tab: 'followers' | 'following') => {
+  const handleOpenConnections = (tab: 'mutual' | 'followers' | 'following') => {
     triggerHaptic(Haptics.ImpactFeedbackStyle.Light);
     setConnectionsInitialTab(tab);
     setConnectionsModalVisible(true);
@@ -428,7 +532,7 @@ export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
     if (!seller?.id) return;
     setRefreshing(true);
     triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
-    await fetchLiveProfileData(seller.id);
+    await fetchLiveProfileData(String(seller.id));
     setRefreshing(false);
     triggerHaptic(Haptics.ImpactFeedbackStyle.Light);
   }, [seller?.id, fetchLiveProfileData]);
@@ -450,17 +554,146 @@ export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
 
   const handleCallSeller = () => {
     if (!seller) return;
-    triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
-    const phone = seller.phone || seller.whatsapp;
-    if (!phone) {
+    triggerHaptic(Haptics.ImpactFeedbackStyle.Light);
+    setShowCallSheet(true);
+  };
+
+  const handleDirectPhoneCall = () => {
+    if (!resolvedSellerPhone) {
       Alert.alert('Phone Unavailable', 'This seller has not provided a direct phone number.');
       return;
     }
-    const cleanPhone = phone.replace(/[^0-9+]/g, '');
+    const cleanPhone = resolvedSellerPhone.replace(/[^0-9+]/g, '');
+    if (!cleanPhone) {
+      Alert.alert('Phone Unavailable', 'This seller has not provided a direct phone number.');
+      return;
+    }
     Linking.openURL(`tel:${cleanPhone}`).catch(() => {
       Alert.alert('Error', 'Unable to initiate call on this device.');
     });
   };
+
+  const slideX = useRef(new Animated.Value(SCREEN_WIDTH)).current;
+  const isClosingRef = useRef(false);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+  const subOverlayOpenRef = useRef(false);
+  subOverlayOpenRef.current = Boolean(
+    inlineListing || connectionsModalVisible || showOptionsMenu || showBlockDialog || showCallSheet || activeCall
+  );
+
+  const handleAnimatedClose = useCallback(() => {
+    if (isClosingRef.current) return;
+    isClosingRef.current = true;
+    Animated.timing(slideX, {
+      toValue: SCREEN_WIDTH,
+      duration: 180,
+      easing: Easing.in(Easing.cubic),
+      useNativeDriver: true,
+    }).start(() => {
+      isClosingRef.current = false;
+      onCloseRef.current();
+    });
+  }, [slideX]);
+
+  useEffect(() => {
+    if (visible && seller?.id) {
+      isClosingRef.current = false;
+      slideX.setValue(SCREEN_WIDTH);
+      Animated.timing(slideX, {
+        toValue: 0,
+        duration: 210,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }).start();
+    }
+  }, [visible, seller?.id, slideX]);
+
+  useEffect(() => {
+    if (!visible || !seller?.id) return;
+    const sub = BackHandler.addEventListener('hardwareBackPress', () => {
+      if (activeCall) {
+        return false;
+      }
+      if (showCallSheet) {
+        setShowCallSheet(false);
+        return true;
+      }
+      if (showBlockDialog) {
+        if (!isBlocking) setShowBlockDialog(false);
+        return true;
+      }
+      if (showOptionsMenu) {
+        setShowOptionsMenu(false);
+        return true;
+      }
+      if (inlineListing) {
+        setInlineListing(null);
+        return true;
+      }
+      if (connectionsModalVisible) {
+        setConnectionsModalVisible(false);
+        return true;
+      }
+      handleAnimatedClose();
+      return true;
+    });
+    return () => sub.remove();
+  }, [
+    visible,
+    seller?.id,
+    showBlockDialog,
+    isBlocking,
+    showOptionsMenu,
+    inlineListing,
+    connectionsModalVisible,
+    showCallSheet,
+    activeCall,
+    handleAnimatedClose,
+  ]);
+
+  const edgeBackPanResponder = useRef(
+    PanResponder.create({
+      onMoveShouldSetPanResponder: (evt, gesture) =>
+        !subOverlayOpenRef.current &&
+        !isClosingRef.current &&
+        evt.nativeEvent.pageX <= 32 &&
+        gesture.dx > 10 &&
+        Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.3,
+      onPanResponderMove: (_evt, gesture) => {
+        slideX.setValue(Math.max(0, gesture.dx));
+      },
+      onPanResponderRelease: (_evt, gesture) => {
+        if (gesture.dx > SCREEN_WIDTH * 0.28 || gesture.vx > 0.65) {
+          isClosingRef.current = true;
+          Animated.timing(slideX, {
+            toValue: SCREEN_WIDTH,
+            duration: 160,
+            easing: Easing.out(Easing.cubic),
+            useNativeDriver: true,
+          }).start(() => {
+            isClosingRef.current = false;
+            onCloseRef.current();
+          });
+        } else {
+          Animated.spring(slideX, {
+            toValue: 0,
+            friction: 9,
+            tension: 120,
+            useNativeDriver: true,
+          }).start();
+        }
+      },
+      onPanResponderTerminate: () => {
+        Animated.spring(slideX, {
+          toValue: 0,
+          friction: 9,
+          tension: 120,
+          useNativeDriver: true,
+        }).start();
+      },
+    })
+  ).current;
 
   const isMyOwnProfile = currentSeller?.id === seller?.id;
   const isBlockedByMe = Boolean(
@@ -482,7 +715,7 @@ export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
             style={styles.navBtn}
             onPress={() => {
               triggerHaptic();
-              onClose();
+              handleAnimatedClose();
             }}
             hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
             activeOpacity={0.7}
@@ -627,7 +860,9 @@ export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
                 onPress={handleScrollToPosts}
                 activeOpacity={0.7}
               >
-                <Text style={styles.profileStatNum}>{displayListings.length}</Text>
+                <Text style={styles.profileStatNum}>
+                  {postsCount.toLocaleString('en-US')}
+                </Text>
                 <Text style={styles.profileStatLabel}>posts</Text>
               </TouchableOpacity>
 
@@ -659,9 +894,72 @@ export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
             </View>
           </View>
 
-          {/* 5. ACTION BUTTONS: Follow/Following, Call & Suggested Accounts Toggle */}
+          {/* 5. ACTION BUTTONS: Mutuals ("Followed by...") + Follow/Following, Call & Suggested Accounts Toggle */}
           {!isMyOwnProfile && (
             <>
+              {activeMutuals.mutuals.length > 0 && (() => {
+                const first = activeMutuals.mutuals[0];
+                const second = activeMutuals.mutuals[1];
+                const total = activeMutuals.totalCount;
+                const remaining = total - 2;
+                return (
+                  <TouchableOpacity
+                    style={styles.followedByRow}
+                    onPress={() => handleOpenConnections('mutual')}
+                    activeOpacity={0.75}
+                  >
+                    <View style={styles.followedByAvatars}>
+                      {activeMutuals.mutuals.slice(0, 3).map((m, idx) => (
+                        <View
+                          key={m.id}
+                          style={[
+                            styles.followedByAvatarWrap,
+                            {
+                              marginLeft: idx === 0 ? 0 : -11,
+                              zIndex: 3 - idx,
+                            },
+                          ]}
+                        >
+                          {m.avatar_url ? (
+                            <Image
+                              source={{ uri: m.avatar_url }}
+                              style={styles.followedByAvatarImg}
+                              contentFit="cover"
+                            />
+                          ) : (
+                            <DefaultUserAvatar
+                              size={30}
+                              color={colors.textMuted}
+                              backgroundColor={colors.surface}
+                            />
+                          )}
+                        </View>
+                      ))}
+                    </View>
+
+                    <Text style={styles.followedByText} numberOfLines={2}>
+                      {'Followed by '}
+                      <Text style={styles.followedByName}>{first.full_name}</Text>
+                      {total === 2 && second ? (
+                        <>
+                          {' and '}
+                          <Text style={styles.followedByName}>{second.full_name}</Text>
+                        </>
+                      ) : total >= 3 && second ? (
+                        <>
+                          {', '}
+                          <Text style={styles.followedByName}>{second.full_name}</Text>
+                          {' and '}
+                          <Text style={styles.followedByName}>
+                            {remaining === 1 ? '1 other' : `${remaining} others`}
+                          </Text>
+                        </>
+                      ) : null}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })()}
+
               <View style={[styles.actionsRow, showSuggestedTray && { marginBottom: 14 }]}>
                 {/* Follow / Following Button */}
                 <TouchableOpacity
@@ -743,9 +1041,10 @@ export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
           {/* 6. SELLER'S LISTINGS GRID */}
           {displayListings.length === 0 ? (
             <View style={styles.emptyGrid}>
-              <Ionicons name="bag-handle-outline" size={40} color="#94A3B8" style={{ marginBottom: 10 }} />
-              <Text style={styles.emptyGridTitle}>No Listings Yet</Text>
-              <Text style={styles.emptyGridSub}>This seller hasn't posted any items yet.</Text>
+              <View style={styles.emptyGridIconCircle}>
+                <Ionicons name="camera-outline" size={30} color={colors.textMuted} />
+              </View>
+              <Text style={styles.emptyGridTitle}>No posts yet</Text>
             </View>
           ) : (
             <View
@@ -856,7 +1155,7 @@ export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
           )}
         </ScrollView>
 
-        {/* FULL-PAGE FLOW: Followers & Following */}
+        {/* FULL-PAGE FLOW: Mutual, Followers & Following */}
         <UserConnectionsPage
           inline={true}
           visible={connectionsModalVisible}
@@ -865,6 +1164,10 @@ export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
           user={seller}
           isMyOwnProfile={false}
           followedSellerIds={followedSellerIds}
+          allSellers={allSellers}
+          currentSellerId={currentSeller?.id}
+          blockedIds={blockedRelation.excludedIds}
+          initialMutualCount={activeMutuals.totalCount}
           onToggleFollow={onToggleFollow}
           renderStackedProfile={(selected, onCloseProfile) => (
             <PublicProfileModal
@@ -888,7 +1191,7 @@ export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
           onSelectUser={(selected) => {
             setConnectionsModalVisible(false);
             if (onSelectSeller) {
-              onSelectSeller(selected, connectionsInitialTab);
+              onSelectSeller(selected, connectionsInitialTab === 'following' ? 'following' : 'followers');
             }
           }}
         />
@@ -971,45 +1274,61 @@ export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
         {inlineListing && renderInlineListingDetail
           ? renderInlineListingDetail(inlineListing, () => setInlineListing(null))
           : null}
+
+        {/* IN-FLOW CALL SELLER PAGE (Same right-to-left Call Seller flow, Call-only) */}
+        <CallOptionsSheet
+          visible={showCallSheet}
+          seller={hydratedSellerForCall}
+          onClose={() => setShowCallSheet(false)}
+          onCallInApp={() => {
+            if (currentSeller?.id && activeSellerId === String(currentSeller.id)) {
+              Alert.alert('Your Profile', 'You cannot place an in-app call to yourself.');
+              return;
+            }
+            void startInAppCall({
+              callee: hydratedSellerForCall,
+            });
+          }}
+          onCallPhone={handleDirectPhoneCall}
+        />
       </View>
     </>
   );
 
-  if (inline) {
-    return (
-      <View
-        style={{
-          position: 'absolute',
-          top: 0,
-          left: 0,
-          right: 0,
-          bottom: 0,
-          backgroundColor: colors.bg,
-          zIndex: 250,
-        }}
-      >
-        {profileBody}
-      </View>
-    );
-  }
+  const backdropOpacity = slideX.interpolate({
+    inputRange: [0, SCREEN_WIDTH],
+    outputRange: [0.28, 0],
+    extrapolate: 'clamp',
+  });
 
   return (
-    <Modal
-      visible={visible}
-      animationType="slide"
-      presentationStyle="fullScreen"
-      onRequestClose={() => {
-        if (inlineListing) {
-          setInlineListing(null);
-        } else if (connectionsModalVisible) {
-          setConnectionsModalVisible(false);
-        } else {
-          onClose();
-        }
-      }}
+    <View
+      style={[
+        StyleSheet.absoluteFill,
+        { zIndex: inline ? 260 : 250, elevation: inline ? 26 : 25 },
+      ]}
+      pointerEvents="box-none"
     >
-      {profileBody}
-    </Modal>
+      <Animated.View
+        pointerEvents="none"
+        style={[
+          StyleSheet.absoluteFill,
+          { backgroundColor: '#000000', opacity: backdropOpacity },
+        ]}
+      />
+      <Animated.View
+        {...edgeBackPanResponder.panHandlers}
+        style={[
+          StyleSheet.absoluteFill,
+          {
+            backgroundColor: colors.bg,
+            transform: [{ translateX: slideX }],
+          },
+        ]}
+      >
+        {profileBody}
+      </Animated.View>
+    </View>
   );
 };
 
@@ -1171,6 +1490,44 @@ const createStyles = (colors: ThemeColors) =>
     backgroundColor: colors.border,
   },
 
+  /* Mutual Followers ("Followed by ...") */
+  followedByRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    paddingHorizontal: 16,
+    marginBottom: 14,
+  },
+  followedByAvatars: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    marginRight: 10,
+  },
+  followedByAvatarWrap: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    borderWidth: 2,
+    borderColor: colors.bg,
+    backgroundColor: colors.surface,
+    overflow: 'hidden',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  followedByAvatarImg: {
+    width: '100%',
+    height: '100%',
+  },
+  followedByText: {
+    flex: 1,
+    fontSize: 13,
+    lineHeight: 18,
+    color: colors.textSecondary,
+  },
+  followedByName: {
+    fontWeight: '700',
+    color: colors.textPrimary,
+  },
+
   /* Action Buttons (Follow | Call | +Suggest) */
   actionsRow: {
     flexDirection: 'row',
@@ -1327,19 +1684,24 @@ const createStyles = (colors: ThemeColors) =>
   emptyGrid: {
     alignItems: 'center',
     justifyContent: 'center',
-    paddingVertical: 40,
+    paddingVertical: 44,
     paddingHorizontal: 20,
   },
-  emptyGridTitle: {
-    fontSize: 15,
-    fontWeight: '700',
-    color: colors.textPrimary,
-    marginBottom: 4,
+  emptyGridIconCircle: {
+    width: 64,
+    height: 64,
+    borderRadius: 32,
+    borderWidth: 1.5,
+    borderColor: colors.border,
+    backgroundColor: colors.surface,
+    alignItems: 'center',
+    justifyContent: 'center',
+    marginBottom: 14,
   },
-  emptyGridSub: {
-    fontSize: 13,
-    color: colors.textSecondary,
-    textAlign: 'center',
+  emptyGridTitle: {
+    fontSize: 16,
+    fontWeight: '800',
+    color: colors.textPrimary,
   },
   optionsMenuBackdrop: {
     flex: 1,

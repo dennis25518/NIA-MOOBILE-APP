@@ -27,6 +27,7 @@ import { CenteredConfirmDialog } from '../common/CenteredConfirmDialog';
 import { StoryVideoLayer } from './StoryVideoLayer';
 import { StoryOverlayCanvas, StoryOverlayItem } from './StoryOverlayCanvas';
 import { getPooledVideoState, prewarmVideo } from '../../lib/media/videoPlayerPool';
+import { VoiceCallModalPortal } from '../../lib/calls/voiceCallContext';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 const DEFAULT_PHOTO_DURATION_MS = 5000;
@@ -884,6 +885,8 @@ export const StoryViewerModal: React.FC<StoryViewerModalProps> = ({
             {renderStackedProfile(stackedViewerProfile, () => setStackedViewerProfile(null))}
           </View>
         )}
+
+        {visible && <VoiceCallModalPortal zIndex={500} />}
       </View>
     </Modal>
   );
