@@ -8,8 +8,9 @@ import {
 import * as Haptics from 'expo-haptics';
 import { MainCategoryItem, SubcategoryItem } from '../../lib/commerce/taxonomy';
 import { Step1MediaPicker } from './Step1MediaPicker';
-import { Step2BasicInfo } from './Step2BasicInfo';
-import { Step3DynamicSpecs } from './Step3DynamicSpecs';
+import { Step2QuickPostForm } from './Step2QuickPostForm';
+import { CustomGalleryPicker } from './CustomGalleryPicker';
+import { MediaPreviewScreen } from './MediaPreviewScreen';
 import { MusicTrack } from '../../lib/media/musicService';
 import { CreateStoryModal } from '../feed/CreateStoryModal';
 import { StoryItem } from '../feed/StoryViewerModal';
@@ -20,7 +21,7 @@ interface PostFlowModalProps {
   onClose: () => void;
   seller: any;
   onPostCreated: (newListing: any) => void;
-  initialMode?: 'post' | 'story';
+  initialMode?: 'post' | 'video' | 'story';
   sellerListings?: any[];
   onStoryCreated?: (story: StoryItem) => void;
   inline?: boolean;
@@ -36,17 +37,21 @@ export const PostFlowModal: React.FC<PostFlowModalProps> = ({
   onStoryCreated,
   inline = false,
 }) => {
-  // Strictly isolated creation flow: 'post' (Product Listing) | 'story' (24h Story)
-  const mode: 'post' | 'story' = initialMode;
+  // Strictly isolated creation flow: 'post' (Photo Post) | 'video' (Video / Reel) | 'story' (24h Story)
+  const mode: 'post' | 'video' | 'story' = initialMode;
+  const mediaKind: 'photo' | 'video' = mode === 'video' ? 'video' : 'photo';
   const [storyMediaUri, setStoryMediaUri] = useState<string | null>(null);
   const [storyMediaType, setStoryMediaType] = useState<'image' | 'video'>('image');
 
-  // Post Flow Stage: 1 = Camera / Gallery, 2 = Basic Info, 3 = Dynamic Specs & Price
-  const [stage, setStage] = useState<1 | 2 | 3>(1);
+  // Post Flow Stage: gallery -> preview -> details (or camera -> preview -> details)
+  const [postStage, setPostStage] = useState<'gallery' | 'preview' | 'camera' | 'details'>('gallery');
+  const [galleryAdditive, setGalleryAdditive] = useState(false);
+  const [mediaOrigin, setMediaOrigin] = useState<'gallery' | 'camera'>('gallery');
 
   // Post Form State
   const [selectedPhotos, setSelectedPhotos] = useState<string[]>([]);
   const [selectedVideoUri, setSelectedVideoUri] = useState<string | null>(null);
+  const [videoCoverUri, setVideoCoverUri] = useState<string | null>(null);
   const [title, setTitle] = useState<string>('');
   const [selectedCategory, setSelectedCategory] = useState<MainCategoryItem | null>(null);
   const [selectedSubcategory, setSelectedSubcategory] = useState<SubcategoryItem | null>(null);
@@ -55,21 +60,24 @@ export const PostFlowModal: React.FC<PostFlowModalProps> = ({
   const [showDiscardDialog, setShowDiscardDialog] = useState(false);
 
   const hasUnsavedPostWork =
-    mode === 'post' &&
+    mode !== 'story' &&
     (selectedPhotos.length > 0 ||
       Boolean(selectedVideoUri) ||
       title.trim().length > 0 ||
       Boolean(selectedCategory) ||
       Boolean(selectedMusicTrack) ||
-      stage > 1);
+      postStage !== 'gallery');
 
   useEffect(() => {
     if (visible) {
-      setStage(1);
+      setPostStage('gallery');
+      setGalleryAdditive(false);
+      setMediaOrigin('gallery');
       setStoryMediaUri(null);
       setStoryMediaType('image');
       setSelectedPhotos([]);
       setSelectedVideoUri(null);
+      setVideoCoverUri(null);
       setTitle('');
       setSelectedCategory(null);
       setSelectedSubcategory(null);
@@ -86,11 +94,14 @@ export const PostFlowModal: React.FC<PostFlowModalProps> = ({
   };
 
   const handleReset = () => {
-    setStage(1);
+    setPostStage('gallery');
+    setGalleryAdditive(false);
+    setMediaOrigin('gallery');
     setStoryMediaUri(null);
     setStoryMediaType('image');
     setSelectedPhotos([]);
     setSelectedVideoUri(null);
+    setVideoCoverUri(null);
     setTitle('');
     setSelectedCategory(null);
     setSelectedSubcategory(null);
@@ -118,35 +129,13 @@ export const PostFlowModal: React.FC<PostFlowModalProps> = ({
     setShowDiscardDialog(true);
   };
 
-  const handleProceedToStage2 = () => {
+  const handleProceedToPreview = () => {
     if (selectedPhotos.length === 0 && !selectedVideoUri) {
       Alert.alert('Media Required', 'Please take or pick at least one photo or short video of your product.');
       return;
     }
     triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
-    setStage(2);
-  };
-
-  const handleProceedToStage3 = () => {
-    if (!title.trim()) {
-      Alert.alert('Title Required', 'Please enter a title for your product.');
-      return;
-    }
-    if (!selectedCategory) {
-      Alert.alert('Category Required', 'Please select a main category.');
-      return;
-    }
-    if (!selectedSubcategory) {
-      Alert.alert('Subcategory Required', 'Please select a subcategory.');
-      return;
-    }
-    if (!location.trim()) {
-      Alert.alert('Location Required', 'Please select a location.');
-      return;
-    }
-
-    triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
-    setStage(3);
+    setPostStage('preview');
   };
 
   if (!visible) return null;
@@ -174,7 +163,7 @@ export const PostFlowModal: React.FC<PostFlowModalProps> = ({
               setSelectedPhotos={setSelectedPhotos}
               selectedVideoUri={null}
               onClose={handleClose}
-              onNext={handleProceedToStage2}
+              onNext={handleProceedToPreview}
               mode="story"
               onStoryMediaCaptured={(uri, mediaType) => {
                 setStoryMediaType(mediaType || 'image');
@@ -184,22 +173,113 @@ export const PostFlowModal: React.FC<PostFlowModalProps> = ({
           )
         ) : (
           <>
-            {stage === 1 && (
+            {postStage === 'gallery' && (
+              <CustomGalleryPicker
+                visible={visible && postStage === 'gallery'}
+                mediaFilter={mediaKind}
+                existingPhotos={selectedPhotos}
+                existingVideoUri={selectedVideoUri}
+                additiveMode={galleryAdditive}
+                onClose={handleRequestExit}
+                onOpenCamera={() => {
+                  triggerHaptic();
+                  setGalleryAdditive(false);
+                  setMediaOrigin('camera');
+                  setPostStage('camera');
+                }}
+                onConfirmMedia={({ photos, videoUri, additive }) => {
+                  triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+                  if (mode === 'video' && videoUri) {
+                    // Strictly separate Video Post: video only (cover banner managed separately)
+                    setSelectedVideoUri(videoUri);
+                    setVideoCoverUri((prev) =>
+                      videoUri !== selectedVideoUri ? null : prev
+                    );
+                    setSelectedPhotos([]);
+                  } else if (additive) {
+                    setSelectedVideoUri(null);
+                    setVideoCoverUri(null);
+                    setSelectedPhotos((prev) => {
+                      const merged = [...prev];
+                      for (const p of photos) {
+                        if (!merged.includes(p) && merged.length < 10) {
+                          merged.push(p);
+                        }
+                      }
+                      return merged;
+                    });
+                  } else {
+                    setSelectedVideoUri(null);
+                    setVideoCoverUri(null);
+                    setSelectedPhotos(photos.slice(0, 10));
+                  }
+                  setGalleryAdditive(false);
+                  setMediaOrigin('gallery');
+                  setPostStage('preview');
+                }}
+              />
+            )}
+
+            {postStage === 'camera' && (
               <Step1MediaPicker
                 selectedPhotos={selectedPhotos}
                 setSelectedPhotos={setSelectedPhotos}
                 selectedVideoUri={selectedVideoUri}
                 setSelectedVideoUri={setSelectedVideoUri}
                 onClose={handleRequestExit}
-                onNext={handleProceedToStage2}
+                lockedMediaKind={mediaKind}
+                onOpenGallery={() => {
+                  triggerHaptic();
+                  setGalleryAdditive(false);
+                  setMediaOrigin('gallery');
+                  setPostStage('gallery');
+                }}
+                onNext={() => {
+                  if (mode === 'video') {
+                    setSelectedPhotos([]);
+                  } else {
+                    setSelectedVideoUri(null);
+                  }
+                  setMediaOrigin('camera');
+                  handleProceedToPreview();
+                }}
                 mode="post"
               />
             )}
 
-            {stage === 2 && (
-              <Step2BasicInfo
+            {postStage === 'preview' && (
+              <MediaPreviewScreen
+                visible={visible && postStage === 'preview'}
+                selectedPhotos={selectedPhotos}
+                setSelectedPhotos={setSelectedPhotos}
+                selectedVideoUri={selectedVideoUri}
+                setSelectedVideoUri={setSelectedVideoUri}
+                selectedMusicTrack={selectedMusicTrack}
+                onSelectMusicTrack={setSelectedMusicTrack}
+                allowAddPhotos={mode === 'post'}
+                onBack={() => {
+                  triggerHaptic();
+                  setGalleryAdditive(false);
+                  setPostStage(mediaOrigin);
+                }}
+                onAddMoreMedia={() => {
+                  triggerHaptic();
+                  setGalleryAdditive(true);
+                  setPostStage('gallery');
+                }}
+                onNext={() => {
+                  triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+                  setPostStage('details');
+                }}
+              />
+            )}
+
+            {postStage === 'details' && (
+              <Step2QuickPostForm
                 selectedPhotos={selectedPhotos}
                 selectedVideoUri={selectedVideoUri}
+                videoCoverUri={videoCoverUri}
+                onChangeVideoCoverUri={setVideoCoverUri}
                 title={title}
                 setTitle={setTitle}
                 selectedCategory={selectedCategory}
@@ -210,32 +290,13 @@ export const PostFlowModal: React.FC<PostFlowModalProps> = ({
                 setLocation={setLocation}
                 selectedMusicTrack={selectedMusicTrack}
                 setSelectedMusicTrack={setSelectedMusicTrack}
+                seller={seller}
                 onBack={() => {
                   triggerHaptic();
-                  setStage(1);
+                  setPostStage('preview');
                 }}
                 onCancel={handleCancelPost}
-                onNext={handleProceedToStage3}
-              />
-            )}
-
-            {stage === 3 && (
-              <Step3DynamicSpecs
-                selectedPhotos={selectedPhotos}
-                selectedVideoUri={selectedVideoUri}
-                title={title}
-                selectedCategory={selectedCategory}
-                selectedSubcategory={selectedSubcategory}
-                location={location}
-                seller={seller}
-                selectedMusicTrack={selectedMusicTrack}
-                onPostCreated={(newListing) => {
-                  onPostCreated(newListing);
-                }}
-                onBack={() => {
-                  triggerHaptic();
-                  setStage(2);
-                }}
+                onPostCreated={onPostCreated}
                 onClose={handleClose}
               />
             )}
@@ -274,9 +335,18 @@ export const PostFlowModal: React.FC<PostFlowModalProps> = ({
       onRequestClose={() => {
         if (showDiscardDialog) {
           setShowDiscardDialog(false);
-        } else if (stage === 3) {
+        } else if (postStage === 'details') {
           triggerHaptic();
-          setStage(2);
+          setPostStage('preview');
+        } else if (postStage === 'preview') {
+          triggerHaptic();
+          setGalleryAdditive(false);
+          setPostStage(mediaOrigin);
+        } else if (postStage === 'camera') {
+          triggerHaptic();
+          setGalleryAdditive(false);
+          setMediaOrigin('gallery');
+          setPostStage('gallery');
         } else {
           handleRequestExit();
         }

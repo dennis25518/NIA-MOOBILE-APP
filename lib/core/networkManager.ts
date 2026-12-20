@@ -5,6 +5,8 @@
  * 3. getFriendlyErrorMessage: Translates raw DNS/fetch errors into clear human copy.
  */
 
+import { useEffect, useState } from 'react';
+
 type NetworkListener = (isOnline: boolean) => void;
 
 const SUPABASE_HEALTH_URL =
@@ -104,6 +106,16 @@ class NetworkMonitor {
 }
 
 export const networkMonitor = new NetworkMonitor();
+
+export function useNetworkOnline(): boolean {
+  const [isOnline, setIsOnline] = useState(() => networkMonitor.getIsOnline());
+
+  useEffect(() => {
+    return networkMonitor.subscribe(setIsOnline);
+  }, []);
+
+  return isOnline;
+}
 
 async function fetchWithTimeout(
   input: RequestInfo | URL,

@@ -54,7 +54,7 @@ export const CANONICAL_CATEGORIES: MainCategoryItem[] = [
     subcategories: [
       { id: 'cars', label: 'Cars', swahiliLabel: 'Magari', icon: 'car-outline' },
       { id: 'motorcycles_scooters', label: 'Motorcycles & Scooters', swahiliLabel: 'Pikipiki & Skuta', icon: 'bicycle-outline' },
-      { id: 'three_wheelers', label: 'Three-Wheelers (Bajaj)', swahiliLabel: 'Bajaji (Miguu Mitatu)', icon: 'car-sport-outline' },
+      { id: 'three_wheelers', label: 'Three-Wheelers', swahiliLabel: 'Bajaji (Miguu Mitatu)', icon: 'car-sport-outline' },
       { id: 'commercial_vehicles', label: 'Commercial Vehicles', swahiliLabel: 'Magari ya Biashara', icon: 'bus-outline' },
       { id: 'trucks_trailers', label: 'Trucks & Trailers', swahiliLabel: 'Malori & Trela', icon: 'trail-sign-outline' },
       { id: 'buses_vans', label: 'Buses & Vans', swahiliLabel: 'Mabasi & Vani', icon: 'bus-outline' },
@@ -182,7 +182,7 @@ export const CANONICAL_CATEGORIES: MainCategoryItem[] = [
     subcategories: [
       { id: 'cement_concrete', label: 'Cement & Concrete Products', swahiliLabel: 'Saruji & Bidhaa za Zege', icon: 'layers-outline' },
       { id: 'roofing_materials', label: 'Roofing Materials', swahiliLabel: 'Mabati & Vifaa vya Kuezeka', icon: 'shield-outline' },
-      { id: 'steel_reinforcement_bars', label: 'Steel & Reinforcement Bars (Nondo)', swahiliLabel: 'Nondo & Chuma za Ujenzi', icon: 'barbell-outline' },
+      { id: 'steel_reinforcement_bars', label: 'Steel & Reinforcement Bars', swahiliLabel: 'Nondo & Chuma za Ujenzi', icon: 'barbell-outline' },
       { id: 'bricks_blocks', label: 'Bricks & Blocks', swahiliLabel: 'Tofali & Vitalu vya Ujenzi', icon: 'square-outline' },
       { id: 'timber_wood', label: 'Timber & Wood', swahiliLabel: 'Mbao & Bidhaa za Mbao', icon: 'file-tray-outline' },
       { id: 'sand_aggregates', label: 'Sand & Aggregates', swahiliLabel: 'Mchanga & Kokoto', icon: 'cube-outline' },
@@ -390,7 +390,7 @@ export const SUBCATEGORY_FIELDS_MAP: Record<string, DynamicFieldDef[]> = {
     { key: 'brand', label: 'Brand', type: 'text', placeholder: 'e.g. Nike, Adidas, Jordan, Clarks' },
   ],
   womens_clothing: [
-    { key: 'clothing_type', label: 'Type', type: 'select', options: ['Dresses / Gauni', 'Tops / Blouses', 'Skirts', 'Trousers / Jeans', 'Abaya / Baibui', 'Dera / Kitenge', 'Other'] },
+    { key: 'clothing_type', label: 'Type', type: 'select', options: ['Dresses', 'Tops & Blouses', 'Skirts', 'Trousers & Jeans', 'Abayas', 'Traditional Wear', 'Other'] },
     { key: 'size', label: 'Size', type: 'select', options: ['S', 'M', 'L', 'XL', 'Free Size'] },
   ],
   womens_shoes: [

@@ -31,7 +31,14 @@ import { useTheme, ThemeColors } from '../../lib/core/themeContext';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 
-// 36 simulated audio waveform bars with realistic musical peaks
+const CLIP_DURATION_OPTIONS = [5, 10, 15, 30] as const;
+
+const formatClipClock = (totalSec: number): string => {
+  const safe = Math.max(0, Math.round(totalSec));
+  const mins = Math.floor(safe / 60);
+  const secs = safe % 60;
+  return `${mins}:${secs < 10 ? `0${secs}` : secs}`;
+};
 const WAVEFORM_BARS = [
   14, 22, 32, 18, 26, 38, 28, 16, 24, 34, 20, 28, 42, 24, 18, 30, 38, 26,
   20, 36, 44, 28, 22, 34, 26, 18, 28, 38, 24, 18, 32, 26, 20, 36, 28, 16,
@@ -60,6 +67,7 @@ export const MusicPickerModal: React.FC<MusicPickerModalProps> = ({
     isPlaying,
     isLoading: isAudioLoading,
     positionMillis,
+    durationMillis,
     play,
     pause,
     resume,
@@ -233,15 +241,64 @@ export const MusicPickerModal: React.FC<MusicPickerModalProps> = ({
     onClose();
   };
 
-  // Toggle 15s or 30s duration
+  // Toggle 5s / 10s / 15s / 30s clip length
+  const previewDurationSec =
+    step === 'trim' && durationMillis >= 5000
+      ? Math.max(15, Math.round(durationMillis / 1000))
+      : 30;
+  const maxStartSec = Math.max(0, previewDurationSec - clipDurationSec);
+
+  const startTimeSecRef = useRef(startTimeSec);
+  startTimeSecRef.current = startTimeSec;
+  const maxStartSecRef = useRef(maxStartSec);
+  maxStartSecRef.current = maxStartSec;
+  const clipDurationSecRef = useRef(clipDurationSec);
+  clipDurationSecRef.current = clipDurationSec;
+  const previewDurationSecRef = useRef(previewDurationSec);
+  previewDurationSecRef.current = previewDurationSec;
+  const dragOriginStartSecRef = useRef(0);
+  const grantLocationXRef = useRef(0);
+  const scrubberWidthRef = useRef(SCREEN_WIDTH - 40);
+  const lastTrimLoopSeekAtRef = useRef(0);
+
   const handleToggleDuration = () => {
     triggerHaptic();
-    const nextDuration = clipDurationSec === 15 ? 30 : 15;
+    const available = CLIP_DURATION_OPTIONS.filter((d) => d <= previewDurationSec);
+    const list = available.length > 0 ? available : [15];
+    const currentIdx = list.indexOf(clipDurationSec as any);
+    const nextDuration = list[(currentIdx + 1) % list.length];
+    const nextMaxStart = Math.max(0, previewDurationSec - nextDuration);
+    const clampedStart = Math.min(startTimeSec, nextMaxStart);
+
     setClipDurationSec(nextDuration);
-    if (startTimeSec + nextDuration > 30) {
-      setStartTimeSec(Math.max(0, 30 - nextDuration));
+    if (clampedStart !== startTimeSec) {
+      setStartTimeSec(clampedStart);
+      startTimeSecRef.current = clampedStart;
+      void seekTo(clampedStart * 1000);
     }
   };
+
+  // Loop audio inside the selected [startTimeSec .. startTimeSec + clipDurationSec] window
+  useEffect(() => {
+    if (!visible || step !== 'trim' || !isPlaying || isDragging) return;
+    const endMs = (startTimeSec + clipDurationSec) * 1000;
+    if (positionMillis >= endMs) {
+      const now = Date.now();
+      if (now - lastTrimLoopSeekAtRef.current > 600) {
+        lastTrimLoopSeekAtRef.current = now;
+        void seekTo(startTimeSec * 1000);
+      }
+    }
+  }, [
+    visible,
+    step,
+    isPlaying,
+    isDragging,
+    positionMillis,
+    startTimeSec,
+    clipDurationSec,
+    seekTo,
+  ]);
 
   // Toggle play/pause on trimmer screen
   const handleTogglePlayTrim = () => {
@@ -254,27 +311,49 @@ export const MusicPickerModal: React.FC<MusicPickerModalProps> = ({
     }
   };
 
-  // Scrubber Pan Responder with Active Dragging Feedback
-  const maxStartSec = Math.max(0, 30 - clipDurationSec);
+  // Scrubber Pan Responder reading live refs so drag never resets to stale 0
   const panResponder = useRef(
     PanResponder.create({
       onStartShouldSetPanResponder: () => true,
       onMoveShouldSetPanResponder: () => true,
-      onPanResponderGrant: () => {
+      onPanResponderGrant: (evt) => {
+        dragOriginStartSecRef.current = startTimeSecRef.current;
+        grantLocationXRef.current = evt.nativeEvent.locationX ?? 0;
         setIsDragging(true);
         triggerHaptic(Haptics.ImpactFeedbackStyle.Light);
       },
       onPanResponderMove: (_, gestureState) => {
-        const scrubberTrackWidth = SCREEN_WIDTH - 64;
-        const deltaSec = (gestureState.dx / scrubberTrackWidth) * 30;
-        const newSec = Math.max(0, Math.min(maxStartSec, Math.round(startTimeSec + deltaSec)));
-        if (newSec !== startTimeSec) {
-          setStartTimeSec(newSec);
-          seekTo(newSec * 1000);
+        if (maxStartSecRef.current <= 0) return;
+        const width = Math.max(1, scrubberWidthRef.current);
+        const deltaSec = (gestureState.dx / width) * previewDurationSecRef.current;
+        const nextSec = Math.max(
+          0,
+          Math.min(
+            maxStartSecRef.current,
+            Math.round(dragOriginStartSecRef.current + deltaSec)
+          )
+        );
+        if (nextSec !== startTimeSecRef.current) {
+          startTimeSecRef.current = nextSec;
+          setStartTimeSec(nextSec);
         }
       },
-      onPanResponderRelease: () => {
+      onPanResponderRelease: (_, gestureState) => {
         setIsDragging(false);
+        const width = Math.max(1, scrubberWidthRef.current);
+        let finalSec = startTimeSecRef.current;
+        if (Math.abs(gestureState.dx) < 4 && maxStartSecRef.current > 0) {
+          const tapRatio = Math.max(0, Math.min(1, grantLocationXRef.current / width));
+          const centeredStart =
+            tapRatio * previewDurationSecRef.current - clipDurationSecRef.current / 2;
+          finalSec = Math.max(
+            0,
+            Math.min(maxStartSecRef.current, Math.round(centeredStart))
+          );
+          startTimeSecRef.current = finalSec;
+          setStartTimeSec(finalSec);
+        }
+        void seekTo(finalSec * 1000);
         triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
       },
       onPanResponderTerminate: () => {
@@ -356,8 +435,8 @@ export const MusicPickerModal: React.FC<MusicPickerModalProps> = ({
 
         {/* TRACK LIST */}
         <FlatList
-          data={tracks}
-          keyExtractor={(item) => item.id}
+          data={tracks.filter((t): t is MusicTrack => Boolean(t?.id))}
+          keyExtractor={(item, index) => item?.id || `track-${index}`}
           renderItem={({ item }) => {
             const isThisAuditioning = Boolean(
               activeAuditionTrack?.id === item.id &&
@@ -492,8 +571,19 @@ export const MusicPickerModal: React.FC<MusicPickerModalProps> = ({
   const renderTrimmerScreen = () => {
     if (!activeTrimTrack) return null;
 
-    const windowWidthPercent = (clipDurationSec / 30) * 100;
-    const leftPercent = maxStartSec > 0 ? (startTimeSec / maxStartSec) * (100 - windowWidthPercent) : 0;
+    const windowWidthPercent = Math.min(
+      100,
+      (clipDurationSec / Math.max(1, previewDurationSec)) * 100
+    );
+    const leftPercent =
+      maxStartSec > 0 ? (startTimeSec / maxStartSec) * (100 - windowWidthPercent) : 0;
+    const progressPct = Math.max(
+      0,
+      Math.min(
+        100,
+        ((positionMillis / 1000 - startTimeSec) / Math.max(1, clipDurationSec)) * 100
+      )
+    );
 
     return (
       <View style={styles.trimmerContainer}>
@@ -576,10 +666,7 @@ export const MusicPickerModal: React.FC<MusicPickerModalProps> = ({
                 style={[
                   styles.timelineBarFillDark,
                   {
-                    width: `${Math.min(
-                      100,
-                      ((positionMillis / 1000 - startTimeSec) / clipDurationSec) * 100
-                    )}%`,
+                    width: `${progressPct}%`,
                   },
                 ]}
               />
@@ -600,11 +687,18 @@ export const MusicPickerModal: React.FC<MusicPickerModalProps> = ({
           </View>
 
           {/* Waveform Scrubber with HOLLOW Frame Window */}
-          <View style={styles.waveformContainer} {...panResponder.panHandlers}>
+          <View
+            style={styles.waveformContainer}
+            onLayout={(e) => {
+              const w = e.nativeEvent.layout.width;
+              if (w > 0) scrubberWidthRef.current = w;
+            }}
+            {...panResponder.panHandlers}
+          >
             {/* Crisp Dark Waveform vertical bars */}
             <View style={styles.waveformBarsWrap}>
               {WAVEFORM_BARS.map((barHeight, idx) => {
-                const barSec = (idx / WAVEFORM_BARS.length) * 30;
+                const barSec = (idx / WAVEFORM_BARS.length) * previewDurationSec;
                 const isInSelectedRange =
                   barSec >= startTimeSec && barSec <= startTimeSec + clipDurationSec;
 
@@ -669,10 +763,7 @@ export const MusicPickerModal: React.FC<MusicPickerModalProps> = ({
 
           {/* Time range label */}
           <Text style={styles.timeRangeLabelDark}>
-            0:{startTimeSec < 10 ? `0${startTimeSec}` : startTimeSec} — 0:
-            {startTimeSec + clipDurationSec < 10
-              ? `0${startTimeSec + clipDurationSec}`
-              : startTimeSec + clipDurationSec}
+            {formatClipClock(startTimeSec)} — {formatClipClock(startTimeSec + clipDurationSec)}
           </Text>
 
           {/* "Change audio" Button at Bottom */}

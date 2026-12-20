@@ -11,9 +11,9 @@ interface FeedSoundPillProps {
 }
 
 export const FeedSoundPill: React.FC<FeedSoundPillProps> = ({ track, listingId }) => {
+  const { trackId: playingTrackId, isPlaying, play, pause } = useAudioPlayer();
   if (!track || !track.previewUrl) return null;
 
-  const { trackId: playingTrackId, isPlaying, play, pause } = useAudioPlayer();
   const isThisPlaying = playingTrackId === `feed_${listingId}` && isPlaying;
 
   const handleToggleSound = (e: any) => {

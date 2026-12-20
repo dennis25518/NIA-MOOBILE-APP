@@ -11,7 +11,6 @@ import AsyncStorage from '@react-native-async-storage/async-storage';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import * as ImagePicker from 'expo-image-picker';
-import * as Contacts from 'expo-contacts';
 import * as Notifications from 'expo-notifications';
 import { useTheme, ThemeColors } from '../../lib/core/themeContext';
 
@@ -41,16 +40,10 @@ const PERMISSION_ITEMS: Array<{
     description: 'Take live product shots and quick verification selfies.',
   },
   {
-    key: 'contacts',
-    icon: 'people-outline',
-    title: 'Contacts',
-    description: 'Find friends and sellers you already know on NIA.',
-  },
-  {
     key: 'notifications',
     icon: 'notifications-outline',
     title: 'Push Notifications',
-    description: 'Get instant alerts for new orders, followers, reviews, and wallet top-ups.',
+    description: 'Get instant alerts for new orders, followers, messages, and calls.',
   },
 ];
 
@@ -86,11 +79,6 @@ export const PermissionsSetupModal: React.FC<PermissionsSetupModalProps> = ({
       const cameraStatus = await ImagePicker.getCameraPermissionsAsync();
       if (cameraStatus.status !== 'granted') {
         await ImagePicker.requestCameraPermissionsAsync();
-      }
-
-      const contactsStatus = await Contacts.getPermissionsAsync();
-      if (contactsStatus.status !== 'granted') {
-        await Contacts.requestPermissionsAsync();
       }
 
       const notifStatus = await Notifications.getPermissionsAsync();

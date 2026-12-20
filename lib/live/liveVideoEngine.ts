@@ -1,7 +1,9 @@
 import React from 'react';
-import { isLiveKitNativeAvailable } from '../calls/livekitEngine';
-
-let globalsRegistered = false;
+import { PermissionsAndroid, Platform } from 'react-native';
+import {
+  ensureLiveKitGlobalsRegistered,
+  isLiveKitNativeAvailable,
+} from '../calls/livekitEngine';
 
 export const getNativeLiveKitVideoView = (): React.ComponentType<any> | null => {
   if (!isLiveKitNativeAvailable()) return null;
@@ -20,27 +22,73 @@ class LiveKitVideoEngine {
   private facing: 'front' | 'back' = 'front';
 
   private ensureGlobals(lkNative: any) {
-    if (!globalsRegistered && typeof lkNative?.registerGlobals === 'function') {
-      lkNative.registerGlobals();
-      globalsRegistered = true;
+    ensureLiveKitGlobalsRegistered(lkNative);
+  }
+
+  private async ensureMediaPermissions(needCamera: boolean): Promise<void> {
+    if (Platform.OS !== 'android') return;
+    try {
+      const micGranted = await PermissionsAndroid.check(
+        PermissionsAndroid.PERMISSIONS.RECORD_AUDIO
+      );
+      if (!micGranted) {
+        await PermissionsAndroid.request(
+          PermissionsAndroid.PERMISSIONS.RECORD_AUDIO
+        );
+      }
+      if (needCamera) {
+        const camGranted = await PermissionsAndroid.check(
+          PermissionsAndroid.PERMISSIONS.CAMERA
+        );
+        if (!camGranted) {
+          await PermissionsAndroid.request(PermissionsAndroid.PERMISSIONS.CAMERA);
+        }
+      }
+    } catch (err) {
+      console.warn('[LiveKitVideo] Media permission check warning:', err);
     }
   }
 
-  private async configureSpeakerAudio(lkNative: any) {
+  private async configureSpeakerAudio(
+    lkNative: any,
+    _role: 'host' | 'cohost' | 'viewer'
+  ) {
     this.audioSession = lkNative?.AudioSession || null;
-    if (this.audioSession?.startAudioSession) {
-      await this.audioSession.startAudioSession();
-    }
-    if (this.audioSession?.configureAudio) {
+    if (!this.audioSession) return;
+
+    const audioTypeOptions = lkNative?.AndroidAudioTypePresets?.communication;
+
+    if (this.audioSession.configureAudio) {
       try {
         await this.audioSession.configureAudio({
           android: {
-            preferredOutputList: ['speaker'],
+            preferredOutputList: ['speaker', 'bluetooth', 'headset', 'earpiece'],
+            ...(audioTypeOptions ? { audioTypeOptions } : {}),
           },
           ios: {
             defaultOutput: 'speaker',
           },
         });
+      } catch (err) {
+        console.warn('[LiveKitVideo] configureAudio warning:', err);
+      }
+    }
+
+    if (this.audioSession.startAudioSession) {
+      await this.audioSession.startAudioSession();
+    }
+
+    if (this.audioSession.setDefaultRemoteAudioTrackVolume) {
+      try {
+        await this.audioSession.setDefaultRemoteAudioTrackVolume(1.0);
+      } catch {}
+    }
+
+    if (this.audioSession.selectAudioOutput) {
+      try {
+        await this.audioSession.selectAudioOutput(
+          Platform.OS === 'ios' ? 'force_speaker' : 'speaker'
+        );
       } catch {}
     }
   }
@@ -57,15 +105,25 @@ class LiveKitVideoEngine {
       }
       for (const participant of room.remoteParticipants.values()) {
         const identity = String(participant?.identity || '');
-        const pubs = participant?.videoTrackPublications?.values?.();
-        if (!pubs) continue;
-        for (const pub of pubs) {
-          if (pub?.track) {
+        const videoPubs = participant?.videoTrackPublications?.values?.();
+        const fallbackPubs = participant?.trackPublications?.values?.();
+        const candidates = [
+          ...(videoPubs ? Array.from(videoPubs) : []),
+          ...(fallbackPubs ? Array.from(fallbackPubs) : []),
+        ] as any[];
+
+        for (const pub of candidates) {
+          const isVideoPub =
+            pub?.kind === 'video' ||
+            pub?.track?.kind === 'video' ||
+            Boolean(pub?.videoTrack);
+          const track = pub?.videoTrack || pub?.track;
+          if (isVideoPub && track) {
             if (identity) {
-              tracksByIdentity[identity] = pub.track;
+              tracksByIdentity[identity] = track;
             }
             if (!primaryTrack || (hostSellerId && identity === hostSellerId)) {
-              primaryTrack = pub.track;
+              primaryTrack = track;
             }
             break;
           }
@@ -83,7 +141,7 @@ class LiveKitVideoEngine {
       onRemoteVideoTrack?: (track: any | null) => void;
       onRemoteVideoTracks?: (tracksByIdentity: Record<string, any>) => void;
     }
-  ) {
+  ): () => void {
     const syncTracks = () => {
       const { primaryTrack, tracksByIdentity } = this.collectRemoteVideoTracks(
         room,
@@ -107,11 +165,36 @@ class LiveKitVideoEngine {
         }
       });
     }
+    if (RoomEvent?.TrackPublished) {
+      room.on(RoomEvent.TrackPublished, (pub: any) => {
+        if (pub?.kind === 'video') {
+          syncTracks();
+        }
+      });
+    }
+    if (RoomEvent?.TrackUnmuted) {
+      room.on(RoomEvent.TrackUnmuted, (pub: any) => {
+        if (pub?.kind === 'video') {
+          syncTracks();
+        }
+      });
+    }
+    if (RoomEvent?.TrackStreamStateChanged) {
+      room.on(RoomEvent.TrackStreamStateChanged, (pub: any) => {
+        if (pub?.kind === 'video') {
+          syncTracks();
+        }
+      });
+    }
+    if (RoomEvent?.ParticipantConnected) {
+      room.on(RoomEvent.ParticipantConnected, syncTracks);
+    }
     if (RoomEvent?.ParticipantDisconnected) {
       room.on(RoomEvent.ParticipantDisconnected, syncTracks);
     }
 
     syncTracks();
+    return syncTracks;
   }
 
   public async connectAsHost(params: {
@@ -129,24 +212,31 @@ class LiveKitVideoEngine {
     }
 
     try {
+      await this.disconnect();
+
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const lkNative = require('@livekit/react-native');
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const lkClient = require('livekit-client');
 
       this.ensureGlobals(lkNative);
-      await this.configureSpeakerAudio(lkNative);
+      await this.ensureMediaPermissions(true);
+      await this.configureSpeakerAudio(lkNative, 'host');
 
       const Room = lkClient?.Room;
       const RoomEvent = lkClient?.RoomEvent;
       const Track = lkClient?.Track;
-      if (!Room) return { mode: 'preview' };
-
-      await this.disconnect();
+      if (!Room) {
+        await this.disconnect();
+        return { mode: 'preview' };
+      }
 
       const room = new Room({
-        adaptiveStream: true,
-        dynacast: true,
+        adaptiveStream: false,
+        dynacast: false,
+        publishDefaults: {
+          simulcast: false,
+        },
       });
       this.room = room;
 
@@ -155,8 +245,9 @@ class LiveKitVideoEngine {
           const camPub = room.localParticipant?.getTrackPublication?.(
             Track?.Source?.Camera || 'camera'
           );
-          if (camPub?.track) {
-            params.onLocalVideoTrack?.(camPub.track);
+          const track = (camPub as any)?.videoTrack || camPub?.track;
+          if (track) {
+            params.onLocalVideoTrack?.(track);
           }
         } catch {}
       };
@@ -171,20 +262,38 @@ class LiveKitVideoEngine {
         });
       }
 
-      await room.connect(params.url, params.token);
-
-      if (room.localParticipant?.setMicrophoneEnabled) {
-        await room.localParticipant.setMicrophoneEnabled(true);
-      }
-      if (room.localParticipant?.setCameraEnabled) {
-        await room.localParticipant.setCameraEnabled(true, {
-          facingMode: this.facing === 'back' ? 'environment' : 'user',
-        });
-      }
-
-      this.attachRemoteTrackListeners(room, RoomEvent, {
+      const syncRemoteTracks = this.attachRemoteTrackListeners(room, RoomEvent, {
         onRemoteVideoTracks: params.onRemoteVideoTracks,
       });
+
+      await room.connect(params.url, params.token);
+      syncRemoteTracks();
+
+      if (room.localParticipant?.setMicrophoneEnabled) {
+        try {
+          await room.localParticipant.setMicrophoneEnabled(true);
+        } catch (micErr) {
+          console.warn('[LiveKitVideo] Host mic enable warning:', micErr);
+        }
+      }
+
+      let camPub: any = null;
+      if (room.localParticipant?.setCameraEnabled) {
+        try {
+          camPub = await room.localParticipant.setCameraEnabled(true, {
+            facingMode: this.facing === 'back' ? 'environment' : 'user',
+          });
+        } catch (camErr) {
+          console.warn(
+            '[LiveKitVideo] Retrying host setCameraEnabled with default constraints:',
+            camErr
+          );
+          camPub = await room.localParticipant.setCameraEnabled(true);
+        }
+      }
+      if (camPub?.videoTrack || camPub?.track) {
+        params.onLocalVideoTrack?.(camPub.videoTrack || camPub.track);
+      }
 
       emitLocalVideoTrack();
       return { mode: 'livekit' };
@@ -214,24 +323,31 @@ class LiveKitVideoEngine {
     }
 
     try {
+      await this.disconnect();
+
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const lkNative = require('@livekit/react-native');
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const lkClient = require('livekit-client');
 
       this.ensureGlobals(lkNative);
-      await this.configureSpeakerAudio(lkNative);
+      await this.ensureMediaPermissions(params.cameraEnabled !== false);
+      await this.configureSpeakerAudio(lkNative, 'cohost');
 
       const Room = lkClient?.Room;
       const RoomEvent = lkClient?.RoomEvent;
       const Track = lkClient?.Track;
-      if (!Room) return { mode: 'preview' };
-
-      await this.disconnect();
+      if (!Room) {
+        await this.disconnect();
+        return { mode: 'preview' };
+      }
 
       const room = new Room({
-        adaptiveStream: true,
-        dynacast: true,
+        adaptiveStream: false,
+        dynacast: false,
+        publishDefaults: {
+          simulcast: false,
+        },
       });
       this.room = room;
 
@@ -240,7 +356,8 @@ class LiveKitVideoEngine {
           const camPub = room.localParticipant?.getTrackPublication?.(
             Track?.Source?.Camera || 'camera'
           );
-          params.onLocalVideoTrack?.(camPub?.track || null);
+          const track = (camPub as any)?.videoTrack || camPub?.track || null;
+          params.onLocalVideoTrack?.(track);
         } catch {}
       };
 
@@ -254,27 +371,45 @@ class LiveKitVideoEngine {
         });
       }
 
-      await room.connect(params.url, params.token);
-
-      if (room.localParticipant?.setMicrophoneEnabled) {
-        await room.localParticipant.setMicrophoneEnabled(
-          params.micEnabled !== false
-        );
-      }
-      if (room.localParticipant?.setCameraEnabled) {
-        await room.localParticipant.setCameraEnabled(
-          params.cameraEnabled !== false,
-          {
-            facingMode: this.facing === 'back' ? 'environment' : 'user',
-          }
-        );
-      }
-
-      this.attachRemoteTrackListeners(room, RoomEvent, {
+      const syncRemoteTracks = this.attachRemoteTrackListeners(room, RoomEvent, {
         hostSellerId: params.hostSellerId,
         onRemoteVideoTrack: params.onRemoteVideoTrack,
         onRemoteVideoTracks: params.onRemoteVideoTracks,
       });
+
+      await room.connect(params.url, params.token);
+      syncRemoteTracks();
+
+      if (room.localParticipant?.setMicrophoneEnabled) {
+        try {
+          await room.localParticipant.setMicrophoneEnabled(
+            params.micEnabled !== false
+          );
+        } catch (micErr) {
+          console.warn('[LiveKitVideo] Co-host mic enable warning:', micErr);
+        }
+      }
+
+      let camPub: any = null;
+      if (room.localParticipant?.setCameraEnabled) {
+        const wantCamera = params.cameraEnabled !== false;
+        try {
+          camPub = await room.localParticipant.setCameraEnabled(wantCamera, {
+            facingMode: this.facing === 'back' ? 'environment' : 'user',
+          });
+        } catch (camErr) {
+          if (wantCamera) {
+            console.warn(
+              '[LiveKitVideo] Retrying co-host setCameraEnabled with default constraints:',
+              camErr
+            );
+            camPub = await room.localParticipant.setCameraEnabled(true);
+          }
+        }
+      }
+      if (camPub?.videoTrack || camPub?.track) {
+        params.onLocalVideoTrack?.(camPub.videoTrack || camPub.track);
+      }
 
       emitLocalVideoTrack();
       return { mode: 'livekit' };
@@ -298,23 +433,29 @@ class LiveKitVideoEngine {
     }
 
     try {
+      await this.disconnect();
+
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const lkNative = require('@livekit/react-native');
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const lkClient = require('livekit-client');
 
       this.ensureGlobals(lkNative);
-      await this.configureSpeakerAudio(lkNative);
+      await this.configureSpeakerAudio(lkNative, 'viewer');
 
       const Room = lkClient?.Room;
       const RoomEvent = lkClient?.RoomEvent;
-      if (!Room) return { mode: 'preview' };
-
-      await this.disconnect();
+      if (!Room) {
+        await this.disconnect();
+        return { mode: 'preview' };
+      }
 
       const room = new Room({
-        adaptiveStream: true,
-        dynacast: true,
+        adaptiveStream: false,
+        dynacast: false,
+        publishDefaults: {
+          simulcast: false,
+        },
       });
       this.room = room;
 
@@ -324,12 +465,14 @@ class LiveKitVideoEngine {
         });
       }
 
-      await room.connect(params.url, params.token);
-      this.attachRemoteTrackListeners(room, RoomEvent, {
+      const syncRemoteTracks = this.attachRemoteTrackListeners(room, RoomEvent, {
         hostSellerId: params.hostSellerId,
         onRemoteVideoTrack: params.onRemoteVideoTrack,
         onRemoteVideoTracks: params.onRemoteVideoTracks,
       });
+
+      await room.connect(params.url, params.token);
+      syncRemoteTracks();
 
       return { mode: 'livekit' };
     } catch (err) {
@@ -380,20 +523,21 @@ class LiveKitVideoEngine {
   }
 
   public async disconnect(): Promise<void> {
+    const activeRoom = this.room;
+    this.room = null;
     try {
-      if (this.room) {
-        await this.room.disconnect();
-        this.room = null;
+      if (activeRoom) {
+        activeRoom.removeAllListeners?.();
+        await activeRoom.disconnect();
       }
-    } catch {
-      this.room = null;
-    }
+    } catch {}
 
     try {
       if (this.audioSession?.stopAudioSession) {
         await this.audioSession.stopAudioSession();
       }
     } catch {}
+    this.audioSession = null;
   }
 }
 

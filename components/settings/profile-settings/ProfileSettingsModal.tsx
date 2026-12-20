@@ -1,5 +1,6 @@
 import React, { useState, useEffect, useRef } from 'react';
 import {
+  Alert,
   Animated,
   BackHandler,
   Dimensions,
@@ -19,21 +20,24 @@ import {
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
+import Constants from 'expo-constants';
 import { Ionicons, FontAwesome5 } from '@expo/vector-icons';
-import { Image } from 'expo-image';
 import * as Haptics from 'expo-haptics';
 import { SellerProfile } from '../../../types/marketplace';
 import { ThemeMode, useTheme } from '../../../lib/core/themeContext';
+import { usePresence } from '../../../lib/presence/presenceContext';
+import { deleteCurrentSellerAccount } from '../../../lib/auth/sellerAuth';
 import { CenteredConfirmDialog } from '../../common/CenteredConfirmDialog';
 import { CenteredSuccessHud } from '../../common/CenteredSuccessHud';
-import { CoinRechargeModal } from '../../wallet/CoinRechargeModal';
 import { ThemeView } from './subviews/ThemeView';
-import { LanguageView } from './subviews/LanguageView';
-import { TipsView } from './subviews/TipsView';
+import { ActivityStatusView } from './subviews/ActivityStatusView';
+import { PermissionsView } from './subviews/PermissionsView';
+import { InviteFriendsView } from './subviews/InviteFriendsView';
+import { AboutView } from './subviews/AboutView';
+import { ManageAccountView } from './subviews/ManageAccountView';
 import { HelpView } from './subviews/HelpView';
 import { TermsView } from './subviews/TermsView';
 import { PolicyView } from './subviews/PolicyView';
-import { VerificationView } from './subviews/VerificationView';
 import { AlgorithmView } from './subviews/AlgorithmView';
 import { BlockedAccountsView } from './subviews/BlockedAccountsView';
 import {
@@ -46,14 +50,16 @@ import {
 export type SettingsSubView =
   | 'main'
   | 'algorithm'
-  | 'verification'
-  | 'tips'
+  | 'theme'
+  | 'activity_status'
+  | 'permissions'
+  | 'blocked'
+  | 'manage_account'
+  | 'invite'
+  | 'about'
   | 'help'
   | 'terms'
-  | 'privacy'
-  | 'theme'
-  | 'language'
-  | 'blocked';
+  | 'privacy';
 
 interface ProfileSettingsModalProps {
   visible: boolean;
@@ -61,19 +67,14 @@ interface ProfileSettingsModalProps {
   currentSeller: SellerProfile | null;
   selectedTheme: ThemeMode;
   onSelectTheme: (theme: ThemeMode) => void;
-  selectedLanguage: 'en' | 'sw';
-  onSelectLanguage: (lang: 'en' | 'sw') => void;
+  selectedLanguage?: 'en' | 'sw';
+  onSelectLanguage?: (lang: 'en' | 'sw') => void;
   onSignOut: () => void;
   onSellerUpdated?: (updated: any) => void;
   onAlgorithmUpdated?: (prefs: any) => void;
   isContactsSynced?: boolean;
   isSyncingContacts?: boolean;
   onToggleContactSync?: (enable: boolean) => void;
-  coinsBalance?: number;
-  onDeductCoins?: (amount: number) => void;
-  onCoinsRecharged?: (addedCoins: number) => void;
-  onOpenRecharge?: () => void;
-  onOpenWallet?: () => void;
   hasOverlayAbove?: boolean;
   onOpenAccountSwitcher?: () => void;
   savedAccountsCount?: number;
@@ -93,20 +94,16 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
   isContactsSynced = false,
   isSyncingContacts = false,
   onToggleContactSync,
-  coinsBalance = 0,
-  onDeductCoins,
-  onCoinsRecharged,
-  onOpenRecharge,
-  onOpenWallet,
   hasOverlayAbove = false,
   onOpenAccountSwitcher,
   savedAccountsCount = 1,
 }) => {
   const insets = useSafeAreaInsets();
   const { colors, isDark } = useTheme();
+  const { showOnlineStatus, setShowOnlineStatus } = usePresence();
+  const appVersion = Constants.expoConfig?.version || '1.0.0';
   const scrollRef = useRef<any>(null);
   const [activeSubView, setActiveSubView] = useState<SettingsSubView>('main');
-  const [verificationFlowStep, setVerificationFlowStep] = useState<number | null>(null);
   const [algorithmFlowStep, setAlgorithmFlowStep] = useState<number>(0);
   const [hasSavedAlgorithm, setHasSavedAlgorithm] = useState<boolean>(() =>
     Boolean(
@@ -118,9 +115,9 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
   const [showAlgorithmDiscardDialog, setShowAlgorithmDiscardDialog] = useState(false);
   const [showAlgorithmResetDialog, setShowAlgorithmResetDialog] = useState(false);
   const [algorithmResetSignal, setAlgorithmResetSignal] = useState(0);
-  const [showVerificationDiscardDialog, setShowVerificationDiscardDialog] = useState(false);
   const [showLogoutConfirmDialog, setShowLogoutConfirmDialog] = useState(false);
-  const [showInlineRecharge, setShowInlineRecharge] = useState(false);
+  const [showDeleteAccountDialog, setShowDeleteAccountDialog] = useState(false);
+  const [isDeletingAccount, setIsDeletingAccount] = useState(false);
   const [blockedCount, setBlockedCount] = useState<number>(
     () => getCachedBlockedRelation(currentSeller?.id).blockedByMe.length
   );
@@ -161,13 +158,12 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
           setActiveSubView('main');
           setRenderedSubView(null);
           subViewSlideAnim.setValue(0);
-          setVerificationFlowStep(null);
           setAlgorithmFlowStep(0);
-          setShowInlineRecharge(false);
           setShowAlgorithmDiscardDialog(false);
           setShowAlgorithmResetDialog(false);
-          setShowVerificationDiscardDialog(false);
           setShowLogoutConfirmDialog(false);
+          setShowDeleteAccountDialog(false);
+          setIsDeletingAccount(false);
           setPendingUnblock(null);
         }
       });
@@ -176,15 +172,19 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
 
   useEffect(() => {
     if (activeSubView !== 'main') {
+      const isOpeningFromMain = renderedSubView === null;
       setRenderedSubView(activeSubView);
-      subViewSlideAnim.stopAnimation();
-      subViewSlideAnim.setValue(0);
-      Animated.timing(subViewSlideAnim, {
-        toValue: 1,
-        duration: 210,
-        easing: Easing.out(Easing.cubic),
-        useNativeDriver: true,
-      }).start();
+      scrollRef.current?.scrollTo({ y: 0, animated: false });
+      if (isOpeningFromMain) {
+        subViewSlideAnim.stopAnimation();
+        subViewSlideAnim.setValue(0);
+        Animated.timing(subViewSlideAnim, {
+          toValue: 1,
+          duration: 210,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: true,
+        }).start();
+      }
     } else if (renderedSubView) {
       Keyboard.dismiss();
       subViewSlideAnim.stopAnimation();
@@ -196,9 +196,7 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
       }).start(({ finished }) => {
         if (finished) {
           setRenderedSubView(null);
-          setVerificationFlowStep(null);
           setAlgorithmFlowStep(0);
-          setShowVerificationDiscardDialog(false);
           setShowAlgorithmDiscardDialog(false);
         }
       });
@@ -213,20 +211,10 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
     return unsubscribe;
   }, [currentSeller?.id, visible]);
 
-  const handleRequestScrollUp = (offset = 260) => {
-    setTimeout(() => {
-      scrollRef.current?.scrollTo({ y: offset, animated: true });
-    }, 100);
-  };
-
   const triggerHaptic = () => Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
 
   const handleBack = () => {
     triggerHaptic();
-    if (showInlineRecharge) {
-      setShowInlineRecharge(false);
-      return;
-    }
     if (showAlgorithmDiscardDialog) {
       setShowAlgorithmDiscardDialog(false);
       return;
@@ -235,12 +223,14 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
       setShowAlgorithmResetDialog(false);
       return;
     }
-    if (showVerificationDiscardDialog) {
-      setShowVerificationDiscardDialog(false);
-      return;
-    }
     if (showLogoutConfirmDialog) {
       setShowLogoutConfirmDialog(false);
+      return;
+    }
+    if (showDeleteAccountDialog) {
+      if (!isDeletingAccount) {
+        setShowDeleteAccountDialog(false);
+      }
       return;
     }
     if (pendingUnblock && !isUnblocking) {
@@ -257,14 +247,8 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
       }
       return;
     }
-    if (activeSubView === 'verification' && verificationFlowStep !== null) {
-      if (verificationFlowStep === 2) {
-        setVerificationFlowStep(1);
-      } else if (verificationFlowStep === 1) {
-        setShowVerificationDiscardDialog(true);
-      } else {
-        setVerificationFlowStep(null);
-      }
+    if (activeSubView === 'help' || activeSubView === 'terms' || activeSubView === 'privacy') {
+      setActiveSubView('about');
       return;
     }
     if (activeSubView !== 'main') {
@@ -275,6 +259,8 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
     }
   };
 
+  const activeSubViewRef = useRef(activeSubView);
+  activeSubViewRef.current = activeSubView;
   const handleBackRef = useRef(handleBack);
   handleBackRef.current = handleBack;
   const hasOverlayAboveRef = useRef(hasOverlayAbove);
@@ -283,23 +269,20 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
   canSwipeBackMainRef.current =
     activeSubView === 'main' &&
     !renderedSubView &&
-    !showInlineRecharge &&
     !showAlgorithmDiscardDialog &&
     !showAlgorithmResetDialog &&
-    !showVerificationDiscardDialog &&
     !showLogoutConfirmDialog &&
+    !showDeleteAccountDialog &&
     !pendingUnblock &&
     !unblockSuccessName;
   const canSwipeBackSubViewRef = useRef(false);
   canSwipeBackSubViewRef.current =
     Boolean(renderedSubView) &&
     algorithmFlowStep === 0 &&
-    verificationFlowStep === null &&
-    !showInlineRecharge &&
     !showAlgorithmDiscardDialog &&
     !showAlgorithmResetDialog &&
-    !showVerificationDiscardDialog &&
     !showLogoutConfirmDialog &&
+    !showDeleteAccountDialog &&
     !pendingUnblock &&
     !unblockSuccessName;
 
@@ -382,6 +365,21 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
         if (gestureState.dx > SCREEN_WIDTH * 0.28 || gestureState.vx > 0.65) {
           Keyboard.dismiss();
           triggerHaptic();
+          const currentView = activeSubViewRef.current;
+          if (
+            currentView === 'help' ||
+            currentView === 'terms' ||
+            currentView === 'privacy'
+          ) {
+            setActiveSubView('about');
+            Animated.timing(subViewSlideAnim, {
+              toValue: 1,
+              duration: 140,
+              easing: Easing.out(Easing.cubic),
+              useNativeDriver: true,
+            }).start();
+            return;
+          }
           Animated.timing(subViewSlideAnim, {
             toValue: 0,
             duration: 160,
@@ -417,22 +415,26 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
     switch (view) {
       case 'algorithm':
         return 'Algorithm';
-      case 'verification':
-        return 'Verification';
-      case 'tips':
-        return 'Safety Tips';
+      case 'theme':
+        return 'Theme';
+      case 'activity_status':
+        return 'Online status';
+      case 'permissions':
+        return 'Permissions';
+      case 'blocked':
+        return 'Blocked Accounts';
+      case 'manage_account':
+        return 'Manage Account';
+      case 'invite':
+        return 'Invite Friends';
+      case 'about':
+        return 'About';
       case 'help':
-        return 'Help';
+        return 'Help & Support';
       case 'terms':
         return 'Terms';
       case 'privacy':
-        return 'Policy';
-      case 'theme':
-        return 'Theme';
-      case 'language':
-        return 'Language';
-      case 'blocked':
-        return 'Blocked Accounts';
+        return 'Privacy Policy';
       default:
         return 'Settings';
     }
@@ -498,8 +500,8 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
           contentContainerStyle={styles.scrollContent}
           keyboardShouldPersistTaps="handled"
         >
-              {/* 1. TOOLS */}
-              <Text style={[styles.sectionLabel, { color: colors.textMuted }]}>Tools</Text>
+              {/* 1. PREFERENCES */}
+              <Text style={[styles.sectionLabel, { color: colors.textMuted }]}>Preferences</Text>
 
               {/* Algorithm Card */}
               <TouchableOpacity
@@ -519,60 +521,98 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                 </View>
               </TouchableOpacity>
 
-              {/* Verification Card */}
+              {/* Theme Card */}
               <TouchableOpacity
-                style={[styles.card, { marginBottom: 12, backgroundColor: colors.cardBg, borderColor: colors.border }]}
+                style={[styles.card, { marginBottom: 20, backgroundColor: colors.cardBg, borderColor: colors.border }]}
                 onPress={() => {
                   triggerHaptic();
-                  setActiveSubView('verification');
+                  setActiveSubView('theme');
                 }}
                 activeOpacity={0.7}
               >
                 <View style={styles.cardRow}>
                   <View style={[styles.iconWrap, { backgroundColor: colors.iconBg }]}>
-                    <Image
-                      source={require('../../../assets/black-badge.png')}
-                      style={{ width: 22, height: 22 }}
-                      contentFit="contain"
-                      tintColor={colors.logoTint}
+                    <Ionicons
+                      name={selectedTheme === 'dark' ? 'moon' : 'sunny'}
+                      size={21}
+                      color={colors.textPrimary}
                     />
                   </View>
-                  <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>Verification</Text>
+                  <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>Theme</Text>
                   <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
                 </View>
               </TouchableOpacity>
 
-              {/* Wallet Card */}
-              {onOpenWallet && (
-                <TouchableOpacity
-                  style={[styles.card, { marginBottom: 12, backgroundColor: colors.cardBg, borderColor: colors.border }]}
-                  onPress={() => {
-                    triggerHaptic();
-                    onOpenWallet();
-                  }}
-                  activeOpacity={0.7}
-                >
-                  <View style={styles.cardRow}>
-                    <View style={[styles.iconWrap, { backgroundColor: colors.iconBg }]}>
-                      <Ionicons name="wallet" size={21} color={colors.textPrimary} />
-                    </View>
-                    <Text style={[styles.cardTitle, { color: colors.textPrimary, flex: 1 }]}>Wallet</Text>
-                    <Text
-                      style={{
-                        fontSize: 12.5,
-                        fontWeight: '700',
-                        color: colors.textMuted,
-                        marginRight: 6,
-                      }}
-                    >
-                      {coinsBalance.toLocaleString()} coins
-                    </Text>
-                    <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
-                  </View>
-                </TouchableOpacity>
-              )}
+              {/* 2. PRIVACY */}
+              <Text style={[styles.sectionLabel, { color: colors.textMuted }]}>Privacy</Text>
 
-              {/* Contact Sync Toggle Card */}
+              {/* Activity Navigation Card */}
+              <TouchableOpacity
+                style={[styles.card, { marginBottom: 12, backgroundColor: colors.cardBg, borderColor: colors.border }]}
+                onPress={() => {
+                  triggerHaptic();
+                  setActiveSubView('activity_status');
+                }}
+                activeOpacity={0.7}
+              >
+                <View style={styles.cardRow}>
+                  <View style={[styles.iconWrap, { backgroundColor: colors.iconBg }]}>
+                    <Ionicons name="radio-button-on" size={20} color={colors.textPrimary} />
+                  </View>
+                  <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>Online status</Text>
+                  <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+                </View>
+              </TouchableOpacity>
+
+              {/* Permissions Card */}
+              <TouchableOpacity
+                style={[styles.card, { marginBottom: 12, backgroundColor: colors.cardBg, borderColor: colors.border }]}
+                onPress={() => {
+                  triggerHaptic();
+                  setActiveSubView('permissions');
+                }}
+                activeOpacity={0.7}
+              >
+                <View style={styles.cardRow}>
+                  <View style={[styles.iconWrap, { backgroundColor: colors.iconBg }]}>
+                    <Ionicons name="key" size={20} color={colors.textPrimary} />
+                  </View>
+                  <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>Permissions</Text>
+                  <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+                </View>
+              </TouchableOpacity>
+
+              {/* Blocked Accounts Card */}
+              <TouchableOpacity
+                style={[
+                  styles.card,
+                  {
+                    marginBottom: onToggleContactSync ? 12 : 20,
+                    backgroundColor: colors.cardBg,
+                    borderColor: colors.border,
+                  },
+                ]}
+                onPress={() => {
+                  triggerHaptic();
+                  setActiveSubView('blocked');
+                }}
+                activeOpacity={0.7}
+              >
+                <View style={styles.cardRow}>
+                  <View style={[styles.iconWrap, { backgroundColor: colors.iconBg }]}>
+                    <Ionicons name="ban" size={21} color={colors.textPrimary} />
+                  </View>
+                  <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>Blocked Accounts</Text>
+                  {blockedCount > 0 && (
+                    <Text style={{ fontSize: 13, fontWeight: '700', color: colors.textMuted, marginRight: 6 }}>
+                      {blockedCount}
+                    </Text>
+                  )}
+                  <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
+                </View>
+              </TouchableOpacity>
+
+              {/* Sync Contacts Toggle Card */}
               {onToggleContactSync && (
                 <View
                   style={[styles.card, { marginBottom: 20, backgroundColor: colors.cardBg, borderColor: colors.border }]}
@@ -599,151 +639,65 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                 </View>
               )}
 
-              {/* 2. PREFERENCES */}
-              <Text style={[styles.sectionLabel, { color: colors.textMuted }]}>Preferences</Text>
+              {/* 3. ACCOUNT */}
+              <Text style={[styles.sectionLabel, { color: colors.textMuted }]}>Account</Text>
 
-              {/* Theme Card */}
+              {/* Manage Account Card */}
               <TouchableOpacity
                 style={[styles.card, { marginBottom: 12, backgroundColor: colors.cardBg, borderColor: colors.border }]}
                 onPress={() => {
                   triggerHaptic();
-                  setActiveSubView('theme');
+                  setActiveSubView('manage_account');
                 }}
                 activeOpacity={0.7}
               >
                 <View style={styles.cardRow}>
                   <View style={[styles.iconWrap, { backgroundColor: colors.iconBg }]}>
-                    <Ionicons
-                      name={selectedTheme === 'dark' ? 'moon' : 'sunny'}
-                      size={21}
-                      color={colors.textPrimary}
-                    />
+                    <Ionicons name="person-circle" size={22} color={colors.textPrimary} />
                   </View>
-                  <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>Theme</Text>
+                  <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>Manage Account</Text>
                   <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
                 </View>
               </TouchableOpacity>
 
-              {/* Language Card */}
+              {/* Invite Friends Card */}
               <TouchableOpacity
                 style={[styles.card, { marginBottom: 12, backgroundColor: colors.cardBg, borderColor: colors.border }]}
                 onPress={() => {
                   triggerHaptic();
-                  setActiveSubView('language');
+                  setActiveSubView('invite');
                 }}
                 activeOpacity={0.7}
               >
                 <View style={styles.cardRow}>
                   <View style={[styles.iconWrap, { backgroundColor: colors.iconBg }]}>
-                    <Ionicons name="globe" size={21} color={colors.textPrimary} />
+                    <Ionicons name="paper-plane" size={20} color={colors.textPrimary} />
                   </View>
-                  <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>Language</Text>
+                  <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>Invite Friends</Text>
                   <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
                 </View>
               </TouchableOpacity>
 
-
-
-              {/* 3. HELP */}
-              <Text style={[styles.sectionLabel, { color: colors.textMuted }]}>Help</Text>
-
-              {/* Tips Card */}
-              <TouchableOpacity
-                style={[styles.card, { marginBottom: 12, backgroundColor: colors.cardBg, borderColor: colors.border }]}
-                onPress={() => {
-                  triggerHaptic();
-                  setActiveSubView('tips');
-                }}
-                activeOpacity={0.7}
-              >
-                <View style={styles.cardRow}>
-                  <View style={[styles.iconWrap, { backgroundColor: colors.iconBg }]}>
-                    <Ionicons name="bulb" size={21} color={colors.textPrimary} />
-                  </View>
-                  <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>Tips</Text>
-                  <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
-                </View>
-              </TouchableOpacity>
-
-              {/* Help Card */}
-              <TouchableOpacity
-                style={[styles.card, { marginBottom: 12, backgroundColor: colors.cardBg, borderColor: colors.border }]}
-                onPress={() => {
-                  triggerHaptic();
-                  setActiveSubView('help');
-                }}
-                activeOpacity={0.7}
-              >
-                <View style={styles.cardRow}>
-                  <View style={[styles.iconWrap, { backgroundColor: colors.iconBg }]}>
-                    <Ionicons name="help-circle" size={21} color={colors.textPrimary} />
-                  </View>
-                  <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>Help</Text>
-                  <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
-                </View>
-              </TouchableOpacity>
-
-              {/* Terms Card */}
-              <TouchableOpacity
-                style={[styles.card, { marginBottom: 12, backgroundColor: colors.cardBg, borderColor: colors.border }]}
-                onPress={() => {
-                  triggerHaptic();
-                  setActiveSubView('terms');
-                }}
-                activeOpacity={0.7}
-              >
-                <View style={styles.cardRow}>
-                  <View style={[styles.iconWrap, { backgroundColor: colors.iconBg }]}>
-                    <Ionicons name="document-text" size={21} color={colors.textPrimary} />
-                  </View>
-                  <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>Terms</Text>
-                  <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
-                </View>
-              </TouchableOpacity>
-
-              {/* Policy Card */}
+              {/* About Card (Help & Support, Terms, Privacy Policy) */}
               <TouchableOpacity
                 style={[styles.card, { marginBottom: 20, backgroundColor: colors.cardBg, borderColor: colors.border }]}
                 onPress={() => {
                   triggerHaptic();
-                  setActiveSubView('privacy');
+                  setActiveSubView('about');
                 }}
                 activeOpacity={0.7}
               >
                 <View style={styles.cardRow}>
                   <View style={[styles.iconWrap, { backgroundColor: colors.iconBg }]}>
-                    <Ionicons name="shield-checkmark" size={21} color={colors.textPrimary} />
+                    <Ionicons name="information-circle" size={22} color={colors.textPrimary} />
                   </View>
-                  <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>Policy</Text>
+                  <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>About</Text>
                   <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
                 </View>
               </TouchableOpacity>
 
-              {/* 4. ACCOUNT */}
-              <Text style={[styles.sectionLabel, { color: colors.textMuted }]}>Account</Text>
-
-              {/* Blocked Accounts Card */}
-              <TouchableOpacity
-                style={[styles.card, { marginBottom: 12, backgroundColor: colors.cardBg, borderColor: colors.border }]}
-                onPress={() => {
-                  triggerHaptic();
-                  setActiveSubView('blocked');
-                }}
-                activeOpacity={0.7}
-              >
-                <View style={styles.cardRow}>
-                  <View style={[styles.iconWrap, { backgroundColor: colors.iconBg }]}>
-                    <Ionicons name="ban" size={21} color={colors.textPrimary} />
-                  </View>
-                  <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>Blocked Accounts</Text>
-                  {blockedCount > 0 && (
-                    <Text style={{ fontSize: 13, fontWeight: '700', color: colors.textMuted, marginRight: 6 }}>
-                      {blockedCount}
-                    </Text>
-                  )}
-                  <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
-                </View>
-              </TouchableOpacity>
+              {/* 4. LOGIN */}
+              <Text style={[styles.sectionLabel, { color: colors.textMuted }]}>Login</Text>
 
               {/* Add Account Card */}
               {Boolean(onOpenAccountSwitcher) && (
@@ -772,7 +726,7 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
 
               {/* Log Out Card */}
               <TouchableOpacity
-                style={[styles.card, { backgroundColor: colors.cardBg, borderColor: colors.dangerBorder, marginBottom: 36 }]}
+                style={[styles.card, { backgroundColor: colors.cardBg, borderColor: colors.dangerBorder, marginBottom: 18 }]}
                 onPress={() => {
                   triggerHaptic();
                   setShowLogoutConfirmDialog(true);
@@ -787,9 +741,13 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                   <Ionicons name="chevron-forward" size={18} color={colors.danger} />
                 </View>
               </TouchableOpacity>
+
+              <Text style={[styles.versionFooter, { color: colors.textMuted }]}>
+                NIA v{appVersion}
+              </Text>
         </ScrollView>
 
-        {/* RIGHT-TO-LEFT SLIDING SUBPAGE OVERLAY (Algorithm, Verification, Theme, Language, Tips, Help, Terms, Policy, Blocked) */}
+        {/* RIGHT-TO-LEFT SLIDING SUBPAGE OVERLAY */}
         {renderedSubView !== null && (
           <Animated.View
             {...subViewEdgeSwipeResponder.panHandlers}
@@ -827,11 +785,7 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                 <Ionicons name="arrow-back" size={24} color={colors.textPrimary} />
               </TouchableOpacity>
               <Text style={[styles.headerTitle, { color: colors.textPrimary }]}>
-                {renderedSubView === 'verification' && verificationFlowStep !== null
-                  ? verificationFlowStep === 1
-                    ? 'Personal Details'
-                    : 'Durations'
-                  : renderedSubView === 'algorithm'
+                {renderedSubView === 'algorithm'
                   ? algorithmFlowStep === 1
                     ? 'Location'
                     : algorithmFlowStep === 2
@@ -841,15 +795,7 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                     : 'Algorithm'
                   : getHeaderTitle(renderedSubView)}
               </Text>
-              {renderedSubView === 'verification' &&
-              verificationFlowStep !== null &&
-              verificationFlowStep <= 2 ? (
-                <View style={[styles.stepBadge, { backgroundColor: colors.surface }]}>
-                  <Text style={[styles.stepBadgeText, { color: colors.textPrimary }]}>
-                    Step {verificationFlowStep} of 2
-                  </Text>
-                </View>
-              ) : renderedSubView === 'algorithm' &&
+              {renderedSubView === 'algorithm' &&
                 algorithmFlowStep > 0 &&
                 !hasSavedAlgorithm ? (
                 <View style={[styles.stepBadge, { backgroundColor: colors.surface }]}>
@@ -894,19 +840,20 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                   onSavedStateChange={setHasSavedAlgorithm}
                   resetSignal={algorithmResetSignal}
                 />
-              ) : renderedSubView === 'verification' ? (
-                <VerificationView
+              ) : renderedSubView === 'manage_account' ? (
+                <ManageAccountView
                   currentSeller={currentSeller}
-                  onSellerUpdated={onSellerUpdated}
-                  flowStep={verificationFlowStep}
-                  onFlowStepChange={setVerificationFlowStep}
-                  onRequestScrollUp={handleRequestScrollUp}
-                  coinsBalance={coinsBalance}
-                  onDeductCoins={onDeductCoins}
-                  onOpenRecharge={() => setShowInlineRecharge(true)}
+                  onPressDeleteAccount={() => setShowDeleteAccountDialog(true)}
                 />
-              ) : renderedSubView === 'tips' ? (
-                <TipsView />
+              ) : renderedSubView === 'permissions' ? (
+                <PermissionsView />
+              ) : renderedSubView === 'invite' ? (
+                <InviteFriendsView />
+              ) : renderedSubView === 'about' ? (
+                <AboutView
+                  appVersion={appVersion}
+                  onSelectSection={(sec) => setActiveSubView(sec)}
+                />
               ) : renderedSubView === 'help' ? (
                 <HelpView />
               ) : renderedSubView === 'terms' ? (
@@ -918,10 +865,10 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                   selectedTheme={selectedTheme}
                   onSelectTheme={onSelectTheme}
                 />
-              ) : renderedSubView === 'language' ? (
-                <LanguageView
-                  selectedLanguage={selectedLanguage}
-                  onSelectLanguage={onSelectLanguage}
+              ) : renderedSubView === 'activity_status' ? (
+                <ActivityStatusView
+                  showOnlineStatus={showOnlineStatus}
+                  onSelect={(show) => void setShowOnlineStatus(show)}
                 />
               ) : renderedSubView === 'blocked' ? (
                 <BlockedAccountsView
@@ -973,29 +920,12 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
 
         <CenteredConfirmDialog
           inline={true}
-          visible={showVerificationDiscardDialog}
-          title="Discard application?"
-          message="If you leave now, your entered verification details will be lost."
-          iconName="trash-outline"
-          iconColor="#EF4444"
-          cancelText="Cancel"
-          confirmText="Discard"
-          isDestructive={true}
-          onCancel={() => setShowVerificationDiscardDialog(false)}
-          onConfirm={() => {
-            setShowVerificationDiscardDialog(false);
-            setVerificationFlowStep(null);
-          }}
-        />
-
-        <CenteredConfirmDialog
-          inline={true}
           visible={showLogoutConfirmDialog}
           title="Log out of Nia?"
           message={
             savedAccountsCount > 1
               ? `Log out of ${currentSeller?.full_name || 'this account'}? You'll be switched to your other signed-in account.`
-              : "Are you sure you want to log out? You'll need to sign in again to access your store, listings, and wallet."
+              : "Are you sure you want to log out? You'll need to sign in again to access your store and listings."
           }
           iconName="log-out-outline"
           iconColor={colors.danger}
@@ -1005,6 +935,37 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
           onCancel={() => setShowLogoutConfirmDialog(false)}
           onConfirm={() => {
             setShowLogoutConfirmDialog(false);
+            onClose();
+            onSignOut();
+          }}
+        />
+
+        <CenteredConfirmDialog
+          inline={true}
+          visible={showDeleteAccountDialog}
+          title="Delete your Nia account?"
+          message="This permanently deletes your profile, listings, stories, and account data. This action cannot be undone."
+          iconName="trash-outline"
+          iconColor={colors.danger}
+          cancelText="Cancel"
+          confirmText={isDeletingAccount ? 'Deleting...' : 'Delete Account'}
+          isDestructive={true}
+          onCancel={() => {
+            if (!isDeletingAccount) setShowDeleteAccountDialog(false);
+          }}
+          onConfirm={async () => {
+            if (isDeletingAccount) return;
+            setIsDeletingAccount(true);
+            const res = await deleteCurrentSellerAccount();
+            setIsDeletingAccount(false);
+            if (!res.success) {
+              Alert.alert(
+                'Delete Failed',
+                res.error || 'Could not delete account. Please try again.'
+              );
+              return;
+            }
+            setShowDeleteAccountDialog(false);
             onClose();
             onSignOut();
           }}
@@ -1051,19 +1012,6 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
           iconBgColor="rgba(5, 150, 105, 0.14)"
           buttonText="Done"
           onDismiss={() => setUnblockSuccessName(null)}
-        />
-
-        {/* IN-FLOW STACKED COIN RECHARGE (Opens smoothly ON TOP of Verification — zero close/reopen) */}
-        <CoinRechargeModal
-          inline={true}
-          visible={showInlineRecharge}
-          onClose={() => setShowInlineRecharge(false)}
-          sellerId={currentSeller?.id}
-          sellerPhone={currentSeller?.phone}
-          coinsBalance={coinsBalance}
-          onRechargeSuccess={(addedCoins) => {
-            onCoinsRecharged?.(addedCoins);
-          }}
         />
         </View>
       </Animated.View>
@@ -1188,5 +1136,11 @@ const styles = StyleSheet.create({
     fontSize: 15,
     fontWeight: '700',
     color: '#0F172A',
+  },
+  versionFooter: {
+    textAlign: 'center',
+    fontSize: 12.5,
+    fontWeight: '600',
+    marginBottom: 24,
   },
 });

@@ -26,7 +26,8 @@ import * as Haptics from 'expo-haptics';
 import { SellerProfile } from '../../types/marketplace';
 import { CANONICAL_CATEGORIES, MainCategoryItem } from '../../lib/commerce/taxonomy';
 import { supabase } from '../../lib/core/supabase';
-import { sanitizeDisplayName } from '../../lib/core/textNormalize';
+import { sanitizeDisplayName, sanitizeListingTitle } from '../../lib/core/textNormalize';
+import { POST_TYPOGRAPHY } from '../../lib/core/typography';
 import {
   getCachedBlockedRelation,
   subscribeToBlockChanges,
@@ -139,7 +140,6 @@ interface SearchExploreModalProps {
   onToggleSave?: (listingId: string) => void;
   followedSellerIds?: string[];
   onToggleFollow?: (sellerId: string, sellerName?: string) => void;
-  onBoostPress?: (listing: any) => void;
   onEditPress?: (listing: any) => void;
   onSellerPress?: (seller: any) => void;
   onPublishStory?: (story: any) => void;
@@ -162,7 +162,6 @@ export const SearchExploreModal: React.FC<SearchExploreModalProps> = ({
   onToggleSave,
   followedSellerIds = [],
   onToggleFollow,
-  onBoostPress,
   onEditPress,
   onSellerPress,
   onPublishStory,
@@ -779,7 +778,7 @@ export const SearchExploreModal: React.FC<SearchExploreModalProps> = ({
 
         <View style={styles.productInfo}>
           <Text style={styles.productTitle} numberOfLines={1}>
-            {item.title || 'Untitled Product'}
+            {sanitizeListingTitle(item.title, 'Untitled Product')}
           </Text>
           <Text style={styles.productPrice} numberOfLines={1}>
             {formatTzsPrice(item)}
@@ -1476,10 +1475,6 @@ export const SearchExploreModal: React.FC<SearchExploreModalProps> = ({
             onToggleSave={onToggleSave}
             followedSellerIds={followedSellerIds}
             onToggleFollow={onToggleFollow}
-            onBoostPress={(listing) => {
-              setInlineDetailListing(null);
-              onBoostPress?.(listing);
-            }}
             onEditPress={(listing) => {
               setInlineDetailListing(null);
               onEditPress?.(listing);
@@ -1949,8 +1944,7 @@ const createStyles = (colors: ThemeColors, isDark: boolean) =>
       paddingVertical: 9,
     },
     productTitle: {
-      fontSize: 13,
-      fontWeight: '600',
+      ...POST_TYPOGRAPHY.gridTitle,
       color: colors.textPrimary,
       marginBottom: 3,
     },

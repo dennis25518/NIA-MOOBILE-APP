@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
+  Alert,
   Animated,
   BackHandler,
   Dimensions,
@@ -7,6 +8,7 @@ import {
   GestureResponderEvent,
   Keyboard,
   Pressable,
+  ScrollView,
   StyleSheet,
   Text,
   TextInput,
@@ -26,8 +28,9 @@ import {
   useMicrophonePermissions,
 } from 'expo-camera';
 import { SellerProfile } from '../../types/marketplace';
+import { blockSeller } from '../../lib/auth/blockService';
 import { supabase } from '../../lib/core/supabase';
-import { sanitizeDisplayName } from '../../lib/core/textNormalize';
+import { sanitizeDisplayName, sanitizeListingTitle } from '../../lib/core/textNormalize';
 import {
   adjustLiveViewerCount,
   createLiveReactionChannel,
@@ -52,8 +55,18 @@ import {
 } from '../../lib/live/liveVideoEngine';
 import { DefaultUserAvatar } from '../common/DefaultUserAvatar';
 import { LiveCoHostRail } from './LiveCoHostRail';
+import { ModalOfflinePill } from '../common/ModalOfflinePill';
 
 const { height: SCREEN_HEIGHT } = Dimensions.get('window');
+
+const LIVE_REPORT_REASONS = [
+  'Spam or scam',
+  'Inappropriate or adult content',
+  'Harassment or hate speech',
+  'Counterfeit or illegal goods',
+  'Child safety concern',
+  'Other',
+];
 
 interface LiveViewerScreenProps {
   stream: LiveStreamRecord | null;
@@ -115,8 +128,16 @@ export const LiveViewerScreen: React.FC<LiveViewerScreenProps> = ({
   const [myCamOn, setMyCamOn] = useState(true);
   const [dismissedInvitePrompt, setDismissedInvitePrompt] = useState(false);
 
+  const [showSafetyMenu, setShowSafetyMenu] = useState(false);
+  const [showReportLiveModal, setShowReportLiveModal] = useState(false);
+  const [selectedReportReason, setSelectedReportReason] = useState('');
+  const [reportDetails, setReportDetails] = useState('');
+  const [isSubmittingReport, setIsSubmittingReport] = useState(false);
+  const [showBlockConfirm, setShowBlockConfirm] = useState(false);
+  const [isBlockingHost, setIsBlockingHost] = useState(false);
+
   const pulseAnim = useRef(new Animated.Value(1)).current;
-  const connectedRoleRef = useRef<'viewer' | 'cohost' | null>(null);
+  const connectedKeyRef = useRef<string | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const isKeyboardOpenRef = useRef(false);
@@ -151,9 +172,16 @@ export const LiveViewerScreen: React.FC<LiveViewerScreenProps> = ({
     setMyMicOn(true);
     setMyCamOn(true);
     setDismissedInvitePrompt(false);
+    setShowSafetyMenu(false);
+    setShowReportLiveModal(false);
+    setSelectedReportReason('');
+    setReportDetails('');
+    setIsSubmittingReport(false);
+    setShowBlockConfirm(false);
+    setIsBlockingHost(false);
     setTapHearts([]);
     setFloatingHearts([]);
-    connectedRoleRef.current = null;
+    connectedKeyRef.current = null;
     joinedAtMsRef.current = Date.now();
     sessionLikesSentRef.current = 0;
     pendingLikesRef.current = 0;
@@ -302,20 +330,25 @@ export const LiveViewerScreen: React.FC<LiveViewerScreenProps> = ({
           likesSent: sessionLikesSentRef.current,
         });
       }
-      if (currentSeller?.id && connectedRoleRef.current === 'cohost') {
+      if (currentSeller?.id && connectedKeyRef.current?.endsWith(':cohost')) {
         void updateLiveGuestStatus(streamId, String(currentSeller.id), 'left');
       }
-      connectedRoleRef.current = null;
+      connectedKeyRef.current = null;
       void liveVideoEngine.disconnect();
     };
   }, [initialStream?.id]);
 
+  const isStreamEnded = (liveStream ?? initialStream)?.status === 'ended';
+
   // Connect or switch LiveKit role seamlessly when promoted to Co-Host or stepped down to Viewer
   useEffect(() => {
-    if (!initialStream?.id || liveStream?.status === 'ended') return;
+    if (!initialStream?.id || !initialStream?.room_name || isStreamEnded) {
+      return;
+    }
     const desiredRole: 'viewer' | 'cohost' = isCoHostActive ? 'cohost' : 'viewer';
-    if (connectedRoleRef.current === desiredRole) return;
-    connectedRoleRef.current = desiredRole;
+    const targetKey = `${initialStream.id}:${desiredRole}`;
+    if (connectedKeyRef.current === targetKey) return;
+    connectedKeyRef.current = targetKey;
 
     let active = true;
     void (async () => {
@@ -335,48 +368,62 @@ export const LiveViewerScreen: React.FC<LiveViewerScreenProps> = ({
       });
       if (!active) return;
 
-      if (tokenRes.ok && tokenRes.url && tokenRes.token) {
-        if (desiredRole === 'cohost') {
-          const conn = await liveVideoEngine.connectAsCoHost({
-            url: tokenRes.url,
-            token: tokenRes.token,
-            hostSellerId: String(initialStream.host_seller_id),
-            micEnabled: myMicOn,
-            cameraEnabled: myCamOn,
-            facing: 'front',
-            onLocalVideoTrack: (track) => {
-              if (active) setLocalVideoTrack(track);
-            },
-            onRemoteVideoTrack: (track) => {
-              if (active) setRemoteVideoTrack(track);
-            },
-            onRemoteVideoTracks: (tracks) => {
-              if (active) setRemoteVideoTracks(tracks);
-            },
-          });
-          if (active) setEngineMode(conn.mode);
-        } else {
-          setLocalVideoTrack(null);
-          const conn = await liveVideoEngine.connectAsViewer({
-            url: tokenRes.url,
-            token: tokenRes.token,
-            hostSellerId: String(initialStream.host_seller_id),
-            onRemoteVideoTrack: (track) => {
-              if (active) setRemoteVideoTrack(track);
-            },
-            onRemoteVideoTracks: (tracks) => {
-              if (active) setRemoteVideoTracks(tracks);
-            },
-          });
-          if (active) setEngineMode(conn.mode);
+      if (!tokenRes.ok || !tokenRes.url || !tokenRes.token) {
+        if (connectedKeyRef.current === targetKey) {
+          connectedKeyRef.current = null;
         }
+        return;
+      }
+
+      if (desiredRole === 'cohost') {
+        const conn = await liveVideoEngine.connectAsCoHost({
+          url: tokenRes.url,
+          token: tokenRes.token,
+          hostSellerId: String(initialStream.host_seller_id),
+          micEnabled: myMicOn,
+          cameraEnabled: myCamOn,
+          facing: 'front',
+          onLocalVideoTrack: (track) => {
+            if (active) setLocalVideoTrack(track);
+          },
+          onRemoteVideoTrack: (track) => {
+            if (active) setRemoteVideoTrack(track);
+          },
+          onRemoteVideoTracks: (tracks) => {
+            if (active) setRemoteVideoTracks(tracks);
+          },
+        });
+        if (active) setEngineMode(conn.mode);
+      } else {
+        setLocalVideoTrack(null);
+        const conn = await liveVideoEngine.connectAsViewer({
+          url: tokenRes.url,
+          token: tokenRes.token,
+          hostSellerId: String(initialStream.host_seller_id),
+          onRemoteVideoTrack: (track) => {
+            if (active) setRemoteVideoTrack(track);
+          },
+          onRemoteVideoTracks: (tracks) => {
+            if (active) setRemoteVideoTracks(tracks);
+          },
+        });
+        if (active) setEngineMode(conn.mode);
       }
     })();
 
     return () => {
       active = false;
+      if (connectedKeyRef.current === targetKey) {
+        connectedKeyRef.current = null;
+      }
     };
-  }, [initialStream?.id, initialStream?.room_name, isCoHostActive, liveStream?.status]);
+  }, [
+    initialStream?.id,
+    initialStream?.room_name,
+    initialStream?.host_seller_id,
+    isCoHostActive,
+    isStreamEnded,
+  ]);
 
   useEffect(() => {
     if (myGuestRecord?.status === 'invited') {
@@ -634,6 +681,56 @@ export const LiveViewerScreen: React.FC<LiveViewerScreenProps> = ({
     setGuests(fresh);
   };
 
+  const handleSubmitLiveReport = async () => {
+    if (!selectedReportReason || isSubmittingReport) return;
+    triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+    setIsSubmittingReport(true);
+    try {
+      const { error } = await supabase.from('live_stream_reports').insert({
+        stream_id: liveStream.id,
+        host_seller_id: liveStream.host_seller_id,
+        reporter_id: currentSeller?.id || null,
+        reason: selectedReportReason,
+        details: reportDetails.trim() || null,
+      });
+      if (error) throw error;
+      setShowReportLiveModal(false);
+      setSelectedReportReason('');
+      setReportDetails('');
+      Alert.alert(
+        'Report Received',
+        'Thank you. Our Trust & Safety team will review this live stream.'
+      );
+    } catch (err: any) {
+      Alert.alert(
+        'Report Failed',
+        err?.message || 'Could not submit report. Please try again.'
+      );
+    } finally {
+      setIsSubmittingReport(false);
+    }
+  };
+
+  const handleConfirmBlockHost = async () => {
+    if (!currentSeller?.id || !liveStream?.host_seller_id || isBlockingHost) return;
+    triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+    setIsBlockingHost(true);
+    const res = await blockSeller(
+      String(currentSeller.id),
+      String(liveStream.host_seller_id)
+    );
+    setIsBlockingHost(false);
+    if (!res.ok) {
+      Alert.alert(
+        'Block Failed',
+        res.error || 'Could not block this account. Please try again.'
+      );
+      return;
+    }
+    setShowBlockConfirm(false);
+    onClose();
+  };
+
   const backdropUri =
     liveStream.pinned_listing_image ||
     liveStream.cover_image ||
@@ -650,6 +747,7 @@ export const LiveViewerScreen: React.FC<LiveViewerScreenProps> = ({
           style={styles.videoLayer}
           videoTrack={remoteVideoTrack}
           objectFit="cover"
+          zOrder={0}
         />
       ) : (
         <View style={styles.previewBackdrop}>
@@ -781,6 +879,19 @@ export const LiveViewerScreen: React.FC<LiveViewerScreenProps> = ({
                 <Text style={styles.viewerCountText}>{liveLikesCount}</Text>
               </View>
 
+              {!isHostOwn && (
+                <TouchableOpacity
+                  style={styles.closeBtn}
+                  onPress={() => {
+                    triggerHaptic();
+                    setShowSafetyMenu(true);
+                  }}
+                  hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                >
+                  <Ionicons name="ellipsis-vertical" size={18} color="#FFFFFF" />
+                </TouchableOpacity>
+              )}
+
               <TouchableOpacity
                 style={styles.closeBtn}
                 onPress={() => {
@@ -793,6 +904,8 @@ export const LiveViewerScreen: React.FC<LiveViewerScreenProps> = ({
               </TouchableOpacity>
             </View>
           </View>
+
+          <ModalOfflinePill label="Connection lost · Trying to reconnect..." />
 
           {/* Right-Edge Co-Host Rail — Anchored Bottom-Right Above Like Button */}
           {!isHostOwn && !hasEnded && (
@@ -987,7 +1100,7 @@ export const LiveViewerScreen: React.FC<LiveViewerScreenProps> = ({
                 )}
                 <View style={{ flex: 1, marginRight: 8 }}>
                   <Text style={styles.pinnedTitle} numberOfLines={1}>
-                    {liveStream.pinned_listing_title || 'Featured Item'}
+                    {sanitizeListingTitle(liveStream.pinned_listing_title, 'Featured Item')}
                   </Text>
                   {Boolean(liveStream.pinned_listing_price_tzs) && (
                     <Text style={styles.pinnedPrice}>
@@ -1105,6 +1218,164 @@ export const LiveViewerScreen: React.FC<LiveViewerScreenProps> = ({
               onPress={() => void handleDeclineInvite()}
             >
               <Text style={styles.promptDismissText}>Decline</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      )}
+
+      {/* SAFETY OPTIONS MENU (REPORT / BLOCK) */}
+      {showSafetyMenu && !hasEnded && (
+        <View style={styles.modalOverlay}>
+          <View style={styles.promptCard}>
+            <Text style={styles.promptTitle}>Live Options</Text>
+            <Text style={styles.promptSub}>
+              Keep NIA safe by reporting abusive broadcasts or blocking this host.
+            </Text>
+            <TouchableOpacity
+              style={styles.promptPrimaryBtn}
+              onPress={() => {
+                triggerHaptic();
+                setShowSafetyMenu(false);
+                setSelectedReportReason('');
+                setReportDetails('');
+                setShowReportLiveModal(true);
+              }}
+              activeOpacity={0.86}
+            >
+              <Text style={styles.promptPrimaryText}>Report Live</Text>
+            </TouchableOpacity>
+            {Boolean(currentSeller?.id) && (
+              <TouchableOpacity
+                style={[styles.promptSecondaryBtn, { borderColor: '#DC2626' }]}
+                onPress={() => {
+                  triggerHaptic();
+                  setShowSafetyMenu(false);
+                  setShowBlockConfirm(true);
+                }}
+                activeOpacity={0.86}
+              >
+                <Text style={[styles.promptSecondaryText, { color: '#DC2626' }]}>
+                  Block {sanitizeDisplayName(liveStream.host_name, 'Host')}
+                </Text>
+              </TouchableOpacity>
+            )}
+            <TouchableOpacity
+              style={styles.promptDismissBtn}
+              onPress={() => setShowSafetyMenu(false)}
+            >
+              <Text style={styles.promptDismissText}>Cancel</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      )}
+
+      {/* REPORT LIVE MODAL */}
+      {showReportLiveModal && (
+        <View style={styles.modalOverlay}>
+          <View style={[styles.promptCard, { maxWidth: 340, alignItems: 'stretch' }]}>
+            <Text style={styles.promptTitle}>Report Live Stream</Text>
+            <Text style={[styles.promptSub, { marginBottom: 12 }]}>
+              Select a reason why you are reporting this broadcast:
+            </Text>
+            <ScrollView style={{ maxHeight: 220 }} showsVerticalScrollIndicator={false}>
+              {LIVE_REPORT_REASONS.map((reason) => {
+                const selected = selectedReportReason === reason;
+                return (
+                  <TouchableOpacity
+                    key={reason}
+                    style={[
+                      styles.reportReasonRow,
+                      selected && styles.reportReasonRowActive,
+                    ]}
+                    onPress={() => {
+                      triggerHaptic();
+                      setSelectedReportReason(reason);
+                    }}
+                    activeOpacity={0.8}
+                  >
+                    <Text
+                      style={[
+                        styles.reportReasonText,
+                        selected && styles.reportReasonTextActive,
+                      ]}
+                    >
+                      {reason}
+                    </Text>
+                    {selected && (
+                      <Ionicons name="checkmark-circle" size={18} color="#0F172A" />
+                    )}
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
+            <TextInput
+              style={styles.reportDetailsInput}
+              placeholder="Optional details (what happened?)"
+              placeholderTextColor="#94A3B8"
+              value={reportDetails}
+              onChangeText={setReportDetails}
+              multiline
+              maxLength={300}
+            />
+            <TouchableOpacity
+              style={[
+                styles.promptPrimaryBtn,
+                (!selectedReportReason || isSubmittingReport) && { opacity: 0.45 },
+              ]}
+              onPress={() => void handleSubmitLiveReport()}
+              disabled={!selectedReportReason || isSubmittingReport}
+              activeOpacity={0.86}
+            >
+              <Text style={styles.promptPrimaryText}>
+                {isSubmittingReport ? 'Submitting...' : 'Submit Report'}
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.promptDismissBtn}
+              onPress={() => {
+                if (!isSubmittingReport) setShowReportLiveModal(false);
+              }}
+            >
+              <Text style={styles.promptDismissText}>Cancel</Text>
+            </TouchableOpacity>
+          </View>
+        </View>
+      )}
+
+      {/* BLOCK HOST CONFIRMATION */}
+      {showBlockConfirm && (
+        <View style={styles.modalOverlay}>
+          <View style={styles.promptCard}>
+            <View style={[styles.promptIconCircle, { backgroundColor: '#FEE2E2' }]}>
+              <Ionicons name="ban" size={26} color="#DC2626" />
+            </View>
+            <Text style={styles.promptTitle}>
+              Block {sanitizeDisplayName(liveStream.host_name, 'this seller')}?
+            </Text>
+            <Text style={styles.promptSub}>
+              You will leave this live stream and will no longer see their listings, stories, or live broadcasts.
+            </Text>
+            <TouchableOpacity
+              style={[
+                styles.promptPrimaryBtn,
+                { backgroundColor: '#DC2626' },
+                isBlockingHost && { opacity: 0.6 },
+              ]}
+              onPress={() => void handleConfirmBlockHost()}
+              disabled={isBlockingHost}
+              activeOpacity={0.86}
+            >
+              <Text style={styles.promptPrimaryText}>
+                {isBlockingHost ? 'Blocking...' : 'Block'}
+              </Text>
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={styles.promptDismissBtn}
+              onPress={() => {
+                if (!isBlockingHost) setShowBlockConfirm(false);
+              }}
+            >
+              <Text style={styles.promptDismissText}>Cancel</Text>
             </TouchableOpacity>
           </View>
         </View>
@@ -1603,5 +1874,47 @@ const styles = StyleSheet.create({
     color: '#64748B',
     fontSize: 13.5,
     fontWeight: '600',
+  },
+  reportReasonRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 10,
+    paddingHorizontal: 12,
+    borderRadius: 12,
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    backgroundColor: '#F8FAFC',
+    marginBottom: 8,
+  },
+  reportReasonRowActive: {
+    borderColor: '#0F172A',
+    backgroundColor: '#F1F5F9',
+  },
+  reportReasonText: {
+    fontSize: 13.5,
+    fontWeight: '600',
+    color: '#334155',
+    flex: 1,
+    marginRight: 8,
+  },
+  reportReasonTextActive: {
+    color: '#0F172A',
+    fontWeight: '700',
+  },
+  reportDetailsInput: {
+    borderWidth: 1,
+    borderColor: '#E2E8F0',
+    backgroundColor: '#F8FAFC',
+    borderRadius: 12,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    fontSize: 13,
+    color: '#0F172A',
+    minHeight: 56,
+    maxHeight: 90,
+    textAlignVertical: 'top',
+    marginTop: 4,
+    marginBottom: 14,
   },
 });

@@ -48,15 +48,16 @@ export const MUSIC_GLOBAL_TABS = [
  * Different users or different sessions see a fresh, distinct track order.
  */
 function seededShuffle<T>(array: T[], seedStr?: string): T[] {
-  const arr = [...array];
+  const arr = array.filter((item): item is T => item != null);
   let seed = 0;
   if (seedStr) {
     for (let i = 0; i < seedStr.length; i++) {
-      seed = (seed * 31 + seedStr.charCodeAt(i)) & 0xffffffff;
+      seed = (seed * 31 + seedStr.charCodeAt(i)) >>> 0;
     }
   } else {
-    seed = Date.now() & 0xffffffff;
+    seed = Date.now() >>> 0;
   }
+  seed = seed % 233280;
 
   function random() {
     seed = (seed * 9301 + 49297) % 233280;

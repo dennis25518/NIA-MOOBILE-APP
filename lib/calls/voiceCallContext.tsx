@@ -7,7 +7,16 @@ import React, {
   useRef,
   useState,
 } from 'react';
-import { Alert, AppState, BackHandler, Linking, View } from 'react-native';
+import {
+  Alert,
+  AppState,
+  BackHandler,
+  Linking,
+  PermissionsAndroid,
+  Platform,
+  View,
+} from 'react-native';
+import { Camera } from 'expo-camera';
 import * as Haptics from 'expo-haptics';
 import { SellerProfile } from '../../types/marketplace';
 import { soundManager } from '../media/soundManager';
@@ -50,6 +59,34 @@ interface VoiceCallContextValue {
 const VoiceCallContext = createContext<VoiceCallContextValue | null>(null);
 
 let nextPortalHostSeq = 0;
+
+const ensureMicrophonePermission = async (): Promise<boolean> => {
+  try {
+    if (Platform.OS === 'android') {
+      const already = await PermissionsAndroid.check(
+        PermissionsAndroid.PERMISSIONS.RECORD_AUDIO
+      );
+      if (already) return true;
+      const status = await PermissionsAndroid.request(
+        PermissionsAndroid.PERMISSIONS.RECORD_AUDIO,
+        {
+          title: 'Microphone Permission',
+          message: 'NIA needs microphone access so people can hear you on voice calls.',
+          buttonPositive: 'Allow',
+        }
+      );
+      return status === PermissionsAndroid.RESULTS.GRANTED;
+    }
+    if (Platform.OS === 'ios') {
+      const res = await Camera.requestMicrophonePermissionsAsync();
+      return Boolean(res?.granted);
+    }
+    return true;
+  } catch (err) {
+    console.warn('[VoiceCall] Mic permission check warning:', err);
+    return false;
+  }
+};
 
 export const useVoiceCall = (): VoiceCallContextValue => {
   const ctx = useContext(VoiceCallContext);
@@ -103,8 +140,10 @@ export const VoiceCallProvider: React.FC<VoiceCallProviderProps> = ({
   durationRef.current = durationSeconds;
   const handledTerminalRef = useRef<string | null>(null);
   const pendingCancelledRef = useRef(false);
+  const connectedCallIdRef = useRef<string | null>(null);
 
   const cleanupCallState = useCallback(async () => {
+    connectedCallIdRef.current = null;
     void callSoundManager.stop();
     await livekitVoiceEngine.disconnect();
     setActiveCall(null);
@@ -119,9 +158,17 @@ export const VoiceCallProvider: React.FC<VoiceCallProviderProps> = ({
   const connectAudioRoom = useCallback(
     async (call: VoiceCallRecord, role: 'outgoing' | 'incoming') => {
       if (!currentSeller?.id) return;
+      if (connectedCallIdRef.current === call.id) return;
+      connectedCallIdRef.current = call.id;
       setConnectionState((prev) => (role === 'incoming' ? 'connecting' : prev));
 
       try {
+        await callSoundManager.stop();
+        const micGranted = await ensureMicrophonePermission();
+        if (!micGranted) {
+          console.warn('[VoiceCall] Microphone permission denied; audio capture may be muted.');
+        }
+
         const participantName = sanitizeDisplayName(
           currentSeller.full_name,
           'NIA User'
@@ -157,6 +204,7 @@ export const VoiceCallProvider: React.FC<VoiceCallProviderProps> = ({
           setConnectionState('connected');
         }
       } catch (err: any) {
+        connectedCallIdRef.current = null;
         console.warn('[VoiceCall] Room connect error:', err);
         if (role === 'incoming') {
           setConnectionState('connected');
@@ -280,6 +328,7 @@ export const VoiceCallProvider: React.FC<VoiceCallProviderProps> = ({
       setActiveCall((prev) => (prev && prev.id === callId ? { ...prev, ...updated } : prev));
 
       if (updated.status === 'accepted' && callDirection === 'outgoing') {
+        void callSoundManager.stop();
         if (
           connectionStateRef.current === 'ringing' ||
           connectionStateRef.current === 'connecting'
@@ -287,6 +336,10 @@ export const VoiceCallProvider: React.FC<VoiceCallProviderProps> = ({
           void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Medium);
           setConnectionState('connected');
         }
+        const mergedCall = activeCallRef.current
+          ? { ...activeCallRef.current, ...updated }
+          : updated;
+        void connectAudioRoom(mergedCall, 'outgoing');
       } else if (
         updated.status === 'declined' ||
         updated.status === 'missed' ||
@@ -299,7 +352,7 @@ export const VoiceCallProvider: React.FC<VoiceCallProviderProps> = ({
     });
 
     return unsub;
-  }, [activeCall?.id, callDirection, cleanupCallState]);
+  }, [activeCall?.id, callDirection, cleanupCallState, connectAudioRoom]);
 
   // Tick call duration while connected
   useEffect(() => {
@@ -415,7 +468,6 @@ export const VoiceCallProvider: React.FC<VoiceCallProviderProps> = ({
         }
 
         setActiveCall(created);
-        void connectAudioRoom(created, 'outgoing');
       } catch (err: any) {
         await cleanupCallState();
         Alert.alert(
@@ -430,7 +482,7 @@ export const VoiceCallProvider: React.FC<VoiceCallProviderProps> = ({
   const acceptIncomingCall = useCallback(async () => {
     const current = activeCallRef.current;
     if (!current) return;
-    void callSoundManager.stop();
+    await callSoundManager.stop();
     void Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Heavy);
     setConnectionState('connecting');
 

@@ -242,6 +242,7 @@ export const SuggestedSellersCarousel: React.FC<SuggestedSellersCarouselProps> =
     );
   }
 );
+SuggestedSellersCarousel.displayName = 'SuggestedSellersCarousel';
 
 const createStyles = (colors: ThemeColors) =>
   StyleSheet.create({

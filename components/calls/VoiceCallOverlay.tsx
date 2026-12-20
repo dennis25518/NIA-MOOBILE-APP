@@ -15,6 +15,7 @@ import { Image } from 'expo-image';
 import { VoiceCallRecord } from '../../lib/calls/voiceCallService';
 import { sanitizeDisplayName } from '../../lib/core/textNormalize';
 import { DefaultUserAvatar } from '../common/DefaultUserAvatar';
+import { ModalOfflinePill } from '../common/ModalOfflinePill';
 
 export type CallConnectionState =
   | 'ringing'
@@ -257,6 +258,8 @@ export const VoiceCallOverlay: React.FC<VoiceCallOverlayProps> = ({
         >
           {statusText}
         </Text>
+
+        <ModalOfflinePill label="No internet connection · Reconnecting call..." />
 
         {connectionState === 'connected' && engineMode === 'preview' && (
           <View style={styles.previewNoticePill}>

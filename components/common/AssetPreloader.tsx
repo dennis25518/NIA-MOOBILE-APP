@@ -3,6 +3,7 @@ import { Image as RNImage, View } from 'react-native';
 import { Image } from 'expo-image';
 import * as Font from 'expo-font';
 import { Ionicons, MaterialCommunityIcons } from '@expo/vector-icons';
+import { warmGalleryCache } from '../../lib/media/galleryCache';
 
 // Critical local UI & payment assets pre-warmed into RAM at app startup (0ms paint delay)
 const PRELOAD_LOCAL_ASSETS = [
@@ -37,6 +38,12 @@ export const AssetPreloader: React.FC = () => {
         Image.prefetch(uris, 'memory-disk').catch(() => {});
       }
     } catch {}
+
+    // Pre-warm recent device gallery photos/videos silently if permission is already granted
+    const timer = setTimeout(() => {
+      void warmGalleryCache();
+    }, 800);
+    return () => clearTimeout(timer);
   }, []);
 
   return (

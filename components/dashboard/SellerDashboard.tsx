@@ -41,7 +41,7 @@ import {
 } from '../../lib/notifications/pushService';
 import { supabase } from '../../lib/core/supabase';
 import { useTheme } from '../../lib/core/themeContext';
-import { sanitizeDisplayName } from '../../lib/core/textNormalize';
+import { sanitizeDisplayName, sanitizeListingTitle, sanitizeListingText } from '../../lib/core/textNormalize';
 import { uploadListingPhoto, uploadSellerAvatar } from '../../lib/media/sellerStorage';
 import {
   fetchAllSellersDirectory,
@@ -66,11 +66,6 @@ import {
   markStoryViewed,
   StoryGroup,
 } from '../../lib/media/storyService';
-import {
-  fetchWalletState,
-  spendCoinsForBoost,
-  WalletTransaction,
-} from '../../lib/commerce/walletService';
 import {
   trackListingEvent,
   recordUniqueListingView,
@@ -97,11 +92,9 @@ import {
 import { buildDynamicFeed } from '../../lib/commerce/feedAlgorithm';
 import { PostFlowModal } from '../listings/PostFlowModal';
 import { ProfileSettingsModal } from '../settings/profile-settings/ProfileSettingsModal';
-import { WalletSettingsModal } from '../wallet/WalletSettingsModal';
-import { CoinRechargeModal } from '../wallet/CoinRechargeModal';
-import { BoostListingModal, BoostPlan } from '../listings/BoostListingModal';
 import { ContactSyncModal, ContactSyncModalStage } from '../profile/ContactSyncModal';
 import { PermissionsSetupModal, PERMISSIONS_PROMPTED_KEY } from '../profile/PermissionsSetupModal';
+import { ContactsDisclosureModal } from '../common/ContactsDisclosureModal';
 import { EditListingModal, EditListingPayload } from '../listings/EditListingModal';
 import { EditProfileModal } from '../profile/EditProfileModal';
 import { AccountSwitcherSheet } from '../profile/AccountSwitcherSheet';
@@ -115,13 +108,13 @@ import { StoryItem } from '../feed/StoryViewerModal';
 import { UploadProgressBar } from '../common/UploadProgressBar';
 import { CenteredSuccessHud } from '../common/CenteredSuccessHud';
 import { CreateFlowSheet } from '../common/CreateFlowSheet';
+import { warmGalleryCache } from '../../lib/media/galleryCache';
 import { NotificationSummaryPopup } from '../common/NotificationSummaryPopup';
 import { SlidePageOverlay } from '../common/SlidePageOverlay';
 import { hydrateMediaRatioCache } from '../../lib/media/mediaRatioCache';
 import { HomeFeedTab } from './tabs/HomeFeedTab';
 import { ReelsTab } from './tabs/ReelsTab';
 import { DefaultUserAvatar } from '../common/DefaultUserAvatar';
-import { WalletTab } from './tabs/WalletTab';
 import { AnalyticsTab } from './tabs/AnalyticsTab';
 import { NotificationsTab } from './tabs/NotificationsTab';
 import { ProfileTab } from './tabs/ProfileTab';
@@ -159,7 +152,6 @@ export const isListingBoostActive = (listing: any): boolean => {
 export type SellerDashboardTab =
   | 'home'
   | 'reels'
-  | 'coins'
   | 'analytics'
   | 'post'
   | 'notifications'
@@ -247,93 +239,6 @@ const NiaCoinIcon: React.FC<{ size?: number; style?: any; opacity?: number }> = 
   />
 );
 
-const WALLET_MINIMAL_ACTIVE_SVG = require('../../assets/wallet-minimal-active.svg');
-const WALLET_MINIMAL_INACTIVE_SVG = require('../../assets/wallet-minimal-inactive.svg');
-
-const WalletMinimalIcon: React.FC<{ size?: number; active?: boolean; style?: any }> = ({
-  size = 23,
-  active = false,
-  style,
-}) => (
-  <Image
-    source={active ? WALLET_MINIMAL_ACTIVE_SVG : WALLET_MINIMAL_INACTIVE_SVG}
-    style={[{ width: size, height: size }, style]}
-    contentFit="contain"
-  />
-);
-
-const COIN_PACKAGES = [
-  {
-    id: 'pack_starter',
-    name: 'Starter Pack',
-    coins: 500,
-    bonus: 0,
-    priceTzs: '5,000',
-    priceNum: 5000,
-    tag: null,
-    highlight: false,
-    utilityDesc: 'Starter coin top-up',
-  },
-  {
-    id: 'pack_growth',
-    name: 'Growth Pack',
-    coins: 1500,
-    bonus: 0,
-    priceTzs: '15,000',
-    priceNum: 15000,
-    tag: null,
-    highlight: false,
-    utilityDesc: 'Growth coin top-up',
-  },
-  {
-    id: 'pack_pro',
-    name: 'Pro Merchant',
-    coins: 3000,
-    bonus: 0,
-    priceTzs: '30,000',
-    priceNum: 30000,
-    tag: null,
-    highlight: false,
-    utilityDesc: 'Pro merchant top-up',
-  },
-  {
-    id: 'pack_super',
-    name: 'Super Store',
-    coins: 7000,
-    bonus: 0,
-    priceTzs: '70,000',
-    priceNum: 70000,
-    tag: null,
-    highlight: false,
-    utilityDesc: 'Super store top-up',
-  },
-];
-
-const PAYMENT_NETWORKS = [
-  { id: 'M-Pesa', logo: require('../../assets/mobile networks/Vodacom.svg') },
-  { id: 'Tigo Pesa', logo: require('../../assets/mobile networks/YAS.svg') },
-  { id: 'Airtel Money', logo: require('../../assets/mobile networks/Airtel.svg') },
-  { id: 'Halopesa', logo: require('../../assets/mobile networks/Halotel.svg') },
-] as const;
-
-export type WalletCurrency = 'TZS' | 'KES' | 'UGX' | 'RWF' | 'BIF' | 'NGN' | 'USD';
-
-export const SUPPORTED_WALLET_CURRENCIES: Array<{
-  code: WalletCurrency;
-  name: string;
-  country: string;
-  flag: string;
-  symbol: string;
-}> = [
-  { code: 'TZS', name: 'Tanzanian Shilling', country: 'Tanzania', flag: '🇹🇿', symbol: 'TSh' },
-  { code: 'KES', name: 'Kenyan Shilling', country: 'Kenya', flag: '🇰🇪', symbol: 'KSh' },
-  { code: 'UGX', name: 'Ugandan Shilling', country: 'Uganda', flag: '🇺🇬', symbol: 'USh' },
-  { code: 'RWF', name: 'Rwandan Franc', country: 'Rwanda', flag: '🇷🇼', symbol: 'FRw' },
-  { code: 'BIF', name: 'Burundian Franc', country: 'Burundi', flag: '🇧🇮', symbol: 'FBu' },
-  { code: 'NGN', name: 'Nigerian Naira', country: 'Nigeria', flag: '🇳🇬', symbol: '₦' },
-  { code: 'USD', name: 'US Dollar', country: 'United States', flag: '🇺🇸', symbol: '$' },
-];
-
 export const SellerDashboard: React.FC<SellerDashboardProps> = ({
   seller: initialSeller,
   onSignOut,
@@ -368,7 +273,7 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
   const [userStories, setUserStories] = useState<StoryItem[]>([]);
   const [communityStoryGroups, setCommunityStoryGroups] = useState<StoryGroup[]>([]);
   const [isLoadingStories, setIsLoadingStories] = useState(true);
-  const [postModalInitialMode, setPostModalInitialMode] = useState<'post' | 'story'>('post');
+  const [postModalInitialMode, setPostModalInitialMode] = useState<'post' | 'video' | 'story'>('post');
   const horizontalScrollRef = useRef<any>(null);
 
   // Track Home Feed vertical scroll offset for Instagram-style smart Home tap
@@ -560,7 +465,6 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
       }
 
       if (route === 'wallet' || type === 'wallet') {
-        setActiveTab('coins');
         return;
       }
 
@@ -999,6 +903,7 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
   const [contactModalStage, setContactModalStage] = useState<ContactSyncModalStage>('syncing');
   const [contactModalError, setContactModalError] = useState<string | null>(null);
   const [showPermissionsSetupModal, setShowPermissionsSetupModal] = useState<boolean>(false);
+  const [showContactsDisclosureModal, setShowContactsDisclosureModal] = useState<boolean>(false);
 
   const visibleMatchedContacts = useMemo(() => {
     if (excludedSellerSet.size === 0) return matchedContacts;
@@ -1013,17 +918,12 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
         const prompted = await AsyncStorage.getItem(PERMISSIONS_PROMPTED_KEY);
         if (prompted === 'true' || !active) return;
 
-        const [mediaPerm, cameraPerm, contactsPerm] = await Promise.all([
+        const [mediaPerm, cameraPerm] = await Promise.all([
           ImagePicker.getMediaLibraryPermissionsAsync(),
           ImagePicker.getCameraPermissionsAsync(),
-          Contacts.getPermissionsAsync(),
         ]);
 
-        if (
-          mediaPerm.status === 'granted' &&
-          cameraPerm.status === 'granted' &&
-          contactsPerm.status === 'granted'
-        ) {
+        if (mediaPerm.status === 'granted' && cameraPerm.status === 'granted') {
           await AsyncStorage.setItem(PERMISSIONS_PROMPTED_KEY, 'true').catch(() => {});
           return;
         }
@@ -1053,7 +953,7 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
       .catch(() => {});
   }, [currentSeller?.id, todayDateKey]);
 
-  const handleSyncContacts = useCallback(async () => {
+  const runContactSyncNow = useCallback(async () => {
     const sid = currentSeller?.id;
     if (!sid || isSyncingContacts) return;
     setIsSyncingContacts(true);
@@ -1081,6 +981,19 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
       setIsSyncingContacts(false);
     }
   }, [currentSeller?.id, isSyncingContacts]);
+
+  const handleSyncContacts = useCallback(async () => {
+    const sid = currentSeller?.id;
+    if (!sid || isSyncingContacts) return;
+    try {
+      const perm = await Contacts.getPermissionsAsync();
+      if (perm.status !== 'granted') {
+        setShowContactsDisclosureModal(true);
+        return;
+      }
+    } catch {}
+    await runContactSyncNow();
+  }, [currentSeller?.id, isSyncingContacts, runContactSyncNow]);
 
   const handleFollowAllMatchedContacts = useCallback(
     async (targetIds: string[]) => {
@@ -1126,60 +1039,6 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
     },
     [currentSeller?.id, handleSyncContacts]
   );
-
-  // Coins & Wallet State (100% live from Supabase ledger)
-  const [coinsBalance, setCoinsBalance] = useState<number>(
-    Number(initialSeller?.coins_balance ?? 0)
-  );
-  const [walletTransactions, setWalletTransactions] = useState<WalletTransaction[]>([]);
-  const [showRechargeModal, setShowRechargeModal] = useState<boolean>(false);
-  const [selectedRechargePack, setSelectedRechargePack] = useState<any>(null);
-
-  const refreshWallet = useCallback(async () => {
-    const sid = currentSeller?.id;
-    if (!sid) return;
-    const wallet = await fetchWalletState(sid);
-    setCoinsBalance(wallet.coinsBalance);
-    setWalletTransactions(wallet.transactions);
-  }, [currentSeller?.id]);
-
-  // Realtime sync for wallet_transactions (instant update after Abliner webhook / boost / verification)
-  useEffect(() => {
-    const sid = currentSeller?.id;
-    if (!sid) return;
-    const channel = supabase
-      .channel(`wallet_tx_${sid}`)
-      .on(
-        'postgres_changes',
-        {
-          event: 'INSERT',
-          schema: 'public',
-          table: 'wallet_transactions',
-          filter: `seller_id=eq.${sid}`,
-        },
-        (payload) => {
-          const newTx = payload.new as WalletTransaction | undefined;
-          if (!newTx) return;
-          setCoinsBalance(Number(newTx.balance_after ?? 0));
-          setWalletTransactions((prev) =>
-            prev.some((t) => t.id === newTx.id) ? prev : [newTx, ...prev]
-          );
-        }
-      )
-      .subscribe();
-
-    return () => {
-      supabase.removeChannel(channel);
-    };
-  }, [currentSeller?.id]);
-
-  // Wallet Settings & Currency State
-  const [showWalletSettings, setShowWalletSettings] = useState<boolean>(false);
-  const [walletCurrency, setWalletCurrency] = useState<WalletCurrency>('TZS');
-  const [historyFilter, setHistoryFilter] = useState<'All' | 'topup' | 'boost' | 'verification'>('All');
-
-  // Notifications Filter
-  const [notifFilter, setNotifFilter] = useState<'all' | 'leads' | 'boosts' | 'updates'>('all');
 
   // Post Listing Flow Modal & Live Streaming State
   const [showCreateSheet, setShowCreateSheet] = useState(false);
@@ -1288,10 +1147,6 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
   const [editTitle, setEditTitle] = useState('');
   const [editPrice, setEditPrice] = useState('');
   const [isSavingEdit, setIsSavingEdit] = useState(false);
-
-  // Boost Listing Modal
-  const [boostListing, setBoostListing] = useState<any | null>(null);
-  const [isBoosting, setIsBoosting] = useState(false);
 
   // Edit Profile Modal
   const [showProfileModal, setShowProfileModal] = useState(false);
@@ -1798,11 +1653,10 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
 
       // 1. Refresh seller record + live following graph + full real sellers directory + live wallet + block graph
       if (sellerId) {
-        const [refreshedRes, followingIds, directory, walletData, blockState] = await Promise.all([
+        const [refreshedRes, followingIds, directory, blockState] = await Promise.all([
           supabase.from('sellers').select('*').eq('id', sellerId).maybeSingle(),
           fetchFollowingIds(sellerId),
           fetchAllSellersDirectory(sellerId, 80),
-          fetchWalletState(sellerId),
           fetchBlockedRelationIds(sellerId),
         ]);
 
@@ -1814,8 +1668,6 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
         const cleanFollowing = followingIds.filter((id) => !excludedSet.has(String(id)));
         setFollowedSellerIds(cleanFollowing);
         setAllSellers(directory);
-        setCoinsBalance(walletData.coinsBalance);
-        setWalletTransactions(walletData.transactions);
 
         // Re-prioritize community story rings if followed graph updated
         const followedSet = new Set(cleanFollowing);
@@ -2174,7 +2026,7 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
 
       if (tab === 'profile') {
         if (sellerId) {
-          const [sellerRes, ownListingsRes, storiesData, walletData] = await Promise.all([
+          const [sellerRes, ownListingsRes, storiesData] = await Promise.all([
             supabase.from('sellers').select('*').eq('id', sellerId).maybeSingle(),
             supabase
               .from('listings')
@@ -2185,7 +2037,6 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
               .order('created_at', { ascending: false })
               .limit(30),
             fetchActiveStories(sellerId, followedSellerIds),
-            fetchWalletState(sellerId),
           ]);
 
           if (sellerRes?.data) {
@@ -2211,10 +2062,6 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
               storiesData.ownStories,
               storiesData.communityGroups
             );
-          }
-          if (walletData) {
-            setCoinsBalance(walletData.coinsBalance);
-            setWalletTransactions(walletData.transactions);
           }
         }
         return;
@@ -2880,10 +2727,10 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
         .from('listings')
         .insert({
           seller_id: currentSeller?.id,
-          title: postTitle.trim().toUpperCase(),
+          title: sanitizeListingTitle(postTitle, '').toUpperCase(),
           price_tzs: cleanPrice,
           category: postCategory.toLowerCase().replace(/[^a-z0-9]/g, '_'),
-          description: postDescription.trim() || null,
+          description: sanitizeListingText(postDescription) || null,
           images: [finalImageUrl],
           condition: 'used_good',
           status: 'active',
@@ -2916,84 +2763,6 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
       Alert.alert('Failed to Publish', err.message || 'Could not publish listing.');
     } finally {
       setIsSubmittingPost(false);
-    }
-  };
-
-  // Boost Action Handler
-  const handleBoostAction = (listing: any) => {
-    triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
-    if (isListingBoostActive(listing)) {
-      Alert.alert(
-        '⚡ Boost Active',
-        `"${listing.title}" is actively boosted across ChatGPT and Nia Rails marketplace.`
-      );
-      return;
-    }
-    setBoostListing(listing);
-  };
-
-  const handleConfirmBoost = async (plan: BoostPlan, targetListing?: any): Promise<boolean> => {
-    const target = targetListing || boostListing;
-    if (!target || !currentSeller?.id) return false;
-    setIsBoosting(true);
-    try {
-      const result = await spendCoinsForBoost({
-        sellerId: currentSeller.id,
-        listingId: String(target.id),
-        coins: plan.coins,
-        durationDays: plan.durationDays,
-        planTitle: plan.title,
-      });
-
-      if (!result.ok) {
-        Alert.alert('Boost Error', result.error || 'Could not activate boost.');
-        return false;
-      }
-
-      const boostExpires =
-        result.boostExpiresAt ||
-        new Date(Date.now() + plan.durationDays * 24 * 60 * 60 * 1000).toISOString();
-
-      triggerHaptic(Haptics.ImpactFeedbackStyle.Heavy);
-      if (typeof result.newBalance === 'number') {
-        setCoinsBalance(result.newBalance);
-      }
-      refreshWallet();
-      setListings((prev) =>
-        prev.map((item) =>
-          item.id === target.id
-            ? { ...item, is_boosted: true, boost_expires_at: boostExpires }
-            : item
-        )
-      );
-      setActiveDetailListing((prev: any) =>
-        prev && prev.id === target.id
-          ? { ...prev, is_boosted: true, boost_expires_at: boostExpires }
-          : prev
-      );
-      void sendPushNotification({
-        recipientSellerId: String(currentSeller.id),
-        allowSelf: true,
-        type: 'boost',
-        channelId: 'default',
-        title: 'Boost Activated!',
-        body: `"${target.title || 'Your listing'}" is now boosted for ${plan.durationDays} days.`,
-        data: {
-          route: 'listing',
-          listingId: String(target.id),
-          listingTitle: target.title || 'Your listing',
-          listingImage:
-            target.thumbnail_url ||
-            (Array.isArray(target.images) && target.images[0] ? target.images[0] : target.image_url) ||
-            null,
-        },
-      });
-      return true;
-    } catch (err: any) {
-      Alert.alert('Boost Error', err.message || 'Could not activate boost.');
-      return false;
-    } finally {
-      setIsBoosting(false);
     }
   };
 
@@ -3100,14 +2869,15 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
     setIsSavingEdit(true);
     try {
       const updatedFields: Record<string, any> = {
-        title: payload.title.trim(),
+        title: sanitizeListingTitle(payload.title, ''),
         price_tzs: payload.price_tzs,
-        description: payload.description,
+        description: sanitizeListingText(payload.description),
         location: payload.location,
         status: payload.status,
         images: payload.images,
         updated_at: new Date().toISOString(),
       };
+      if (payload.thumbnail_url !== undefined) updatedFields.thumbnail_url = payload.thumbnail_url;
       if (payload.category !== undefined) updatedFields.category = payload.category;
       if (payload.subcategory !== undefined) updatedFields.subcategory = payload.subcategory;
       if (payload.condition !== undefined) updatedFields.condition = payload.condition;
@@ -3450,7 +3220,6 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
     showPostModal ||
     showProfileModal ||
     activeTab === 'analytics' ||
-    activeTab === 'coins' ||
     Boolean(activePublicSeller) ||
     Boolean(myConnectionsTab) ||
     Boolean(activeDetailListing) ||
@@ -3458,7 +3227,6 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
     Boolean(activeReviewDetail) ||
     Boolean(activeCallBackOrder) ||
     isSearchOpen ||
-    showRechargeModal ||
     showSettingsModal ||
     showAccountSwitcher ||
     showAddAccountChoice ||
@@ -3517,20 +3285,10 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
       onToggleSave={handleToggleSaveListing}
       followedSellerIds={followedSellerIds}
       onToggleFollow={(sellerId, sellerName) => handleToggleFollow(sellerId, sellerName || '')}
-      coinsBalance={coinsBalance}
-      walletCurrency={walletCurrency}
       isSavingEdit={isSavingEdit}
-      isBoosting={isBoosting}
       onSaveEdit={(target, payload) => handleSaveListingEdit(payload, target)}
       onDeleteListing={handleDeleteListingFromEdit}
       onChangeStatus={handleUpdateListingStatus}
-      onConfirmBoost={(target, plan) => handleConfirmBoost(plan, target)}
-      onRefreshWallet={refreshWallet}
-      onOpenRecharge={() => {
-        closeDetail();
-        setSelectedRechargePack(null);
-        setShowRechargeModal(true);
-      }}
       onPublishStory={(story) => setUserStories((prev) => [story, ...prev])}
       myListings={myListings}
       allListings={visibleListings}
@@ -3787,7 +3545,6 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
               setShowPostModal(true);
             }}
             onOpenListingDetail={handleOpenListingDetail}
-            onBoostListing={handleBoostAction}
             isListingBoostActive={isListingBoostActive}
             onScroll={handleScroll}
             onToggleFollow={(sellerId, sellerName) => handleToggleFollow(sellerId, sellerName || '')}
@@ -3849,38 +3606,6 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
               setActiveTab('profile');
             }}
             onOpenListingDetail={handleOpenListingDetail}
-          />
-        </View>
-      </SlidePageOverlay>
-
-      {/* RIGHT-TO-LEFT FULL-PAGE SLIDE: Wallet */}
-      <SlidePageOverlay
-        visible={activeTab === 'coins'}
-        onClose={() => setActiveTab('profile')}
-        zIndex={285}
-        hasOverlayAbove={showRechargeModal || showWalletSettings}
-      >
-        <View style={{ flex: 1, paddingTop: insets.top, backgroundColor: colors.bg }}>
-          <WalletTab
-            coinsBalance={coinsBalance}
-            transactions={walletTransactions}
-            walletCurrency={walletCurrency}
-            loading={loading}
-            onOpenRecharge={(pack) => {
-              triggerHaptic();
-              setSelectedRechargePack(pack || null);
-              setShowRechargeModal(true);
-            }}
-            onOpenSettings={() => {
-              triggerHaptic();
-              setShowWalletSettings(true);
-            }}
-            onRefresh={refreshWallet}
-            onBack={() => {
-              triggerHaptic();
-              setActiveTab('profile');
-            }}
-            onScroll={handleScroll}
           />
         </View>
       </SlidePageOverlay>
@@ -3985,6 +3710,7 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
           style={styles.navBarSlot}
           onPress={() => {
             triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+            void warmGalleryCache();
             setShowCreateSheet(true);
           }}
           activeOpacity={0.85}
@@ -4055,7 +3781,6 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
                 backgroundColor:
                   activeTab === 'profile' ||
                   activeTab === 'analytics' ||
-                  activeTab === 'coins' ||
                   (activeTab as any) === 'settings'
                     ? navPillActiveBg
                     : 'transparent',
@@ -4067,7 +3792,6 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
                 styles.navProfileAvatarWrap,
                 (activeTab === 'profile' ||
                   activeTab === 'analytics' ||
-                  activeTab === 'coins' ||
                   (activeTab as any) === 'settings') && {
                   borderColor: isImmersiveReels ? '#FFFFFF' : colors.outlineStroke,
                   borderWidth: 2,
@@ -4088,48 +3812,6 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
       </View>
 
       {/* ------------------------------------------------------------- */}
-      {/* MODAL: COIN RECHARGE                                          */}
-      {/* ------------------------------------------------------------- */}
-      <CoinRechargeModal
-        visible={showRechargeModal}
-        onClose={() => setShowRechargeModal(false)}
-        sellerId={currentSeller?.id}
-        sellerPhone={currentSeller?.phone}
-        coinsBalance={coinsBalance}
-        initialPack={selectedRechargePack}
-        onRechargeSuccess={() => {
-          refreshWallet();
-        }}
-        onRefreshWallet={refreshWallet}
-      />
-
-      {/* ------------------------------------------------------------- */}
-      {/* MODAL: WALLET SETTINGS & CURRENCY PREFERENCE                  */}
-      {/* ------------------------------------------------------------- */}
-      <WalletSettingsModal
-        visible={showWalletSettings}
-        onClose={() => setShowWalletSettings(false)}
-        walletCurrency={walletCurrency}
-        onSelectCurrency={(cur) => setWalletCurrency(cur)}
-      />
-
-      {/* ------------------------------------------------------------- */}
-      {/* MODAL: COIN-POWERED BOOST LISTING (24h / 7d Plans)            */}
-      {/* ------------------------------------------------------------- */}
-      <BoostListingModal
-        visible={!!boostListing}
-        listing={boostListing}
-        sellerId={currentSeller?.id}
-        coinsBalance={coinsBalance}
-        walletCurrency={walletCurrency}
-        isBoosting={isBoosting}
-        onClose={() => setBoostListing(null)}
-        onConfirmBoost={handleConfirmBoost}
-        onRefreshWallet={refreshWallet}
-        formatTzs={formatTzs}
-      />
-
-      {/* ------------------------------------------------------------- */}
       {/* COMPACT CREATE SHEET: POST vs STORY                           */}
       {/* ------------------------------------------------------------- */}
       <CreateFlowSheet
@@ -4138,6 +3820,11 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
         onSelectPost={() => {
           setShowCreateSheet(false);
           setPostModalInitialMode('post');
+          setShowPostModal(true);
+        }}
+        onSelectVideo={() => {
+          setShowCreateSheet(false);
+          setPostModalInitialMode('video');
           setShowPostModal(true);
         }}
         onSelectStory={() => {
@@ -4237,6 +3924,15 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
         onClose={() => setShowPermissionsSetupModal(false)}
       />
 
+      <ContactsDisclosureModal
+        visible={showContactsDisclosureModal}
+        onCancel={() => setShowContactsDisclosureModal(false)}
+        onAccept={() => {
+          setShowContactsDisclosureModal(false);
+          void runContactSyncNow();
+        }}
+      />
+
       {/* ------------------------------------------------------------- */}
       {/* MODAL: SETTINGS & PREFERENCES (Triggered by Top Right Gear)    */}
       {/* ------------------------------------------------------------- */}
@@ -4264,18 +3960,7 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
         isContactsSynced={isContactsSynced}
         isSyncingContacts={isSyncingContacts}
         onToggleContactSync={handleToggleContactSync}
-        coinsBalance={coinsBalance}
-        onDeductCoins={() => refreshWallet()}
-        onCoinsRecharged={() => refreshWallet()}
-        onOpenRecharge={() => {
-          setShowSettingsModal(false);
-          setSelectedRechargePack(null);
-          setShowRechargeModal(true);
-        }}
-        onOpenWallet={() => {
-          setActiveTab('coins');
-        }}
-        hasOverlayAbove={activeTab === 'coins' || showAddAccountChoice}
+        hasOverlayAbove={showAddAccountChoice}
         savedAccountsCount={savedAccounts.length}
         onOpenAccountSwitcher={() => {
           setShowAddAccountChoice(true);
@@ -4336,10 +4021,6 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
         onToggleSave={handleToggleSaveListing}
         followedSellerIds={followedSellerIds}
         onToggleFollow={(sellerId, sellerName) => handleToggleFollow(sellerId, sellerName || '')}
-        onBoostPress={(listing) => {
-          setIsSearchOpen(false);
-          setBoostListing(listing);
-        }}
         onEditPress={(listing) => {
           setIsSearchOpen(false);
           setEditTitle(listing.title || '');
@@ -4374,10 +4055,6 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
         onClose={() => setActiveDetailListing(null)}
         currentSeller={currentSeller}
         isListingBoostActive={isListingBoostActive}
-        onBoostPress={(listing) => {
-          setActiveDetailListing(null);
-          setBoostListing(listing);
-        }}
         onEditPress={(listing) => {
           setActiveDetailListing(null);
           setEditTitle(listing.title || '');
@@ -4389,19 +4066,10 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
         onToggleSave={handleToggleSaveListing}
         followedSellerIds={followedSellerIds}
         onToggleFollow={(sellerId, sellerName) => handleToggleFollow(sellerId, sellerName || '')}
-        coinsBalance={coinsBalance}
-        walletCurrency={walletCurrency}
         isSavingEdit={isSavingEdit}
-        isBoosting={isBoosting}
         onSaveEdit={(target, payload) => handleSaveListingEdit(payload, target)}
         onDeleteListing={handleDeleteListingFromEdit}
         onChangeStatus={handleUpdateListingStatus}
-        onConfirmBoost={(target, plan) => handleConfirmBoost(plan, target)}
-        onRefreshWallet={refreshWallet}
-        onOpenRecharge={() => {
-          setSelectedRechargePack(null);
-          setShowRechargeModal(true);
-        }}
         onSellerPress={(targetSeller) => {
           setActiveDetailListing(null);
           if (targetSeller.id === currentSeller?.id) {

@@ -26,7 +26,7 @@ import * as Haptics from 'expo-haptics';
 import { SellerProfile } from '../../types/marketplace';
 import { supabase } from '../../lib/core/supabase';
 import { useTheme, ThemeColors } from '../../lib/core/themeContext';
-import { sanitizeDisplayName } from '../../lib/core/textNormalize';
+import { sanitizeDisplayName, sanitizeListingTitle } from '../../lib/core/textNormalize';
 import {
   InAppNotificationRow,
   sendPushNotification,
@@ -34,6 +34,8 @@ import {
 import { normalizeOrderStatus, OrderStatus } from '../../lib/commerce/orderStatusStore';
 import { CenteredConfirmDialog } from '../common/CenteredConfirmDialog';
 import { DefaultUserAvatar } from '../common/DefaultUserAvatar';
+import { OnlineDot } from '../common/OnlineDot';
+import { useUserPresence } from '../../lib/presence/presenceContext';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 
@@ -464,6 +466,14 @@ export const OrderDetailScreen: React.FC<OrderDetailScreenProps> = ({
     })
   ).current;
 
+  const counterpartyPresenceId =
+    visible && renderedOrder
+      ? renderedOrder.viewerRole === 'buyer'
+        ? renderedOrder.sellerId || null
+        : renderedOrder.buyerId || null
+      : null;
+  const counterpartyPresence = useUserPresence(counterpartyPresenceId);
+
   if (!isMounted || !renderedOrder) return null;
 
   const activeOrder = renderedOrder;
@@ -582,7 +592,7 @@ export const OrderDetailScreen: React.FC<OrderDetailScreenProps> = ({
           type: 'review',
           route: activeOrder.listingId ? 'listing' : 'profile',
           listingId: activeOrder.listingId || undefined,
-          listingTitle: activeOrder.itemTitle,
+          listingTitle: sanitizeListingTitle(activeOrder.itemTitle, 'Product Item'),
           listingImage: activeOrder.productImage,
           sellerId,
           actorName: reviewerDisplayName,
@@ -728,7 +738,7 @@ export const OrderDetailScreen: React.FC<OrderDetailScreenProps> = ({
 
             <View style={styles.productMeta}>
               <Text style={styles.productTitle} numberOfLines={2}>
-                {activeOrder.itemTitle}
+                {sanitizeListingTitle(activeOrder.itemTitle, 'Product Item')}
               </Text>
               {Boolean(unitBreakdown) && (
                 <Text style={styles.productUnitBreakdown}>{unitBreakdown}</Text>
@@ -859,15 +869,20 @@ export const OrderDetailScreen: React.FC<OrderDetailScreenProps> = ({
               disabled={!canViewCounterparty}
               activeOpacity={canViewCounterparty ? 0.78 : 1}
             >
-              {counterpartyAvatar ? (
-                <Image
-                  source={{ uri: counterpartyAvatar }}
-                  style={styles.buyerAvatar}
-                  contentFit="cover"
-                />
-              ) : (
-                <DefaultUserAvatar size={44} />
-              )}
+              <View style={styles.counterpartyAvatarWrap}>
+                {counterpartyAvatar ? (
+                  <Image
+                    source={{ uri: counterpartyAvatar }}
+                    style={styles.buyerAvatar}
+                    contentFit="cover"
+                  />
+                ) : (
+                  <DefaultUserAvatar size={44} />
+                )}
+                {counterpartyPresence.isOnline && (
+                  <OnlineDot size={11} borderColor={colors.bg} />
+                )}
+              </View>
 
               <View style={styles.buyerMeta}>
                 <View style={styles.buyerNameRow}>
@@ -885,9 +900,24 @@ export const OrderDetailScreen: React.FC<OrderDetailScreenProps> = ({
                 </View>
 
                 <Text style={styles.buyerSub} numberOfLines={1}>
-                  {canViewCounterparty
-                    ? 'Tap to view profile'
-                    : counterpartyLocation || (isBuyerView ? 'Seller' : 'Buyer')}
+                  {counterpartyPresence.label ? (
+                    <>
+                      <Text
+                        style={
+                          counterpartyPresence.isOnline
+                            ? { color: colors.success, fontWeight: '700' }
+                            : undefined
+                        }
+                      >
+                        {counterpartyPresence.label}
+                      </Text>
+                      {canViewCounterparty ? ' · Tap to view profile' : ''}
+                    </>
+                  ) : canViewCounterparty ? (
+                    'Tap to view profile'
+                  ) : (
+                    counterpartyLocation || (isBuyerView ? 'Seller' : 'Buyer')
+                  )}
                 </Text>
               </View>
 
@@ -1182,7 +1212,7 @@ export const OrderDetailScreen: React.FC<OrderDetailScreenProps> = ({
         inline={true}
         visible={showDeclineConfirm}
         title="Decline Order?"
-        message={`${buyerDisplayName} will be notified that you couldn't fulfill this order for "${activeOrder.itemTitle}" right now.`}
+        message={`${buyerDisplayName} will be notified that you couldn't fulfill this order for "${sanitizeListingTitle(activeOrder.itemTitle, 'this listing')}" right now.`}
         iconName="close-circle-outline"
         iconColor="#EF4444"
         confirmText="Decline"
@@ -1219,7 +1249,7 @@ export const OrderDetailScreen: React.FC<OrderDetailScreenProps> = ({
               <View style={styles.ratingHandle} />
               <Text style={styles.ratingTitle}>Rate Seller</Text>
               <Text style={styles.ratingSub} numberOfLines={2}>
-                How was your order of &ldquo;{activeOrder.itemTitle}&rdquo; with{' '}
+                How was your order of &ldquo;{sanitizeListingTitle(activeOrder.itemTitle, 'this listing')}&rdquo; with{' '}
                 {counterpartyName}?
               </Text>
 
@@ -1509,6 +1539,11 @@ const createStyles = (colors: ThemeColors, isDark: boolean) =>
       flexDirection: 'row',
       alignItems: 'center',
       paddingVertical: 4,
+    },
+    counterpartyAvatarWrap: {
+      position: 'relative',
+      width: 44,
+      height: 44,
     },
     buyerAvatar: {
       width: 44,

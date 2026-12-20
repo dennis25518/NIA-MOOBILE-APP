@@ -1,5 +1,5 @@
 import React, { useState, useEffect } from 'react';
-import { Modal, View, StyleSheet, Alert, BackHandler } from 'react-native';
+import { Modal, View, StyleSheet, BackHandler } from 'react-native';
 import * as Haptics from 'expo-haptics';
 import {
   CANONICAL_CATEGORIES,
@@ -7,8 +7,7 @@ import {
   SubcategoryItem,
 } from '../../lib/commerce/taxonomy';
 import { MusicTrack } from '../../lib/media/musicService';
-import { Step2BasicInfo } from './Step2BasicInfo';
-import { Step3DynamicSpecs } from './Step3DynamicSpecs';
+import { Step2QuickPostForm } from './Step2QuickPostForm';
 import { CenteredConfirmDialog } from '../common/CenteredConfirmDialog';
 import { useTheme } from '../../lib/core/themeContext';
 
@@ -19,6 +18,7 @@ export interface EditListingPayload {
   location: string;
   status: 'active' | 'sold';
   images: string[];
+  thumbnail_url?: string;
   category?: string;
   subcategory?: string;
   condition?: string;
@@ -80,13 +80,13 @@ export const EditListingModal: React.FC<EditListingModalProps> = ({
   inline = false,
 }) => {
   const { colors } = useTheme();
-  const [stage, setStage] = useState<1 | 2>(1);
   const [selectedPhotos, setSelectedPhotos] = useState<string[]>([]);
   const [title, setTitle] = useState('');
   const [selectedCategory, setSelectedCategory] = useState<MainCategoryItem | null>(null);
   const [selectedSubcategory, setSelectedSubcategory] = useState<SubcategoryItem | null>(null);
   const [location, setLocation] = useState('');
   const [selectedMusicTrack, setSelectedMusicTrack] = useState<MusicTrack | null>(null);
+  const [isFormDirty, setIsFormDirty] = useState(false);
   const [showDiscardDialog, setShowDiscardDialog] = useState(false);
 
   const triggerHaptic = (style = Haptics.ImpactFeedbackStyle.Light) => {
@@ -97,8 +97,8 @@ export const EditListingModal: React.FC<EditListingModalProps> = ({
 
   useEffect(() => {
     if (visible && listing) {
-      setStage(1);
       setShowDiscardDialog(false);
+      setIsFormDirty(false);
       const imgs =
         Array.isArray(listing.images) && listing.images.length > 0
           ? listing.images
@@ -117,27 +117,13 @@ export const EditListingModal: React.FC<EditListingModalProps> = ({
     }
   }, [visible, listing]);
 
-  const origLocation = listing?.location || listing?.sellers?.location || '';
-  const origMusicId = (listing?.music_track || listing?.attributes?.music_track)?.id || null;
-  const isDirty = Boolean(
-    listing &&
-      (title.trim() !== (listing.title || '').trim() ||
-        location.trim() !== origLocation.trim() ||
-        (selectedMusicTrack?.id || null) !== origMusicId ||
-        stage === 2)
-  );
-
   const handleRequestExit = () => {
     triggerHaptic();
     if (showDiscardDialog) {
       setShowDiscardDialog(false);
       return;
     }
-    if (stage === 2) {
-      setStage(1);
-      return;
-    }
-    if (isDirty) {
+    if (isFormDirty) {
       setShowDiscardDialog(true);
     } else {
       onClose();
@@ -151,63 +137,35 @@ export const EditListingModal: React.FC<EditListingModalProps> = ({
       return true;
     });
     return () => sub.remove();
-  }, [visible, inline, stage, isDirty, showDiscardDialog]);
+  }, [visible, inline, isFormDirty, showDiscardDialog]);
 
   if (!visible || !listing) return null;
 
-  const handleNextToSpecs = () => {
-    if (!title.trim()) {
-      Alert.alert('Title Required', 'Please enter a title for your product.');
-      return;
-    }
-    if (!location.trim()) {
-      Alert.alert('Location Required', 'Please select a location.');
-      return;
-    }
-    triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
-    setStage(2);
-  };
-
   const flowContent = (
     <View style={[styles.container, { backgroundColor: colors.bg }]}>
-      {stage === 1 ? (
-        <Step2BasicInfo
-          selectedPhotos={selectedPhotos}
-          title={title}
-          setTitle={setTitle}
-          selectedCategory={selectedCategory}
-          setSelectedCategory={setSelectedCategory}
-          selectedSubcategory={selectedSubcategory}
-          setSelectedSubcategory={setSelectedSubcategory}
-          location={location}
-          setLocation={setLocation}
-          selectedMusicTrack={selectedMusicTrack}
-          setSelectedMusicTrack={setSelectedMusicTrack}
-          onBack={handleRequestExit}
-          onCancel={handleRequestExit}
-          onNext={handleNextToSpecs}
-        />
-      ) : (
-        <Step3DynamicSpecs
-          selectedPhotos={selectedPhotos}
-          title={title}
-          selectedCategory={selectedCategory}
-          selectedSubcategory={selectedSubcategory}
-          location={location}
-          seller={listing.sellers || { id: listing.seller_id }}
-          selectedMusicTrack={selectedMusicTrack}
-          onPostCreated={() => {}}
-          onBack={() => {
-            triggerHaptic();
-            setStage(1);
-          }}
-          onClose={onClose}
-          editMode={true}
-          initialListing={listing}
-          onSaveEdit={(payload) => onSave(payload)}
-          onDeleteListing={onDelete ? () => onDelete(listing) : undefined}
-        />
-      )}
+      <Step2QuickPostForm
+        selectedPhotos={selectedPhotos}
+        title={title}
+        setTitle={setTitle}
+        selectedCategory={selectedCategory}
+        setSelectedCategory={setSelectedCategory}
+        selectedSubcategory={selectedSubcategory}
+        setSelectedSubcategory={setSelectedSubcategory}
+        location={location}
+        setLocation={setLocation}
+        selectedMusicTrack={selectedMusicTrack}
+        setSelectedMusicTrack={setSelectedMusicTrack}
+        seller={listing.sellers || { id: listing.seller_id }}
+        onBack={handleRequestExit}
+        onCancel={handleRequestExit}
+        onPostCreated={() => {}}
+        onClose={onClose}
+        editMode={true}
+        initialListing={listing}
+        onSaveEdit={(payload) => onSave(payload)}
+        onDeleteListing={onDelete ? () => onDelete(listing) : undefined}
+        onDirtyChange={setIsFormDirty}
+      />
 
       <CenteredConfirmDialog
         inline={true}

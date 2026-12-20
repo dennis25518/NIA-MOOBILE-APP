@@ -16,7 +16,7 @@ import { DefaultUserAvatar } from '../../common/DefaultUserAvatar';
 import { OrderDetailData } from '../../orders/OrderDetailScreen';
 import { ReviewDetailData } from '../../orders/ReviewDetailScreen';
 import { useTheme, ThemeColors } from '../../../lib/core/themeContext';
-import { sanitizeDisplayName } from '../../../lib/core/textNormalize';
+import { sanitizeDisplayName, sanitizeListingTitle } from '../../../lib/core/textNormalize';
 import {
   normalizeOrderStatus,
   OrderStatus,
@@ -25,7 +25,7 @@ import { InAppNotificationRow } from '../../../lib/notifications/pushService';
 
 const NIA_COIN_SVG = require('../../../assets/coin.svg');
 
-type NotifFilter = 'all' | 'orders' | 'social' | 'wallet';
+type NotifFilter = 'all' | 'orders' | 'social';
 
 interface NotificationsTabProps {
   leads: any[];
@@ -65,7 +65,6 @@ const FILTER_LABELS: Record<NotifFilter, string> = {
   all: 'All',
   orders: 'Orders',
   social: 'Social',
-  wallet: 'Wallet',
 };
 
 const DAY_MS = 24 * 60 * 60 * 1000;
@@ -431,12 +430,11 @@ export const NotificationsTab: React.FC<NotificationsTabProps> = ({
 
     notifications.forEach((notif) => {
       const t = String(notif.type || 'system');
+      if (t === 'wallet' || t === 'boost') return;
       const matchesFilter =
         notifFilter === 'all' ||
         (notifFilter === 'orders' && t === 'order') ||
-        (notifFilter === 'social' && (t === 'follower' || t === 'review')) ||
-        (notifFilter === 'wallet' &&
-          (t === 'wallet' || t === 'boost' || t === 'verification' || t === 'system'));
+        (notifFilter === 'social' && (t === 'follower' || t === 'review'));
       if (!matchesFilter) return;
 
       // Avoid duplicate order rows when direct lead already exists with full details
@@ -522,7 +520,7 @@ export const NotificationsTab: React.FC<NotificationsTabProps> = ({
         </View>
 
         <View style={styles.notifFilterRow}>
-          {(['all', 'orders', 'social', 'wallet'] as const).map((filter) => {
+          {(['all', 'orders', 'social'] as const).map((filter) => {
             const isActive = notifFilter === filter;
             return (
               <TouchableOpacity
@@ -575,7 +573,10 @@ export const NotificationsTab: React.FC<NotificationsTabProps> = ({
                 : null;
               const listingId = lead.matched_listing_id ? String(lead.matched_listing_id) : '';
               const matchedListing = listingId ? listingById.get(listingId) : null;
-              const itemTitle = lead.item_requested || matchedListing?.title || lead.query_text || 'your product';
+              const itemTitle = sanitizeListingTitle(
+                lead.item_requested || matchedListing?.title || lead.query_text,
+                'your product'
+              );
               const parsed = parseOrderNotes(lead.notes);
               const buyerIdFromLead = lead.buyer_id ? String(lead.buyer_id) : null;
               const buyerPhone = lead.buyer_phone ? String(lead.buyer_phone).trim() : null;
@@ -845,7 +846,10 @@ export const NotificationsTab: React.FC<NotificationsTabProps> = ({
             if (type === 'order') {
               const listingId = payload.listingId ? String(payload.listingId) : '';
               const matchedListing = listingId ? listingById.get(listingId) : null;
-              const listingTitle = payload.listingTitle || matchedListing?.title || 'your product';
+              const listingTitle = sanitizeListingTitle(
+                payload.listingTitle || matchedListing?.title,
+                'your product'
+              );
               const actorId = notif.actor_id ? String(notif.actor_id) : '';
               const buyerStatusUpdate = payload.orderStatus
                 ? String(payload.orderStatus).toLowerCase()
@@ -1150,7 +1154,10 @@ export const NotificationsTab: React.FC<NotificationsTabProps> = ({
                 id: String(notif.id),
                 orderStatus: 'pending',
                 isDirectOrder: false,
-                itemTitle: payload.listingTitle || matchedListing?.title || 'NIA Voice Call',
+                itemTitle: sanitizeListingTitle(
+                  payload.listingTitle || matchedListing?.title,
+                  'NIA Voice Call'
+                ),
                 priceLabel: matchedListing?.price_tzs ? formatTzs(matchedListing.price_tzs) : '',
                 unitPriceNum: null,
                 totalPriceNum: null,
@@ -1242,7 +1249,12 @@ export const NotificationsTab: React.FC<NotificationsTabProps> = ({
               const matchedListing = listingId ? listingById.get(listingId) : null;
               const productImage = payload.listingImage || getListingCover(matchedListing);
               const listingTitle =
-                payload.listingTitle || matchedListing?.title || null;
+                payload.listingTitle || matchedListing?.title
+                  ? sanitizeListingTitle(
+                      payload.listingTitle || matchedListing?.title,
+                      ''
+                    ) || null
+                  : null;
               const listingPriceRaw =
                 matchedListing?.price_tzs ?? matchedListing?.price ?? null;
               const listingPriceNum =
@@ -1377,7 +1389,10 @@ export const NotificationsTab: React.FC<NotificationsTabProps> = ({
               const listingId = payload.listingId ? String(payload.listingId) : '';
               const matchedListing = listingId ? listingById.get(listingId) : null;
               const productImage = payload.listingImage || getListingCover(matchedListing);
-              const listingTitle = payload.listingTitle || matchedListing?.title || 'Your listing';
+              const listingTitle = sanitizeListingTitle(
+                payload.listingTitle || matchedListing?.title,
+                'Your listing'
+              );
 
               return (
                 <TouchableOpacity
@@ -1507,7 +1522,7 @@ export const NotificationsTab: React.FC<NotificationsTabProps> = ({
               : `No ${FILTER_LABELS[notifFilter].toLowerCase()} yet`}
           </Text>
           <Text style={styles.emptyFeedSub}>
-            New orders, followers, reviews, and wallet updates will appear here in real time.
+            New orders, followers, and reviews will appear here in real time.
           </Text>
         </View>
       )}

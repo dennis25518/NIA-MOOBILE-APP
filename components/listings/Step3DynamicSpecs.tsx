@@ -22,6 +22,7 @@ import { uploadMediaToR2, inferVideoMimeType } from '../../lib/media/r2UploadSer
 import { compressVideoForUpload, generateVideoThumbnail } from '../../lib/media/videoCompression';
 import { enqueueUploadJob } from '../../lib/media/uploadQueue';
 import { clampMediaRatio, setCachedMediaRatio } from '../../lib/media/mediaRatioCache';
+import { sanitizeListingTitle, sanitizeListingText } from '../../lib/core/textNormalize';
 import {
   MainCategoryItem,
   SubcategoryItem,
@@ -320,9 +321,9 @@ export const Step3DynamicSpecs: React.FC<Step3DynamicSpecsProps> = ({
 
         setUploadProgressText('Saving changes...');
         const ok = await onSaveEdit({
-          title: title.trim(),
+          title: sanitizeListingTitle(title, ''),
           price_tzs: cleanPrice,
-          description: description.trim(),
+          description: sanitizeListingText(description),
           location: location.trim() || 'Dar es Salaam, Tanzania',
           status: listingStatus,
           images: uploadedImageUrls,
@@ -460,13 +461,13 @@ export const Step3DynamicSpecs: React.FC<Step3DynamicSpecsProps> = ({
 
         const listingPayload: any = {
           seller_id: snapSeller?.id,
-          title: snapTitle.trim().toUpperCase(),
+          title: sanitizeListingTitle(snapTitle, '').toUpperCase(),
           price_tzs: cleanPrice,
           price_type: snapNegotiable ? 'negotiable' : 'fixed',
           category: snapCategory?.id || 'other',
           subcategory: snapSubcategory?.id || null,
           condition: snapCondition || 'used_good',
-          description: snapDescription.trim() || null,
+          description: sanitizeListingText(snapDescription) || null,
           images: uploadedImageUrls,
           media_type: uploadedVideoUrl ? 'video' : 'image',
           video_url: uploadedVideoUrl || null,
@@ -911,49 +912,70 @@ export const Step3DynamicSpecs: React.FC<Step3DynamicSpecsProps> = ({
             </View>
           )}
 
-          {/* PUBLISH / SAVE CHANGES ACTION */}
-          <TouchableOpacity
-            style={[styles.publishBtn, isSubmitting && { opacity: 0.6 }]}
-            onPress={handlePublishListing}
-            disabled={isSubmitting}
-            activeOpacity={0.88}
-          >
-            {isSubmitting ? (
-              <View style={{ flexDirection: 'row', alignItems: 'center' }}>
-                <ActivityIndicator color={colors.primaryText} style={{ marginRight: 10 }} />
-                <Text style={styles.publishBtnText}>
-                  {uploadProgressText || (editMode ? 'Saving...' : 'Publishing...')}
-                </Text>
-              </View>
-            ) : (
-              <Text style={styles.publishBtnText}>{editMode ? 'Save Changes' : 'Publish'}</Text>
-            )}
-          </TouchableOpacity>
+          {/* PUBLISH / SAVE + DELETE ACTIONS */}
+          {editMode && onDeleteListing ? (
+            <View style={styles.editActionsRow}>
+              <TouchableOpacity
+                style={[styles.editSaveBtn, isSubmitting && { opacity: 0.6 }]}
+                onPress={handlePublishListing}
+                disabled={isSubmitting}
+                activeOpacity={0.88}
+              >
+                {isSubmitting ? (
+                  <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                    <ActivityIndicator color={colors.primaryText} style={{ marginRight: 8 }} />
+                    <Text style={styles.editSaveBtnText}>
+                      {uploadProgressText || 'Saving...'}
+                    </Text>
+                  </View>
+                ) : (
+                  <>
+                    <Ionicons
+                      name="checkmark"
+                      size={17}
+                      color={colors.primaryText}
+                      style={{ marginRight: 6 }}
+                    />
+                    <Text style={styles.editSaveBtnText}>Save</Text>
+                  </>
+                )}
+              </TouchableOpacity>
 
-          {/* EDIT MODE ONLY: DELETE LISTING */}
-          {editMode && onDeleteListing && (
+              <TouchableOpacity
+                style={[styles.editDeleteBtn, isSubmitting && { opacity: 0.5 }]}
+                onPress={() => {
+                  triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+                  setShowDeleteConfirm(true);
+                }}
+                disabled={isSubmitting}
+                activeOpacity={0.82}
+              >
+                <Ionicons
+                  name="trash-outline"
+                  size={17}
+                  color={colors.danger}
+                  style={{ marginRight: 6 }}
+                />
+                <Text style={styles.editDeleteBtnText}>Delete</Text>
+              </TouchableOpacity>
+            </View>
+          ) : (
             <TouchableOpacity
-              style={{
-                flexDirection: 'row',
-                alignItems: 'center',
-                justifyContent: 'center',
-                marginTop: 14,
-                paddingVertical: 13,
-                borderRadius: 14,
-                borderWidth: 1,
-                borderColor: colors.dangerBorder,
-                backgroundColor: colors.dangerBg,
-              }}
-              onPress={() => {
-                triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
-                setShowDeleteConfirm(true);
-              }}
-              activeOpacity={0.8}
+              style={[styles.publishBtn, isSubmitting && { opacity: 0.6 }]}
+              onPress={handlePublishListing}
+              disabled={isSubmitting}
+              activeOpacity={0.88}
             >
-              <Ionicons name="trash-outline" size={18} color={colors.danger} style={{ marginRight: 8 }} />
-              <Text style={{ fontSize: 14, fontWeight: '700', color: colors.danger }}>
-                Delete Listing
-              </Text>
+              {isSubmitting ? (
+                <View style={{ flexDirection: 'row', alignItems: 'center' }}>
+                  <ActivityIndicator color={colors.primaryText} style={{ marginRight: 10 }} />
+                  <Text style={styles.publishBtnText}>
+                    {uploadProgressText || (editMode ? 'Saving...' : 'Publishing...')}
+                  </Text>
+                </View>
+              ) : (
+                <Text style={styles.publishBtnText}>{editMode ? 'Save Changes' : 'Publish'}</Text>
+              )}
             </TouchableOpacity>
           )}
         </ScrollView>
@@ -1164,6 +1186,43 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     fontSize: 16,
     fontWeight: '800',
     color: colors.primaryText,
+  },
+  editActionsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+    marginTop: 12,
+    marginBottom: 20,
+  },
+  editSaveBtn: {
+    flex: 1,
+    height: 52,
+    borderRadius: 26,
+    backgroundColor: colors.primaryBg,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  editSaveBtnText: {
+    fontSize: 15,
+    fontWeight: '800',
+    color: colors.primaryText,
+  },
+  editDeleteBtn: {
+    flex: 1,
+    height: 52,
+    borderRadius: 26,
+    backgroundColor: colors.cardBg,
+    borderWidth: 1.5,
+    borderColor: colors.dangerBorder,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  editDeleteBtnText: {
+    fontSize: 15,
+    fontWeight: '800',
+    color: colors.danger,
   },
   sheetModalOverlay: {
     position: 'absolute',

@@ -2,10 +2,12 @@ import React, { useEffect, useRef, useState } from 'react';
 import {
   Animated,
   Easing,
+  StyleProp,
   StyleSheet,
   Text,
   TouchableOpacity,
   View,
+  ViewStyle,
 } from 'react-native';
 import { Image } from 'expo-image';
 import { Ionicons } from '@expo/vector-icons';
@@ -16,6 +18,7 @@ interface StoryMusicPillProps {
   onPress?: () => void;
   onRemove?: () => void;
   maxWidth?: number;
+  containerStyle?: StyleProp<ViewStyle>;
 }
 
 export const StoryMusicPill: React.FC<StoryMusicPillProps> = ({
@@ -23,6 +26,7 @@ export const StoryMusicPill: React.FC<StoryMusicPillProps> = ({
   onPress,
   onRemove,
   maxWidth = 196,
+  containerStyle,
 }) => {
   const scrollX = useRef(new Animated.Value(0)).current;
   const [trackWidth, setTrackWidth] = useState(0);
@@ -54,7 +58,7 @@ export const StoryMusicPill: React.FC<StoryMusicPillProps> = ({
 
   return (
     <TouchableOpacity
-      style={[styles.pill, { width: maxWidth }]}
+      style={[styles.pill, { width: maxWidth }, containerStyle]}
       onPress={onPress}
       activeOpacity={0.85}
       disabled={!onPress}

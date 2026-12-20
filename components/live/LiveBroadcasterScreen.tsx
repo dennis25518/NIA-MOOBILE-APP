@@ -28,7 +28,7 @@ import {
   useMicrophonePermissions,
 } from 'expo-camera';
 import { SellerProfile } from '../../types/marketplace';
-import { sanitizeDisplayName } from '../../lib/core/textNormalize';
+import { sanitizeDisplayName, sanitizeListingTitle } from '../../lib/core/textNormalize';
 import {
   createLiveReactionChannel,
   createLiveStream,
@@ -47,12 +47,14 @@ import {
   updateLiveGuestStatus,
   updatePinnedListing,
 } from '../../lib/live/liveStreamService';
+import { isLiveKitNativeAvailable } from '../../lib/calls/livekitEngine';
 import {
   getNativeLiveKitVideoView,
   liveVideoEngine,
 } from '../../lib/live/liveVideoEngine';
 import { DefaultUserAvatar } from '../common/DefaultUserAvatar';
 import { CenteredConfirmDialog } from '../common/CenteredConfirmDialog';
+import { ModalOfflinePill } from '../common/ModalOfflinePill';
 import { LiveCoHostRail } from './LiveCoHostRail';
 
 const { height: SCREEN_HEIGHT } = Dimensions.get('window');
@@ -175,6 +177,7 @@ export const LiveBroadcasterScreen: React.FC<LiveBroadcasterScreenProps> = ({
   const countdownScaleAnim = useRef(new Animated.Value(1)).current;
 
   const NativeVideoView = useMemo(() => getNativeLiveKitVideoView(), []);
+  const hasNativeLiveKit = useMemo(() => isLiveKitNativeAvailable(), []);
 
   const triggerHaptic = (
     style: Haptics.ImpactFeedbackStyle = Haptics.ImpactFeedbackStyle.Light
@@ -456,6 +459,11 @@ export const LiveBroadcasterScreen: React.FC<LiveBroadcasterScreenProps> = ({
     })();
 
     const setupPromise = (async () => {
+      if (hasNativeLiveKit) {
+        // Give Android Camera2 time to release expo-camera's CameraView before WebRTC opens the camera
+        await new Promise((r) => setTimeout(r, 350));
+      }
+
       const created = await createLiveStream({
         hostSeller: currentSeller,
         title: streamTitle,
@@ -632,23 +640,33 @@ export const LiveBroadcasterScreen: React.FC<LiveBroadcasterScreenProps> = ({
     }
   };
 
-  const showNativeVideo =
-    stage === 'live' && engineMode === 'livekit' && localVideoTrack && NativeVideoView;
+  const showNativeVideo = Boolean(
+    stage !== 'setup' && localVideoTrack && NativeVideoView
+  );
+  const showExpoCameraPreview = Boolean(
+    camPermission?.granted &&
+      (stage === 'setup' ||
+        !hasNativeLiveKit ||
+        (stage === 'live' && engineMode === 'preview'))
+  );
 
   return (
     <View style={styles.root}>
       <StatusBar style="light" />
 
       {/* CAMERA / LIVE VIDEO LAYER */}
-      {showNativeVideo ? (
+      {showNativeVideo && NativeVideoView ? (
         <NativeVideoView
           style={styles.cameraLayer}
           videoTrack={localVideoTrack}
           mirror={facing === 'front'}
           objectFit="cover"
+          zOrder={0}
         />
-      ) : camPermission?.granted ? (
+      ) : showExpoCameraPreview ? (
         <CameraView style={styles.cameraLayer} facing={facing} />
+      ) : camPermission?.granted ? (
+        <View style={styles.darkBackdrop} />
       ) : (
         <View style={styles.darkBackdrop}>
           <TouchableOpacity
@@ -856,6 +874,8 @@ export const LiveBroadcasterScreen: React.FC<LiveBroadcasterScreenProps> = ({
                 <Text style={styles.endLiveBtnText}>End</Text>
               </TouchableOpacity>
             </View>
+
+            <ModalOfflinePill label="Weak connection · Stream may pause" />
 
             {/* Accepted Co-Hosts Only — Stacked Bottom-Right Upward */}
             {activeCoHosts.length > 0 && (
@@ -1362,7 +1382,7 @@ export const LiveBroadcasterScreen: React.FC<LiveBroadcasterScreenProps> = ({
                       )}
                       <View style={{ flex: 1, marginRight: 10 }}>
                         <Text style={styles.pickerItemTitle} numberOfLines={1}>
-                          {item.title}
+                          {sanitizeListingTitle(item.title, 'Listing')}
                         </Text>
                         <Text style={styles.pickerItemPrice}>
                           {getListingPrice(item)}

@@ -119,6 +119,7 @@ export const LiveCoHostRail: React.FC<LiveCoHostRailProps> = ({
                 videoTrack={track}
                 mirror={isMe}
                 objectFit="cover"
+                zOrder={1}
               />
             ) : guest.guest_avatar ? (
               <Image

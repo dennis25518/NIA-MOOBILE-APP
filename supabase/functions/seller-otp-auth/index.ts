@@ -6,6 +6,8 @@
 //   NEXTSMS_API_TOKEN
 // Optional Supabase Secrets:
 //   NEXTSMS_SENDER_ID (defaults to "NIA RAILS")
+//   PLAY_REVIEW_PHONE (optional Google Play reviewer test phone, e.g. "+255700000001")
+//   PLAY_REVIEW_OTP   (optional fixed 6-digit OTP for Play Store review)
 // Automatically injected by Supabase:
 //   SUPABASE_URL
 //   SUPABASE_SERVICE_ROLE_KEY
@@ -79,6 +81,11 @@ Deno.serve(async (req: Request) => {
     const anonKey = Deno.env.get('SUPABASE_ANON_KEY')?.trim() || serviceRoleKey;
     const nextSmsToken = Deno.env.get('NEXTSMS_API_TOKEN')?.trim();
     const nextSmsSenderId = Deno.env.get('NEXTSMS_SENDER_ID')?.trim() || 'NIA RAILS';
+    const reviewDemoPhoneRaw = Deno.env.get('PLAY_REVIEW_PHONE')?.trim() || '';
+    const reviewDemoOtp = Deno.env.get('PLAY_REVIEW_OTP')?.trim() || '';
+    const reviewDemoPhoneClean = reviewDemoPhoneRaw
+      ? normalizePhoneNumber(reviewDemoPhoneRaw, '+255').clean
+      : '';
 
     if (!supabaseUrl || !serviceRoleKey || !anonKey) {
       return jsonResponse({ success: false, error: 'Supabase server environment is not configured.' }, 500);
@@ -98,13 +105,72 @@ Deno.serve(async (req: Request) => {
       return jsonResponse({ success: false, error: 'Please enter a valid mobile number.' }, 400);
     }
 
+    const isReviewDemoPhone = Boolean(
+      reviewDemoPhoneClean && reviewDemoOtp && cleanPhone === reviewDemoPhoneClean
+    );
+
     if (action === 'send') {
+      if (isReviewDemoPhone) {
+        return jsonResponse({ success: true });
+      }
+
       if (!nextSmsToken) {
         return jsonResponse({ success: false, error: 'SMS gateway is not configured on the server.' }, 500);
       }
 
+      // Rate limit OTP dispatches per phone number (45s cooldown + max 5 SMS per hour)
+      const nowMs = Date.now();
+      const { data: existingOtpRow } = await supabaseAdmin
+        .from('app_settings')
+        .select('value')
+        .eq('key', `otp_${cleanPhone}`)
+        .maybeSingle();
+
+      let nextSendCount = 1;
+      let nextWindowStart = nowMs;
+
+      if (existingOtpRow?.value) {
+        try {
+          const prev = JSON.parse(existingOtpRow.value) as {
+            lastSentAt?: number;
+            sendCount?: number;
+            windowStart?: number;
+          };
+          const prevLastSent = Number(prev.lastSentAt || 0);
+          const prevWindowStart = Number(prev.windowStart || prevLastSent || nowMs);
+          const prevCount = Number(prev.sendCount || 1);
+
+          if (prevLastSent && nowMs - prevLastSent < 45 * 1000) {
+            const waitSec = Math.ceil((45 * 1000 - (nowMs - prevLastSent)) / 1000);
+            return jsonResponse(
+              {
+                success: false,
+                error: `Please wait ${waitSec}s before requesting another verification code.`,
+              },
+              429
+            );
+          }
+
+          if (nowMs - prevWindowStart < 60 * 60 * 1000) {
+            if (prevCount >= 5) {
+              return jsonResponse(
+                {
+                  success: false,
+                  error: 'Too many OTP requests for this number. Please try again in an hour.',
+                },
+                429
+              );
+            }
+            nextSendCount = prevCount + 1;
+            nextWindowStart = prevWindowStart;
+          }
+        } catch {
+          // Malformed previous OTP JSON; reset window safely
+        }
+      }
+
       const otp = generateSecureOtp();
-      const expiresAt = Date.now() + 10 * 60 * 1000;
+      const expiresAt = nowMs + 10 * 60 * 1000;
 
       const { error: storeErr } = await supabaseAdmin.from('app_settings').upsert({
         key: `otp_${cleanPhone}`,
@@ -113,6 +179,9 @@ Deno.serve(async (req: Request) => {
           userId: cleanPhone,
           attempts: 0,
           expiresAt,
+          lastSentAt: nowMs,
+          sendCount: nextSendCount,
+          windowStart: nextWindowStart,
         }),
         description: `Active mobile OTP for ${formattedPhone}`,
         updated_at: new Date().toISOString(),
@@ -155,69 +224,75 @@ Deno.serve(async (req: Request) => {
         return jsonResponse({ success: false, error: 'Please enter the verification code.' }, 400);
       }
 
-      const { data: setting, error: fetchErr } = await supabaseAdmin
-        .from('app_settings')
-        .select('value')
-        .eq('key', `otp_${cleanPhone}`)
-        .maybeSingle();
-
-      if (fetchErr || !setting?.value) {
-        return jsonResponse(
-          { success: false, error: 'No active verification code found. Please request a new code.' },
-          400
-        );
-      }
-
-      let stored: { otp: string; userId: string; attempts?: number; expiresAt: number };
-      try {
-        stored = JSON.parse(setting.value);
-      } catch {
-        return jsonResponse(
-          { success: false, error: 'Malformed verification data. Please request a new code.' },
-          400
-        );
-      }
-
-      if (Date.now() > stored.expiresAt) {
-        await supabaseAdmin.from('app_settings').delete().eq('key', `otp_${cleanPhone}`);
-        return jsonResponse(
-          { success: false, error: 'Verification code has expired. Please request a new one.' },
-          400
-        );
-      }
-
-      const attempts = (stored.attempts || 0) + 1;
-      if (attempts > 5) {
-        await supabaseAdmin.from('app_settings').delete().eq('key', `otp_${cleanPhone}`);
-        return jsonResponse(
-          { success: false, error: 'Too many incorrect attempts. Please request a new code.' },
-          429
-        );
-      }
-
-      if (stored.otp !== enteredOtp) {
-        await supabaseAdmin
+      if (isReviewDemoPhone) {
+        if (enteredOtp !== reviewDemoOtp) {
+          return jsonResponse({ success: false, error: 'Invalid verification code.' }, 400);
+        }
+      } else {
+        const { data: setting, error: fetchErr } = await supabaseAdmin
           .from('app_settings')
-          .update({
-            value: JSON.stringify({ ...stored, attempts }),
-            updated_at: new Date().toISOString(),
-          })
-          .eq('key', `otp_${cleanPhone}`);
+          .select('value')
+          .eq('key', `otp_${cleanPhone}`)
+          .maybeSingle();
 
-        const remaining = 5 - attempts;
-        return jsonResponse(
-          {
-            success: false,
-            error: `Invalid verification code. ${
-              remaining > 0 ? `${remaining} attempt(s) remaining.` : 'Please request a new code.'
-            }`,
-          },
-          400
-        );
+        if (fetchErr || !setting?.value) {
+          return jsonResponse(
+            { success: false, error: 'No active verification code found. Please request a new code.' },
+            400
+          );
+        }
+
+        let stored: { otp: string; userId: string; attempts?: number; expiresAt: number };
+        try {
+          stored = JSON.parse(setting.value);
+        } catch {
+          return jsonResponse(
+            { success: false, error: 'Malformed verification data. Please request a new code.' },
+            400
+          );
+        }
+
+        if (Date.now() > stored.expiresAt) {
+          await supabaseAdmin.from('app_settings').delete().eq('key', `otp_${cleanPhone}`);
+          return jsonResponse(
+            { success: false, error: 'Verification code has expired. Please request a new one.' },
+            400
+          );
+        }
+
+        const attempts = (stored.attempts || 0) + 1;
+        if (attempts > 5) {
+          await supabaseAdmin.from('app_settings').delete().eq('key', `otp_${cleanPhone}`);
+          return jsonResponse(
+            { success: false, error: 'Too many incorrect attempts. Please request a new code.' },
+            429
+          );
+        }
+
+        if (stored.otp !== enteredOtp) {
+          await supabaseAdmin
+            .from('app_settings')
+            .update({
+              value: JSON.stringify({ ...stored, attempts }),
+              updated_at: new Date().toISOString(),
+            })
+            .eq('key', `otp_${cleanPhone}`);
+
+          const remaining = 5 - attempts;
+          return jsonResponse(
+            {
+              success: false,
+              error: `Invalid verification code. ${
+                remaining > 0 ? `${remaining} attempt(s) remaining.` : 'Please request a new code.'
+              }`,
+            },
+            400
+          );
+        }
+
+        // Consume OTP
+        await supabaseAdmin.from('app_settings').delete().eq('key', `otp_${cleanPhone}`);
       }
-
-      // Consume OTP
-      await supabaseAdmin.from('app_settings').delete().eq('key', `otp_${cleanPhone}`);
 
       const sessionSecret = await computeStableSellerAuthSecret(serviceRoleKey, cleanPhone);
 
@@ -304,11 +379,36 @@ Deno.serve(async (req: Request) => {
         resolvedSeller = s;
       }
 
+      const finalUserId = authUserId || resolvedSeller?.id || authSession.user?.id;
+      if (isReviewDemoPhone && !resolvedSeller && finalUserId) {
+        const { data: demoSeller, error: demoUpsertErr } = await supabaseAdmin
+          .from('sellers')
+          .upsert({
+            id: finalUserId,
+            phone: formattedPhone,
+            full_name: 'Nia Reviewer',
+            location: 'Dar es Salaam, Tanzania',
+            onboarding_completed: true,
+            is_verified: false,
+            rating_score: 0.0,
+            reviews_count: 0,
+            plan_tier: 'free',
+            price_per_post_tzs: 3000,
+            price_per_boost_tzs: 10000,
+            updated_at: new Date().toISOString(),
+          })
+          .select('*')
+          .single();
+        if (!demoUpsertErr && demoSeller) {
+          resolvedSeller = demoSeller;
+        }
+      }
+
       return jsonResponse({
         success: true,
         seller: resolvedSeller,
         phone: formattedPhone,
-        userId: authUserId || resolvedSeller?.id || authSession.user?.id,
+        userId: finalUserId,
         session: {
           access_token: authSession.session.access_token,
           refresh_token: authSession.session.refresh_token,

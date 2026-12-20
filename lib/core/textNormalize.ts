@@ -62,6 +62,7 @@ export function sanitizePlainText(input?: string | null): string {
   if (!input) return '';
   let normalized = String(input)
     .replace(ZERO_WIDTH_REGEX, '')
+    .replace(COMBINING_MARKS_REGEX, '')
     .normalize('NFKC');
 
   let mapped = '';
@@ -78,4 +79,29 @@ export function sanitizePlainText(input?: string | null): string {
 export function sanitizeDisplayName(input?: string | null, fallback = ''): string {
   const cleaned = sanitizePlainText(input);
   return cleaned || fallback;
+}
+
+/**
+ * Normalizes listing titles into single-line plain Latin text (strips fancy Unicode fonts & line breaks).
+ */
+export function sanitizeListingTitle(
+  input?: string | null,
+  fallback = 'Product Item'
+): string {
+  const cleaned = sanitizePlainText(input);
+  return cleaned || fallback;
+}
+
+/**
+ * Normalizes multi-line listing descriptions while preserving clean paragraph breaks.
+ */
+export function sanitizeListingText(input?: string | null): string {
+  if (!input) return '';
+  return String(input)
+    .replace(/\r\n?/g, '\n')
+    .split('\n')
+    .map((line) => sanitizePlainText(line))
+    .join('\n')
+    .replace(/\n{3,}/g, '\n\n')
+    .trim();
 }

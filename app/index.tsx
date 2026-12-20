@@ -22,6 +22,8 @@ import { BootSplashView } from '../components/common/BootSplashView';
 import { SellerOnboardingScreen } from '../components/onboarding/SellerOnboardingScreen';
 import { SellerDashboard } from '../components/dashboard/SellerDashboard';
 import { VoiceCallProvider } from '../lib/calls/voiceCallContext';
+import { PresenceProvider } from '../lib/presence/presenceContext';
+import { setLoggerUser } from '../lib/core/logger';
 
 const ONBOARDING_SEEN_KEY = '@nia_has_seen_onboarding_v1';
 
@@ -40,6 +42,10 @@ export default function IndexRoute() {
   const isAddingAccountRef = useRef(false);
   const activeSellerRef = useRef<any>(null);
   activeSellerRef.current = activeSeller;
+
+  useEffect(() => {
+    setLoggerUser(activeSeller);
+  }, [activeSeller?.id, activeSeller?.full_name]);
 
   const checkInitialSession = async () => {
     try {
@@ -291,21 +297,23 @@ export default function IndexRoute() {
 
   if (activeSeller) {
     return (
-      <VoiceCallProvider key={activeSeller.id} currentSeller={activeSeller}>
-        <SellerDashboard
-          key={activeSeller.id}
-          seller={activeSeller}
-          onSignOut={handleSignOut}
-          savedAccounts={savedAccounts}
-          onSwitchAccount={handleSwitchAccount}
-          onStartAddAccount={(options) => {
-            void handleStartAddAccount(options);
-          }}
-          initialNotificationPayload={pendingNotificationPayload}
-          onConsumeInitialNotification={() => setPendingNotificationPayload(null)}
-          onProfileUpdatedInVault={handleProfileUpdatedInVault}
-        />
-      </VoiceCallProvider>
+      <PresenceProvider key={activeSeller.id} currentSeller={activeSeller}>
+        <VoiceCallProvider key={activeSeller.id} currentSeller={activeSeller}>
+          <SellerDashboard
+            key={activeSeller.id}
+            seller={activeSeller}
+            onSignOut={handleSignOut}
+            savedAccounts={savedAccounts}
+            onSwitchAccount={handleSwitchAccount}
+            onStartAddAccount={(options) => {
+              void handleStartAddAccount(options);
+            }}
+            initialNotificationPayload={pendingNotificationPayload}
+            onConsumeInitialNotification={() => setPendingNotificationPayload(null)}
+            onProfileUpdatedInVault={handleProfileUpdatedInVault}
+          />
+        </VoiceCallProvider>
+      </PresenceProvider>
     );
   }
 

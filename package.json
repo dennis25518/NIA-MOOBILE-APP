@@ -7,7 +7,12 @@
     "android": "expo start --android",
     "ios": "expo start --ios",
     "web": "expo start --web",
-    "lint": "expo lint",
+    "lint": "eslint .",
+    "typecheck": "tsc --noEmit",
+    "test": "jest",
+    "test:watch": "jest --watch",
+    "check": "npm run typecheck && npm run lint && npm test",
+    "test:security": "node scripts/security-smoke.mjs",
     "update:preview": "eas update --channel preview",
     "update:production": "eas update --channel production"
   },
@@ -21,6 +26,7 @@
     "@react-navigation/bottom-tabs": "^7.4.0",
     "@react-navigation/elements": "^2.6.3",
     "@react-navigation/native": "^7.1.8",
+    "@sentry/react-native": "~8.28.1",
     "@supabase/supabase-js": "^2.87.1",
     "expo": "^58.0.26",
     "expo-asset": "~58.0.21",
@@ -69,9 +75,14 @@
   },
   "devDependencies": {
     "@react-native/metro-config": "0.88.1",
+    "@testing-library/react-native": "^14.1.1",
+    "@types/jest": "^30.0.0",
     "@types/react": "~19.3.0",
     "eslint": "^9.25.0",
     "eslint-config-expo": "~58.0.4",
+    "jest": "^30.5.2",
+    "jest-expo": "^58.0.17",
+    "react-test-renderer": "19.3.0",
     "typescript": "~6.0.3"
   },
   "overrides": {

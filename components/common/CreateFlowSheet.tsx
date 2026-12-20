@@ -18,6 +18,7 @@ export interface CreateFlowSheetProps {
   visible: boolean;
   onClose: () => void;
   onSelectPost: () => void;
+  onSelectVideo?: () => void;
   onSelectStory: () => void;
   onSelectLive?: () => void;
 }
@@ -26,6 +27,7 @@ export const CreateFlowSheet: React.FC<CreateFlowSheetProps> = ({
   visible,
   onClose,
   onSelectPost,
+  onSelectVideo,
   onSelectStory,
   onSelectLive,
 }) => {
@@ -104,6 +106,11 @@ export const CreateFlowSheet: React.FC<CreateFlowSheetProps> = ({
     triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
     onSelectPost();
   }, [onSelectPost]);
+
+  const handleChooseVideo = useCallback(() => {
+    triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+    onSelectVideo?.();
+  }, [onSelectVideo]);
 
   const handleChooseStory = useCallback(() => {
     triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
@@ -189,10 +196,36 @@ export const CreateFlowSheet: React.FC<CreateFlowSheetProps> = ({
             <View
               style={[styles.optionIconBox, { backgroundColor: colors.iconBg }]}
             >
-              <Ionicons name="grid" size={21} color={colors.textPrimary} />
+              <Ionicons name="images-outline" size={21} color={colors.textPrimary} />
             </View>
             <Text style={[styles.optionTitle, { color: colors.textPrimary }]}>
               Post
+            </Text>
+            <Ionicons
+              name="chevron-forward"
+              size={18}
+              color={colors.textMuted}
+            />
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[
+              styles.optionRow,
+              {
+                backgroundColor: colors.surface,
+                borderColor: colors.borderSubtle,
+              },
+            ]}
+            onPress={handleChooseVideo}
+            activeOpacity={0.82}
+          >
+            <View
+              style={[styles.optionIconBox, { backgroundColor: colors.iconBg }]}
+            >
+              <Ionicons name="videocam-outline" size={22} color={colors.textPrimary} />
+            </View>
+            <Text style={[styles.optionTitle, { color: colors.textPrimary }]}>
+              Video
             </Text>
             <Ionicons
               name="chevron-forward"

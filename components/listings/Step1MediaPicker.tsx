@@ -39,6 +39,8 @@ interface Step1MediaPickerProps {
   setSelectedVideoUri?: React.Dispatch<React.SetStateAction<string | null>>;
   onClose: () => void;
   onNext: () => void;
+  onOpenGallery?: () => void;
+  lockedMediaKind?: 'photo' | 'video';
   mode?: 'post' | 'story';
   onStoryMediaCaptured?: (uri: string, mediaType?: 'image' | 'video') => void;
 }
@@ -50,6 +52,8 @@ export const Step1MediaPicker: React.FC<Step1MediaPickerProps> = ({
   setSelectedVideoUri,
   onClose,
   onNext,
+  onOpenGallery,
+  lockedMediaKind,
   mode = 'post',
   onStoryMediaCaptured,
 }) => {
@@ -62,7 +66,9 @@ export const Step1MediaPicker: React.FC<Step1MediaPickerProps> = ({
   const [torch, setTorch] = useState<boolean>(false);
   const [latestGalleryUri, setLatestGalleryUri] = useState<string | null>(null);
   const [isCapturing, setIsCapturing] = useState<boolean>(false);
-  const [captureMode, setCaptureMode] = useState<CameraMode>('picture');
+  const [captureMode, setCaptureMode] = useState<CameraMode>(
+    lockedMediaKind === 'video' ? 'video' : 'picture'
+  );
   const [isRecording, setIsRecording] = useState<boolean>(false);
   const [recordingSeconds, setRecordingSeconds] = useState<number>(0);
   const [pendingTrimVideo, setPendingTrimVideo] = useState<{
@@ -166,14 +172,25 @@ export const Step1MediaPicker: React.FC<Step1MediaPickerProps> = ({
   const selectCaptureMode = useCallback(
     async (next: CameraMode) => {
       if (isRecordingRef.current || captureModeRef.current === next) return;
+      if (lockedMediaKind === 'photo' && next === 'video') return;
+      if (lockedMediaKind === 'video' && next === 'picture') return;
       triggerHaptic();
       if (next === 'video') {
         await ensureMicPermission();
       }
       setCaptureMode(next);
     },
-    [micPermission?.granted]
+    [micPermission?.granted, lockedMediaKind]
   );
+
+  useEffect(() => {
+    if (lockedMediaKind === 'video') {
+      setCaptureMode('video');
+      void ensureMicPermission();
+    } else if (lockedMediaKind === 'photo') {
+      setCaptureMode('picture');
+    }
+  }, [lockedMediaKind]);
 
   const selectCaptureModeRef = useRef(selectCaptureMode);
   selectCaptureModeRef.current = selectCaptureMode;
@@ -426,7 +443,7 @@ export const Step1MediaPicker: React.FC<Step1MediaPickerProps> = ({
           <TouchableOpacity style={styles.cameraPermissionBtn} onPress={requestPermission}>
             <Text style={styles.cameraPermissionBtnText}>Allow Camera Access</Text>
           </TouchableOpacity>
-          <TouchableOpacity style={styles.cameraGalleryFallbackBtn} onPress={handlePickFromGallery}>
+          <TouchableOpacity style={styles.cameraGalleryFallbackBtn} onPress={onOpenGallery || handlePickFromGallery}>
             <Ionicons name="images-outline" size={18} color="#FFFFFF" style={{ marginRight: 8 }} />
             <Text style={styles.cameraGalleryFallbackText}>Select From Photo Gallery</Text>
           </TouchableOpacity>
@@ -526,7 +543,7 @@ export const Step1MediaPicker: React.FC<Step1MediaPickerProps> = ({
           {/* Gallery Button */}
           <TouchableOpacity
             style={[styles.galleryTriggerBtn, isRecording && { opacity: 0.35 }]}
-            onPress={handlePickFromGallery}
+            onPress={onOpenGallery || handlePickFromGallery}
             disabled={isRecording}
             activeOpacity={0.8}
           >
@@ -630,8 +647,8 @@ export const Step1MediaPicker: React.FC<Step1MediaPickerProps> = ({
           )}
         </View>
 
-        {/* SLIDABLE PHOTO / VIDEO MODE WORDS BELOW SHUTTER */}
-        {permission?.granted && (
+        {/* SLIDABLE PHOTO / VIDEO MODE WORDS BELOW SHUTTER (hidden when mode is locked) */}
+        {permission?.granted && !lockedMediaKind && (
           <View
             style={[styles.modeSliderArea, isRecording && { opacity: 0.35 }]}
             pointerEvents={isRecording ? 'none' : 'auto'}

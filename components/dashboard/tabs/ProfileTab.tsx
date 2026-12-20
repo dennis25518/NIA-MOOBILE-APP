@@ -20,7 +20,8 @@ import { UserConnectionsPage } from '../../profile/UserConnectionsPage';
 import { PublicProfileModal } from '../../profile/PublicProfileModal';
 import { StoryViewerModal, StoryItem } from '../../feed/StoryViewerModal';
 import { useTheme, ThemeColors } from '../../../lib/core/themeContext';
-import { sanitizeDisplayName, sanitizePlainText } from '../../../lib/core/textNormalize';
+import { sanitizeDisplayName, sanitizeListingTitle, sanitizePlainText } from '../../../lib/core/textNormalize';
+import { POST_TYPOGRAPHY } from '../../../lib/core/typography';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 
@@ -37,7 +38,6 @@ interface ProfileTabProps {
   onOpenAnalytics: () => void;
   onOpenPostModal: () => void;
   onOpenListingDetail: (item: any) => void;
-  onBoostListing: (item: any) => void;
   isListingBoostActive: (item: any) => boolean;
   onScroll?: (e: any) => void;
   onToggleFollow?: (sellerId: string, sellerName?: string) => void;
@@ -97,7 +97,6 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
   onOpenAnalytics,
   onOpenPostModal,
   onOpenListingDetail,
-  onBoostListing,
   isListingBoostActive,
   onScroll,
   onToggleFollow,
@@ -434,7 +433,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
                   <View style={styles.profileListingBody}>
                     {/* Row 1: Name Row */}
                     <Text style={styles.profileListingCardTitle} numberOfLines={1}>
-                      {item.title || 'Product Item'}
+                      {sanitizeListingTitle(item.title, 'Product Item')}
                     </Text>
 
                     {/* Row 2: Price Row (Subscript TZS Currency) */}
@@ -790,8 +789,7 @@ const createStyles = (colors: ThemeColors) =>
     padding: 10,
   },
   profileListingCardTitle: {
-    fontSize: 13.5,
-    fontWeight: '700',
+    ...POST_TYPOGRAPHY.gridTitle,
     color: colors.textPrimary,
     marginBottom: 3,
   },

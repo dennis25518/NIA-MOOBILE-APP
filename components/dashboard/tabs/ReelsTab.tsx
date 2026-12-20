@@ -20,9 +20,11 @@ import { LinearGradient } from 'expo-linear-gradient';
 import * as Haptics from 'expo-haptics';
 import { SellerProfile } from '../../../types/marketplace';
 import { useAudioPlayer } from '../../../hooks/useAudioPlayer';
-import { sanitizeDisplayName } from '../../../lib/core/textNormalize';
+import { sanitizeDisplayName, sanitizeListingTitle } from '../../../lib/core/textNormalize';
+import { POST_TYPOGRAPHY } from '../../../lib/core/typography';
 import { trackListingEvent } from '../../../lib/commerce/analyticsService';
 import { DefaultUserAvatar } from '../../common/DefaultUserAvatar';
+import { SafetyActionsSheet } from '../../common/SafetyActionsSheet';
 import { StoryVideoLayer } from '../../feed/StoryVideoLayer';
 import { ReelsSkeleton } from '../../skeletons/ReelsSkeleton';
 import { prewarmVideo } from '../../../lib/media/videoPlayerPool';
@@ -140,7 +142,7 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
   onOpenLiveStream,
 }) => {
   const insets = useSafeAreaInsets();
-  const { isMuted, toggleMute } = useAudioPlayer();
+  const { isMuted, toggleMute, setActivePost } = useAudioPlayer();
 
   const horizontalPagerRef = useRef<React.ComponentRef<typeof ScrollView> | null>(null);
 
@@ -152,6 +154,7 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
   const [forYouActiveIndex, setForYouActiveIndex] = useState<number>(0);
   const [followingActiveIndex, setFollowingActiveIndex] = useState<number>(0);
   const [isManualPaused, setIsManualPaused] = useState<boolean>(false);
+  const [safetyReelItem, setSafetyReelItem] = useState<any | null>(null);
   const countedViewIdsRef = useRef<Set<string>>(new Set());
 
   const forYouVideos = useMemo(
@@ -254,6 +257,62 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
       }
     }
   }, [isActive, activeFeedTab, forYouActiveIndex, followingActiveIndex, forYouFeedItems, followingVideos]);
+
+  // Sync active reel music soundtrack (replaces video sound when song is attached)
+  useEffect(() => {
+    if (!isActive || isManualPaused) {
+      if (isActive && isManualPaused) {
+        setActivePost(null);
+      }
+      return;
+    }
+
+    const activeItem =
+      activeFeedTab === 'for_you'
+        ? forYouFeedItems[forYouActiveIndex]?.kind === 'video'
+          ? (forYouFeedItems[forYouActiveIndex] as { kind: 'video'; item: any }).item
+          : null
+        : followingVideos[followingActiveIndex];
+
+    if (!activeItem) {
+      setActivePost(null);
+      return;
+    }
+
+    const track =
+      activeItem.music_track ||
+      activeItem.attributes?.music_track ||
+      (activeItem.music_url
+        ? {
+            id: String(activeItem.id),
+            title: activeItem.music_title || 'Soundtrack',
+            artist: activeItem.music_artist || 'Artist',
+            previewUrl: activeItem.music_url,
+            startTimeSec: activeItem.music_start_time || 0,
+          }
+        : null);
+
+    if (track?.previewUrl) {
+      setActivePost({
+        id: String(activeItem.id),
+        url: track.previewUrl,
+        startTimeSec: track.startTimeSec || 0,
+        title: track.title,
+        artist: track.artist,
+      });
+    } else {
+      setActivePost(null);
+    }
+  }, [
+    isActive,
+    isManualPaused,
+    activeFeedTab,
+    forYouActiveIndex,
+    followingActiveIndex,
+    forYouFeedItems,
+    followingVideos,
+    setActivePost,
+  ]);
 
   // Auto-count a real qualified view after 2.5s of active watch time (deduplicated per session)
   useEffect(() => {
@@ -375,6 +434,11 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
         (Array.isArray(item?.images) && item.images[0]) ||
         item?.image_url ||
         null;
+      const hasAttachedMusic = Boolean(
+        item?.music_track?.previewUrl ||
+          item?.attributes?.music_track?.previewUrl ||
+          item?.music_url
+      );
 
       return (
         <View
@@ -399,7 +463,7 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
               contentFit="cover"
               surfaceType="textureView"
               paused={!isCurrentReel || isManualPaused}
-              muted={isMuted}
+              muted={isMuted || hasAttachedMusic}
               loop={true}
             />
 
@@ -480,7 +544,7 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
                   activeOpacity={0.85}
                 >
                   <Text style={[styles.productTitle, { flexShrink: 1 }]} numberOfLines={2}>
-                    {item.title || 'Product Item'}
+                    {sanitizeListingTitle(item.title, 'Product Item')}
                   </Text>
                   <Ionicons
                     name="chevron-forward"
@@ -554,6 +618,7 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
                     toggleMute();
                   }}
                   activeOpacity={0.8}
+                  accessibilityLabel={isMuted ? 'Unmute video' : 'Mute video'}
                 >
                   <Ionicons
                     name={isMuted ? 'volume-mute-outline' : 'volume-high-outline'}
@@ -562,6 +627,25 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
                     style={styles.railIconShadow}
                   />
                 </TouchableOpacity>
+
+                {!isOwn && (
+                  <TouchableOpacity
+                    style={styles.railActionBtn}
+                    onPress={() => {
+                      triggerHaptic();
+                      setSafetyReelItem(item);
+                    }}
+                    activeOpacity={0.8}
+                    accessibilityLabel="Report or block options"
+                  >
+                    <Ionicons
+                      name="ellipsis-horizontal"
+                      size={24}
+                      color="#FFFFFF"
+                      style={styles.railIconShadow}
+                    />
+                  </TouchableOpacity>
+                )}
               </View>
             </View>
           </LinearGradient>
@@ -586,7 +670,7 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
       const previewUri =
         stream.cover_image || stream.pinned_listing_image || stream.host_avatar || null;
       const hostName = sanitizeDisplayName(stream.host_name, 'Nia Seller');
-      const customTitle = stream.title?.trim();
+      const customTitle = sanitizeListingTitle(stream.title, '');
       const showCustomTitle = Boolean(customTitle && customTitle !== `${hostName} Live`);
 
       return (
@@ -872,6 +956,21 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
           </View>
         </ScrollView>
       </View>
+
+      <SafetyActionsSheet
+        visible={Boolean(safetyReelItem)}
+        onClose={() => setSafetyReelItem(null)}
+        targetType="listing"
+        targetId={String(safetyReelItem?.id || '')}
+        targetSellerId={
+          safetyReelItem?.sellers?.id || safetyReelItem?.seller_id
+            ? String(safetyReelItem?.sellers?.id || safetyReelItem?.seller_id)
+            : null
+        }
+        targetSellerName={safetyReelItem?.sellers?.full_name || null}
+        currentSellerId={currentSeller?.id ? String(currentSeller.id) : null}
+        onBlockedSeller={() => setSafetyReelItem(null)}
+      />
     </View>
   );
 };
@@ -1007,10 +1106,8 @@ const styles = StyleSheet.create({
     alignItems: 'center',
   },
   productTitle: {
-    fontSize: 14.5,
-    fontWeight: '600',
+    ...POST_TYPOGRAPHY.feedTitle,
     color: '#FFFFFF',
-    lineHeight: 20,
     textShadowColor: 'rgba(0, 0, 0, 0.5)',
     textShadowOffset: { width: 0, height: 1 },
     textShadowRadius: 3,

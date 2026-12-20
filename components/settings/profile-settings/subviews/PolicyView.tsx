@@ -31,7 +31,7 @@ export const PolicyView: React.FC = () => {
           <View style={{ flex: 1 }}>
             <Text style={styles.itemTitle}>Information We Collect</Text>
             <Text style={styles.itemDesc}>
-              We only collect information necessary to deliver our services. This includes contact details you provide (such as your name, email, or phone number) and information related to requests and exchanges you make on our platform.
+              We only collect information necessary to deliver our services. This includes your phone number, profile details, listings and media you upload, camera and microphone access when using calls or live video, and optional contacts sync if you choose to enable it.
             </Text>
           </View>
         </View>
@@ -76,7 +76,7 @@ export const PolicyView: React.FC = () => {
           <View style={{ flex: 1 }}>
             <Text style={styles.itemTitle}>Your Rights</Text>
             <Text style={styles.itemDesc}>
-              You have full control over your information. You can review, update, or request the deletion of your personal data at any time by contacting our support team.
+              You have full control over your information. You can review or update your details anytime, or permanently delete your account under Settings → Manage Account → Delete Account or by contacting our support team.
             </Text>
           </View>
         </View>

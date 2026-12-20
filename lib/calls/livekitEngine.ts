@@ -3,6 +3,18 @@ import Constants from 'expo-constants';
 
 let globalsRegistered = false;
 
+export const ensureLiveKitGlobalsRegistered = (lkNativeArg?: any): void => {
+  if (globalsRegistered) return;
+  try {
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    const lkNative = lkNativeArg || require('@livekit/react-native');
+    if (typeof lkNative?.registerGlobals === 'function') {
+      lkNative.registerGlobals();
+      globalsRegistered = true;
+    }
+  } catch {}
+};
+
 export interface LiveKitConnectParams {
   url: string;
   token: string;
@@ -25,10 +37,16 @@ export const isLiveKitNativeAvailable = (): boolean => {
     }
 
     const hasWebRtcNative = Boolean(
-      (NativeModules as any)?.WebRTCModule ||
+      (NativeModules as any)?.LKRNWebRTCModule ||
+        (NativeModules as any)?.WebRTCModule ||
+        (TurboModuleRegistry as any)?.get?.('LKRNWebRTCModule') ||
         (TurboModuleRegistry as any)?.get?.('WebRTCModule')
     );
-    return hasWebRtcNative;
+    const hasLiveKitNative = Boolean(
+      (NativeModules as any)?.LivekitReactNativeModule ||
+        (TurboModuleRegistry as any)?.get?.('LivekitReactNativeModule')
+    );
+    return hasWebRtcNative && hasLiveKitNative;
   } catch {
     return false;
   }
@@ -46,42 +64,50 @@ class LiveKitVoiceEngine {
     }
 
     try {
+      await this.disconnect();
+
       // Lazy-require native WebRTC/LiveKit SDKs only in compiled native builds
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const lkNative = require('@livekit/react-native');
       // eslint-disable-next-line @typescript-eslint/no-require-imports
       const lkClient = require('livekit-client');
 
-      if (!globalsRegistered && typeof lkNative?.registerGlobals === 'function') {
-        lkNative.registerGlobals();
-        globalsRegistered = true;
-      }
+      ensureLiveKitGlobalsRegistered(lkNative);
 
       this.audioSession = lkNative?.AudioSession || null;
-      if (this.audioSession?.startAudioSession) {
-        await this.audioSession.startAudioSession();
-      }
-
+      const commAudioOptions = lkNative?.AndroidAudioTypePresets?.communication;
       if (this.audioSession?.configureAudio) {
         try {
           await this.audioSession.configureAudio({
             android: {
-              preferredOutputList: ['earpiece', 'speaker'],
+              preferredOutputList: ['earpiece', 'speaker', 'bluetooth', 'headset'],
+              ...(commAudioOptions ? { audioTypeOptions: commAudioOptions } : {}),
             },
             ios: {
               defaultOutput: 'earpiece',
             },
           });
+        } catch (err) {
+          console.warn('[LiveKit] configureAudio warning:', err);
+        }
+      }
+
+      if (this.audioSession?.startAudioSession) {
+        await this.audioSession.startAudioSession();
+      }
+
+      if (this.audioSession?.setDefaultRemoteAudioTrackVolume) {
+        try {
+          await this.audioSession.setDefaultRemoteAudioTrackVolume(1.0);
         } catch {}
       }
 
       const Room = lkClient?.Room;
       const RoomEvent = lkClient?.RoomEvent;
       if (!Room) {
+        await this.disconnect();
         return { mode: 'preview' };
       }
-
-      await this.disconnect();
 
       const room = new Room({
         adaptiveStream: false,
@@ -132,15 +158,23 @@ class LiveKitVoiceEngine {
   public async setSpeakerphone(enabled: boolean): Promise<void> {
     try {
       if (this.audioSession?.selectAudioOutput) {
-        await this.audioSession.selectAudioOutput(enabled ? 'speaker' : 'earpiece');
+        const deviceId =
+          Platform.OS === 'ios'
+            ? enabled
+              ? 'force_speaker'
+              : 'default'
+            : enabled
+              ? 'speaker'
+              : 'earpiece';
+        await this.audioSession.selectAudioOutput(deviceId);
         return;
       }
       if (this.audioSession?.configureAudio) {
         await this.audioSession.configureAudio({
           android: {
             preferredOutputList: enabled
-              ? ['speaker', 'earpiece']
-              : ['earpiece', 'speaker'],
+              ? ['speaker', 'bluetooth', 'headset', 'earpiece']
+              : ['earpiece', 'speaker', 'bluetooth', 'headset'],
           },
           ios: {
             defaultOutput: enabled ? 'speaker' : 'earpiece',

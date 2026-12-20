@@ -26,8 +26,10 @@ import { PostFlowModal } from '../listings/PostFlowModal';
 import { CenteredConfirmDialog } from '../common/CenteredConfirmDialog';
 import { StoryVideoLayer } from './StoryVideoLayer';
 import { StoryOverlayCanvas, StoryOverlayItem } from './StoryOverlayCanvas';
+import { SafetyActionsSheet } from '../common/SafetyActionsSheet';
 import { getPooledVideoState, prewarmVideo } from '../../lib/media/videoPlayerPool';
 import { VoiceCallModalPortal } from '../../lib/calls/voiceCallContext';
+import { sanitizeDisplayName, sanitizeListingTitle } from '../../lib/core/textNormalize';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 const DEFAULT_PHOTO_DURATION_MS = 5000;
@@ -68,6 +70,9 @@ interface StoryViewerModalProps {
   onStoryDeleted?: (storyId: string) => void;
   onOpenSellerProfile?: (seller: any) => void;
   renderStackedProfile?: (seller: any, onCloseProfile: () => void) => React.ReactNode;
+  groupKey?: string | number;
+  onNextGroup?: () => boolean;
+  onPrevGroup?: () => boolean;
 }
 
 const formatTimeAgo = (dateStr: string) => {
@@ -106,6 +111,9 @@ export const StoryViewerModal: React.FC<StoryViewerModalProps> = ({
   onStoryDeleted,
   onOpenSellerProfile,
   renderStackedProfile,
+  groupKey,
+  onNextGroup,
+  onPrevGroup,
 }) => {
   const insets = useSafeAreaInsets();
   const { setActivePost, isMuted, toggleMute } = useAudioPlayer();
@@ -120,6 +128,7 @@ export const StoryViewerModal: React.FC<StoryViewerModalProps> = ({
   const [stackedViewerProfile, setStackedViewerProfile] = useState<any | null>(null);
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false);
   const [isDeletingStory, setIsDeletingStory] = useState(false);
+  const [showSafetySheet, setShowSafetySheet] = useState(false);
   const [videoDurationMs, setVideoDurationMs] = useState<number | null>(null);
   const [isVideoBuffering, setIsVideoBuffering] = useState(false);
 
@@ -128,6 +137,7 @@ export const StoryViewerModal: React.FC<StoryViewerModalProps> = ({
     showViewersSheet ||
     showInlineAddStory ||
     showDeleteConfirm ||
+    showSafetySheet ||
     Boolean(stackedViewerProfile);
   const timerPaused = videoPaused || isVideoBuffering;
 
@@ -140,6 +150,10 @@ export const StoryViewerModal: React.FC<StoryViewerModalProps> = ({
   onCloseRef.current = onClose;
   const onStoryViewedRef = useRef(onStoryViewed);
   onStoryViewedRef.current = onStoryViewed;
+  const onNextGroupRef = useRef(onNextGroup);
+  onNextGroupRef.current = onNextGroup;
+  const onPrevGroupRef = useRef(onPrevGroup);
+  onPrevGroupRef.current = onPrevGroup;
 
   const activeStory = stories[currentIndex] || null;
   const storyRunKey = `${currentIndex}:${activeStory?.id ?? ''}:${restartKey}`;
@@ -165,13 +179,13 @@ export const StoryViewerModal: React.FC<StoryViewerModalProps> = ({
       const safeIndex = Math.max(0, Math.min(initialIndex, Math.max(0, stories.length - 1)));
       setCurrentIndex(safeIndex);
       setIsPaused(false);
-      setRestartKey(0);
+      setRestartKey((k) => k + 1);
       setShowViewersSheet(false);
       setShowInlineAddStory(false);
       setStackedViewerProfile(null);
       lastViewedStoryIdRef.current = null;
     }
-  }, [visible, initialIndex, stories.length]);
+  }, [visible, groupKey, initialIndex, stories.length]);
 
   const handleOpenViewersSheet = async () => {
     if (!activeStory?.id) return;
@@ -209,11 +223,51 @@ export const StoryViewerModal: React.FC<StoryViewerModalProps> = ({
     }
   };
 
+  const handleOpenAuthorProfile = () => {
+    if (!activeStory) return;
+    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+
+    if (activeStory.isOwnStory) {
+      onClose();
+      if (onOpenSellerProfile && currentSeller) {
+        setTimeout(() => {
+          onOpenSellerProfile(currentSeller);
+        }, 100);
+      }
+      return;
+    }
+
+    const baseSeller =
+      activeStory.linkedListing?.sellers &&
+      typeof activeStory.linkedListing.sellers === 'object'
+        ? activeStory.linkedListing.sellers
+        : {};
+    const targetSeller = {
+      ...baseSeller,
+      id: activeStory.sellerId,
+      full_name: sanitizeDisplayName(activeStory.sellerName, 'Nia Seller'),
+      avatar_url: activeStory.sellerAvatar || baseSeller.avatar_url || null,
+      phone: activeStory.sellerPhone || baseSeller.phone || null,
+    };
+
+    if (renderStackedProfile) {
+      setStackedViewerProfile(targetSeller);
+    } else if (onOpenSellerProfile) {
+      onClose();
+      setTimeout(() => {
+        onOpenSellerProfile(targetSeller);
+      }, 100);
+    }
+  };
+
   const handleNext = useCallback(() => {
     if (currentIndex < stories.length - 1) {
       setCurrentIndex((prev) => prev + 1);
     } else {
-      onCloseRef.current();
+      const moved = onNextGroupRef.current?.();
+      if (!moved) {
+        onCloseRef.current();
+      }
     }
   }, [currentIndex, stories.length]);
 
@@ -224,8 +278,11 @@ export const StoryViewerModal: React.FC<StoryViewerModalProps> = ({
     if (currentIndex > 0) {
       setCurrentIndex((prev) => prev - 1);
     } else {
-      // Cleanly restart Story #1 timer & animation from 0%
-      setRestartKey((k) => k + 1);
+      const moved = onPrevGroupRef.current?.();
+      if (!moved) {
+        // Cleanly restart Story #1 timer & animation from 0%
+        setRestartKey((k) => k + 1);
+      }
     }
   }, [currentIndex]);
 
@@ -528,7 +585,13 @@ export const StoryViewerModal: React.FC<StoryViewerModalProps> = ({
           </View>
 
           <View style={styles.sellerHeaderRow}>
-            <View style={styles.sellerLeft}>
+            <TouchableOpacity
+              style={styles.sellerLeft}
+              activeOpacity={0.78}
+              hitSlop={{ top: 8, bottom: 8, left: 6, right: 12 }}
+              disabled={!renderStackedProfile && !onOpenSellerProfile && !activeStory.isOwnStory}
+              onPress={handleOpenAuthorProfile}
+            >
               {activeStory.sellerAvatar ? (
                 <Image
                   source={{ uri: activeStory.sellerAvatar }}
@@ -546,7 +609,9 @@ export const StoryViewerModal: React.FC<StoryViewerModalProps> = ({
               <View style={{ flex: 1 }}>
                 <View style={styles.sellerNameLine}>
                   <Text style={styles.sellerName} numberOfLines={1}>
-                    {activeStory.isOwnStory ? 'Your story' : activeStory.sellerName}
+                    {activeStory.isOwnStory
+                      ? 'Your story'
+                      : sanitizeDisplayName(activeStory.sellerName, 'Nia Seller')}
                   </Text>
                   <Text style={styles.timeText}>{formatTimeAgo(activeStory.createdAt)}</Text>
                 </View>
@@ -559,7 +624,7 @@ export const StoryViewerModal: React.FC<StoryViewerModalProps> = ({
                   </View>
                 )}
               </View>
-            </View>
+            </TouchableOpacity>
 
             <View style={styles.headerRightActions}>
               {(activeStory.musicTrack || activeStory.mediaType === 'video') && (
@@ -577,8 +642,21 @@ export const StoryViewerModal: React.FC<StoryViewerModalProps> = ({
                   />
                 </TouchableOpacity>
               )}
+              {!activeStory.isOwnStory && (
+                <TouchableOpacity
+                  style={styles.headerIconBtn}
+                  accessibilityLabel="Story safety options"
+                  onPress={() => {
+                    Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
+                    setShowSafetySheet(true);
+                  }}
+                >
+                  <Ionicons name="ellipsis-horizontal" size={22} color="#FFFFFF" />
+                </TouchableOpacity>
+              )}
               <TouchableOpacity
                 style={styles.headerIconBtn}
+                accessibilityLabel="Close story"
                 onPress={() => {
                   Haptics.impactAsync(Haptics.ImpactFeedbackStyle.Light);
                   onClose();
@@ -622,7 +700,7 @@ export const StoryViewerModal: React.FC<StoryViewerModalProps> = ({
               />
               <View style={styles.productCtaInfo}>
                 <Text style={styles.productCtaTitle} numberOfLines={1}>
-                  {activeStory.linkedListing.title || 'View Item'}
+                  {sanitizeListingTitle(activeStory.linkedListing.title, 'View Item')}
                 </Text>
                 <Text style={styles.productCtaPrice}>
                   {formatTzs(activeStory.linkedListing.price_tzs || activeStory.linkedListing.price)}
@@ -887,6 +965,21 @@ export const StoryViewerModal: React.FC<StoryViewerModalProps> = ({
         )}
 
         {visible && <VoiceCallModalPortal zIndex={500} />}
+
+        <SafetyActionsSheet
+          inline={true}
+          visible={showSafetySheet}
+          onClose={() => setShowSafetySheet(false)}
+          targetType="story"
+          targetId={String(activeStory.id)}
+          targetSellerId={activeStory.sellerId}
+          targetSellerName={activeStory.sellerName}
+          currentSellerId={currentSeller?.id ? String(currentSeller.id) : null}
+          onBlockedSeller={() => {
+            setShowSafetySheet(false);
+            onClose();
+          }}
+        />
       </View>
     </Modal>
   );

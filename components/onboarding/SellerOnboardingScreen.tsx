@@ -26,7 +26,9 @@ import { LinearGradient } from 'expo-linear-gradient';
 import { Ionicons } from '@expo/vector-icons';
 import * as Haptics from 'expo-haptics';
 import * as ImagePicker from 'expo-image-picker';
+import * as Contacts from 'expo-contacts';
 import { TermsView } from '../settings/profile-settings/subviews/TermsView';
+import { ContactsDisclosureModal } from '../common/ContactsDisclosureModal';
 import {
   CountryConfig,
   SUPPORTED_COUNTRIES,
@@ -219,9 +221,6 @@ export const SellerOnboardingScreen: React.FC<SellerOnboardingScreenProps> = ({
   );
   const [showCountryModal, setShowCountryModal] = useState(false);
 
-  // Help modal
-  const [showHelpModal, setShowHelpModal] = useState(false);
-
   // Phone input state
   const [phone, setPhone] = useState(initialResolvedPhone.localPhone);
   const [loading, setLoading] = useState(false);
@@ -406,7 +405,9 @@ export const SellerOnboardingScreen: React.FC<SellerOnboardingScreenProps> = ({
   };
 
   // Privacy-First Contact Sync on Onboarding Step 6
-  const handleSyncContactsOnboarding = async () => {
+  const [showContactsDisclosure, setShowContactsDisclosure] = useState(false);
+
+  const runOnboardingContactSync = async () => {
     const uid = createdSeller?.id || pendingUserId;
     if (!uid || isSyncingOnboardingContacts) return;
     triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
@@ -437,6 +438,19 @@ export const SellerOnboardingScreen: React.FC<SellerOnboardingScreenProps> = ({
     } finally {
       setIsSyncingOnboardingContacts(false);
     }
+  };
+
+  const handleSyncContactsOnboarding = async () => {
+    const uid = createdSeller?.id || pendingUserId;
+    if (!uid || isSyncingOnboardingContacts) return;
+    try {
+      const perm = await Contacts.getPermissionsAsync();
+      if (perm.status !== 'granted') {
+        setShowContactsDisclosure(true);
+        return;
+      }
+    } catch {}
+    await runOnboardingContactSync();
   };
 
   // Send OTP
@@ -841,17 +855,7 @@ export const SellerOnboardingScreen: React.FC<SellerOnboardingScreenProps> = ({
               </TouchableOpacity>
             )}
 
-            <TouchableOpacity
-              onPress={() => {
-                triggerHaptic();
-                setShowHelpModal(true);
-              }}
-              style={styles.helpPillButton}
-              hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-              activeOpacity={0.8}
-            >
-              <Text style={styles.helpPillText}>Help?</Text>
-            </TouchableOpacity>
+            <View style={styles.navBackButton} />
           </View>
 
           <KeyboardAvoidingView
@@ -987,63 +991,6 @@ export const SellerOnboardingScreen: React.FC<SellerOnboardingScreenProps> = ({
               </View>
             </View>
           </Modal>
-
-          {/* Help Modal */}
-          <Modal
-            visible={showHelpModal}
-            animationType="fade"
-            transparent={true}
-            onRequestClose={() => setShowHelpModal(false)}
-          >
-            <View style={styles.modalBackdrop}>
-              <View style={styles.helpSheetContent}>
-                <View style={styles.sheetHandle} />
-                <View style={styles.modalHeaderRow}>
-                  <Text style={styles.sheetTitle}>How Nia Works</Text>
-                  <TouchableOpacity onPress={() => setShowHelpModal(false)}>
-                    <Ionicons name="close" size={24} color={colors.textPrimary} />
-                  </TouchableOpacity>
-                </View>
-
-                <View style={styles.helpBulletRow}>
-                  <Ionicons name="shield-checkmark-outline" size={24} color={colors.textPrimary} style={{ marginRight: 12 }} />
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.helpBulletTitle}>Verified Accounts Only</Text>
-                    <Text style={styles.helpBulletDesc}>
-                      Phone OTP ensures every buyer and seller on Nia is a real, reachable person.
-                    </Text>
-                  </View>
-                </View>
-
-                <View style={styles.helpBulletRow}>
-                  <Ionicons name="sparkles-outline" size={24} color={colors.textPrimary} style={{ marginRight: 12 }} />
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.helpBulletTitle}>Smart Local Discovery</Text>
-                    <Text style={styles.helpBulletDesc}>
-                      Follow your favorite shops and discover products near your neighborhood in real time.
-                    </Text>
-                  </View>
-                </View>
-
-                <View style={styles.helpBulletRow}>
-                  <Ionicons name="chatbubbles-outline" size={24} color={colors.textPrimary} style={{ marginRight: 12 }} />
-                  <View style={{ flex: 1 }}>
-                    <Text style={styles.helpBulletTitle}>Direct Calls & Orders</Text>
-                    <Text style={styles.helpBulletDesc}>
-                      Contact merchants directly or post your own products in seconds.
-                    </Text>
-                  </View>
-                </View>
-
-                <TouchableOpacity
-                  style={[styles.blackPillButton, { marginTop: 18 }]}
-                  onPress={() => setShowHelpModal(false)}
-                >
-                  <Text style={styles.blackPillButtonText}>Got it</Text>
-                </TouchableOpacity>
-              </View>
-            </View>
-          </Modal>
         </SafeAreaView>
       </TouchableWithoutFeedback>
     );
@@ -1070,17 +1017,7 @@ export const SellerOnboardingScreen: React.FC<SellerOnboardingScreenProps> = ({
               <Ionicons name="chevron-back" size={24} color={colors.textPrimary} />
             </TouchableOpacity>
 
-            <TouchableOpacity
-              onPress={() => {
-                triggerHaptic();
-                setShowHelpModal(true);
-              }}
-              style={styles.helpPillButton}
-              hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
-              activeOpacity={0.8}
-            >
-              <Text style={styles.helpPillText}>Help?</Text>
-            </TouchableOpacity>
+            <View style={styles.navBackButton} />
           </View>
 
           <KeyboardAvoidingView
@@ -1837,6 +1774,15 @@ export const SellerOnboardingScreen: React.FC<SellerOnboardingScreenProps> = ({
           </>
         )}
       </KeyboardAvoidingView>
+
+      <ContactsDisclosureModal
+        visible={showContactsDisclosure}
+        onCancel={() => setShowContactsDisclosure(false)}
+        onAccept={() => {
+          setShowContactsDisclosure(false);
+          void runOnboardingContactSync();
+        }}
+      />
     </SafeAreaView>
   );
 };
@@ -1928,19 +1874,6 @@ const createStyles = (colors: ThemeColors) =>
       borderRadius: 20,
       alignItems: 'center',
       justifyContent: 'center',
-    },
-    helpPillButton: {
-      backgroundColor: colors.surface,
-      borderWidth: 1,
-      borderColor: colors.border,
-      paddingHorizontal: 14,
-      paddingVertical: 7,
-      borderRadius: 16,
-    },
-    helpPillText: {
-      fontSize: 13,
-      fontWeight: '700',
-      color: colors.textPrimary,
     },
     stepPillBadge: {
       backgroundColor: colors.surface,
@@ -2112,7 +2045,7 @@ const createStyles = (colors: ThemeColors) =>
     buttonDisabled: {
       opacity: 0.42,
     },
-    // Modals (Country & Help)
+    // Country Modal
     modalBackdrop: {
       flex: 1,
       backgroundColor: colors.backdrop,
@@ -2123,14 +2056,6 @@ const createStyles = (colors: ThemeColors) =>
       borderTopLeftRadius: 28,
       borderTopRightRadius: 28,
       paddingHorizontal: 20,
-      paddingTop: 12,
-      paddingBottom: 32,
-    },
-    helpSheetContent: {
-      backgroundColor: colors.surfaceElevated,
-      borderTopLeftRadius: 28,
-      borderTopRightRadius: 28,
-      paddingHorizontal: 22,
       paddingTop: 12,
       paddingBottom: 32,
     },
@@ -2190,22 +2115,6 @@ const createStyles = (colors: ThemeColors) =>
     countryRowCode: {
       fontSize: 12,
       color: colors.textSecondary,
-    },
-    helpBulletRow: {
-      flexDirection: 'row',
-      alignItems: 'flex-start',
-      marginBottom: 16,
-    },
-    helpBulletTitle: {
-      fontSize: 14.5,
-      fontWeight: '800',
-      color: colors.textPrimary,
-      marginBottom: 2,
-    },
-    helpBulletDesc: {
-      fontSize: 13,
-      color: colors.textSecondary,
-      lineHeight: 18,
     },
     // Step 1-6 Account Creation Styles
     setupTextInput: {

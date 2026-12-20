@@ -25,6 +25,7 @@ import { DefaultUserAvatar } from '../../common/DefaultUserAvatar';
 import { FeedSkeleton } from '../../skeletons/FeedSkeleton';
 import { MusicTrack } from '../../../lib/media/musicService';
 import { FeedSoundPill } from '../../feed/FeedSoundPill';
+import { SafetyActionsSheet } from '../../common/SafetyActionsSheet';
 import { useAudioPlayer } from '../../../hooks/useAudioPlayer';
 import { StoryViewerModal, StoryItem } from '../../feed/StoryViewerModal';
 import { PublicProfileModal } from '../../profile/PublicProfileModal';
@@ -37,7 +38,8 @@ import {
   SuggestedSellerItem,
 } from '../../feed/SuggestedSellersCarousel';
 import { useTheme, ThemeColors } from '../../../lib/core/themeContext';
-import { sanitizeDisplayName } from '../../../lib/core/textNormalize';
+import { sanitizeDisplayName, sanitizeListingTitle } from '../../../lib/core/textNormalize';
+import { POST_TYPOGRAPHY } from '../../../lib/core/typography';
 import {
   MEDIA_MAX_VIDEO_RATIO,
   clampMediaRatio,
@@ -277,6 +279,7 @@ const StoriesBar = React.memo(({
     </View>
   );
 });
+StoriesBar.displayName = 'StoriesBar';
 
 // -------------------------------------------------------------
 // POST CARD MULTI-IMAGE CAROUSEL WITH INSTAGRAM COUNTER
@@ -380,7 +383,7 @@ const FeedCardImageCarousel = ({
             contentFit="cover"
             surfaceType="textureView"
             paused={!isCardActive}
-            muted={Boolean(isMuted)}
+            muted={Boolean(isMuted) || Boolean(musicTrack?.previewUrl)}
             loop={true}
             onMediaDimensions={handleResolvedDimensions}
           />
@@ -657,6 +660,7 @@ const FeedSubtitleTicker: React.FC<{
     </View>
   );
 });
+FeedSubtitleTicker.displayName = 'FeedSubtitleTicker';
 
 export const HomeFeedTab: React.FC<HomeFeedTabProps> = ({
   currentSeller,
@@ -721,6 +725,7 @@ export const HomeFeedTab: React.FC<HomeFeedTabProps> = ({
   // Set of seller IDs that were recently followed in this session, kept for 10s confirmation window
   const [justFollowedIds, setJustFollowedIds] = useState<string[]>([]);
   const followTimersRef = useRef<{ [sellerId: string]: any }>({});
+  const [safetyListing, setSafetyListing] = useState<any | null>(null);
 
   const handleFollowPress = (sellerId: string, sellerName?: string) => {
     triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
@@ -757,9 +762,15 @@ export const HomeFeedTab: React.FC<HomeFeedTabProps> = ({
   const [internalUserStories, setInternalUserStories] = useState<StoryItem[]>([]);
   const userStories = externalUserStories !== undefined ? externalUserStories : internalUserStories;
   const [viewerStories, setViewerStories] = useState<StoryItem[]>([]);
+  const [viewerQueue, setViewerQueue] = useState<StoryGroup[]>([]);
+  const [viewerGroupIndex, setViewerGroupIndex] = useState<number>(-1);
   const [viewerInitialIndex, setViewerInitialIndex] = useState(0);
   const [showStoryViewer, setShowStoryViewer] = useState(false);
   const [selectedStoryId, setSelectedStoryId] = useState<string | null>(null);
+  const viewerQueueRef = useRef<StoryGroup[]>([]);
+  viewerQueueRef.current = viewerQueue;
+  const viewerGroupIndexRef = useRef<number>(-1);
+  viewerGroupIndexRef.current = viewerGroupIndex;
 
   const mySellerListings = useMemo(() => {
     if (!currentSeller?.id) return [];
@@ -769,15 +780,33 @@ export const HomeFeedTab: React.FC<HomeFeedTabProps> = ({
   const handleSelectStoryGroup = useCallback((group: StoryGroup) => {
     if (!group.stories || group.stories.length === 0) return;
     triggerHaptic();
-    setSelectedStoryId(group.stories[0].id);
-    setViewerStories(group.stories);
+    const nonEmpty = communityStoryGroups.filter(
+      (g) => Array.isArray(g.stories) && g.stories.length > 0
+    );
+    const clickedIdx = nonEmpty.findIndex(
+      (g) => String(g.sellerId) === String(group.sellerId)
+    );
+    const snapshot = clickedIdx >= 0 ? nonEmpty : [group];
+    const startIdx = clickedIdx >= 0 ? clickedIdx : 0;
+    const firstGroupStories = snapshot[startIdx].stories;
+
+    viewerQueueRef.current = snapshot;
+    viewerGroupIndexRef.current = startIdx;
+    setViewerQueue(snapshot);
+    setViewerGroupIndex(startIdx);
+    setSelectedStoryId(firstGroupStories[0].id);
+    setViewerStories(firstGroupStories);
     setViewerInitialIndex(0);
     setShowStoryViewer(true);
-  }, []);
+  }, [communityStoryGroups]);
 
   const handleViewOwnStory = useCallback(() => {
     if (userStories.length === 0) return;
     triggerHaptic();
+    viewerQueueRef.current = [];
+    viewerGroupIndexRef.current = -1;
+    setViewerQueue([]);
+    setViewerGroupIndex(-1);
     setViewerStories(userStories);
     setViewerInitialIndex(0);
     setShowStoryViewer(true);
@@ -785,7 +814,65 @@ export const HomeFeedTab: React.FC<HomeFeedTabProps> = ({
 
   const handleCloseStoryViewer = useCallback(() => {
     setShowStoryViewer(false);
+    viewerQueueRef.current = [];
+    viewerGroupIndexRef.current = -1;
+    setViewerQueue([]);
+    setViewerGroupIndex(-1);
   }, []);
+
+  const handleNextStoryGroup = useCallback((): boolean => {
+    const queue = viewerQueueRef.current;
+    const idx = viewerGroupIndexRef.current;
+    if (idx < 0 || queue.length === 0) return false;
+
+    for (let nextIdx = idx + 1; nextIdx < queue.length; nextIdx++) {
+      const nextGroup = queue[nextIdx];
+      if (nextGroup?.stories && nextGroup.stories.length > 0) {
+        viewerGroupIndexRef.current = nextIdx;
+        setViewerGroupIndex(nextIdx);
+        setViewerStories(nextGroup.stories);
+        setViewerInitialIndex(0);
+        setSelectedStoryId(nextGroup.stories[0].id);
+        return true;
+      }
+    }
+    return false;
+  }, []);
+
+  const handlePrevStoryGroup = useCallback((): boolean => {
+    const queue = viewerQueueRef.current;
+    const idx = viewerGroupIndexRef.current;
+    if (idx <= 0 || queue.length === 0) return false;
+
+    for (let prevIdx = idx - 1; prevIdx >= 0; prevIdx--) {
+      const prevGroup = queue[prevIdx];
+      if (prevGroup?.stories && prevGroup.stories.length > 0) {
+        const lastIdx = Math.max(0, prevGroup.stories.length - 1);
+        viewerGroupIndexRef.current = prevIdx;
+        setViewerGroupIndex(prevIdx);
+        setViewerStories(prevGroup.stories);
+        setViewerInitialIndex(lastIdx);
+        setSelectedStoryId(prevGroup.stories[lastIdx].id);
+        return true;
+      }
+    }
+    return false;
+  }, []);
+
+  // Prewarm first story of the upcoming user group while viewing current user's stories
+  useEffect(() => {
+    if (!showStoryViewer || viewerGroupIndex < 0) return;
+    const nextStory = viewerQueue[viewerGroupIndex + 1]?.stories?.[0];
+    if (!nextStory?.mediaUri) return;
+    if (nextStory.mediaType === 'video' && !nextStory.isRepostCard) {
+      prewarmVideo(nextStory.mediaUri);
+      if (nextStory.thumbnailUrl) {
+        Image.prefetch(nextStory.thumbnailUrl).catch(() => {});
+      }
+    } else {
+      Image.prefetch(nextStory.mediaUri).catch(() => {});
+    }
+  }, [showStoryViewer, viewerGroupIndex, viewerQueue]);
 
   const handleOpenCreateStory = useCallback(() => {
     triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
@@ -1242,26 +1329,41 @@ export const HomeFeedTab: React.FC<HomeFeedTabProps> = ({
             </View>
           </TouchableOpacity>
 
-          {/* Top Right: Follow Button (Disappears after 10s confirmation; hidden for already followed) */}
-          {showFollowButton && (
-            <TouchableOpacity
-              style={[
-                styles.socialFollowBtn,
-                isFollowing && styles.socialFollowBtnActive,
-              ]}
-              onPress={() => handleFollowPress(seller.id, seller.full_name)}
-              activeOpacity={0.8}
-            >
-              <Text
+          {/* Top Right: Follow Button + 3-dot Report/Block Menu */}
+          <View style={styles.socialHeaderRightGroup}>
+            {showFollowButton && (
+              <TouchableOpacity
                 style={[
-                  styles.socialFollowBtnText,
-                  isFollowing && styles.socialFollowBtnTextActive,
+                  styles.socialFollowBtn,
+                  isFollowing && styles.socialFollowBtnActive,
                 ]}
+                onPress={() => handleFollowPress(seller.id, seller.full_name)}
+                activeOpacity={0.8}
               >
-                {isFollowing ? 'Following' : 'Follow'}
-              </Text>
-            </TouchableOpacity>
-          )}
+                <Text
+                  style={[
+                    styles.socialFollowBtnText,
+                    isFollowing && styles.socialFollowBtnTextActive,
+                  ]}
+                >
+                  {isFollowing ? 'Following' : 'Follow'}
+                </Text>
+              </TouchableOpacity>
+            )}
+            {!isMyPost && (
+              <TouchableOpacity
+                style={styles.socialMoreBtn}
+                onPress={() => {
+                  triggerHaptic();
+                  setSafetyListing(item);
+                }}
+                hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
+                accessibilityLabel="Post options"
+              >
+                <Ionicons name="ellipsis-horizontal" size={20} color={colors.textPrimary} />
+              </TouchableOpacity>
+            )}
+          </View>
         </View>
 
         {/* 2. FULL-BLEED POST IMAGE: Edge-to-edge Multi-Image Horizontal Slider */}
@@ -1283,8 +1385,12 @@ export const HomeFeedTab: React.FC<HomeFeedTabProps> = ({
               }
               isMuted={isMuted}
               onToggleVideoMute={() => {
-                triggerHaptic(Haptics.ImpactFeedbackStyle.Light);
-                toggleMute();
+                if (musicTrack?.previewUrl) {
+                  handleToggleFeedSpeaker(item);
+                } else {
+                  triggerHaptic(Haptics.ImpactFeedbackStyle.Light);
+                  toggleMute();
+                }
               }}
               isBoosted={isListingBoostActive(item)}
               isSold={item.status === 'sold'}
@@ -1305,7 +1411,7 @@ export const HomeFeedTab: React.FC<HomeFeedTabProps> = ({
           style={styles.socialCardDetails}
         >
           <Text style={styles.socialProductName} numberOfLines={2}>
-            {item.title || 'Product Item'}
+            {sanitizeListingTitle(item.title, 'Product Item')}
           </Text>
         </TouchableOpacity>
 
@@ -1475,6 +1581,13 @@ export const HomeFeedTab: React.FC<HomeFeedTabProps> = ({
         visible={showStoryViewer}
         stories={viewerStories}
         initialIndex={viewerInitialIndex}
+        groupKey={
+          viewerGroupIndex >= 0
+            ? `group_${viewerGroupIndex}_${viewerQueue[viewerGroupIndex]?.sellerId || ''}`
+            : 'own'
+        }
+        onNextGroup={handleNextStoryGroup}
+        onPrevGroup={handlePrevStoryGroup}
         onClose={handleCloseStoryViewer}
         onOpenListing={onOpenListingDetail}
         onAddStory={handleOpenCreateStory}
@@ -1513,6 +1626,20 @@ export const HomeFeedTab: React.FC<HomeFeedTabProps> = ({
             setInternalUserStories((prev) => prev.filter((s) => s.id !== storyId));
           }
         }}
+      />
+      <SafetyActionsSheet
+        visible={Boolean(safetyListing)}
+        onClose={() => setSafetyListing(null)}
+        targetType="listing"
+        targetId={String(safetyListing?.id || '')}
+        targetSellerId={
+          safetyListing?.sellers?.id || safetyListing?.seller_id
+            ? String(safetyListing?.sellers?.id || safetyListing?.seller_id)
+            : null
+        }
+        targetSellerName={safetyListing?.sellers?.full_name || null}
+        currentSellerId={currentSeller?.id ? String(currentSeller.id) : null}
+        onBlockedSeller={() => setSafetyListing(null)}
       />
     </View>
   );
@@ -1565,6 +1692,17 @@ const createStyles = (colors: ThemeColors) =>
   socialTopSearchBtn: {
     width: 38,
     height: 38,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  socialHeaderRightGroup: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  socialMoreBtn: {
+    width: 32,
+    height: 32,
     alignItems: 'center',
     justifyContent: 'center',
   },
@@ -1821,10 +1959,8 @@ const createStyles = (colors: ThemeColors) =>
     paddingBottom: 4,
   },
   socialProductName: {
-    fontSize: 15,
-    fontWeight: '700',
+    ...POST_TYPOGRAPHY.feedTitle,
     color: colors.textPrimary,
-    lineHeight: 21,
   },
   socialImageContainer: {
     width: SCREEN_WIDTH,

@@ -35,6 +35,8 @@ export interface SellerProfile {
   rating?: number;
   total_reviews?: number;
   coins_balance?: number;
+  last_seen_at?: string | null;
+  show_online_status?: boolean;
   created_at?: string;
   updated_at?: string;
   [key: string]: any;

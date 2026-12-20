@@ -49,14 +49,16 @@ import { ListingDetailSkeleton } from "../skeletons/ListingDetailSkeleton";
 import { MusicTrack } from "../../lib/media/musicService";
 import { useAudioPlayer } from "../../hooks/useAudioPlayer";
 import { EditListingModal, EditListingPayload } from "./EditListingModal";
-import { BoostListingModal, BoostPlan } from "./BoostListingModal";
 import { CreateStoryModal } from "../feed/CreateStoryModal";
 import { StoryItem } from "../feed/StoryViewerModal";
 import { PublicProfileModal } from "../profile/PublicProfileModal";
 import { useTheme, ThemeColors } from "../../lib/core/themeContext";
-import { sanitizeDisplayName } from "../../lib/core/textNormalize";
+import { sanitizeDisplayName, sanitizeListingTitle, sanitizeListingText } from "../../lib/core/textNormalize";
+import { POST_TYPOGRAPHY } from "../../lib/core/typography";
 import { useVoiceCall, VoiceCallModalPortal } from "../../lib/calls/voiceCallContext";
 import { CallOptionsSheet } from "../calls/CallOptionsSheet";
+import { OnlineDot } from "../common/OnlineDot";
+import { useUserPresence } from "../../lib/presence/presenceContext";
 import {
   MEDIA_MAX_VIDEO_RATIO,
   clampMediaRatio,
@@ -155,7 +157,6 @@ interface ListingDetailModalProps {
   onClose: () => void;
   currentSeller: SellerProfile | null;
   isListingBoostActive?: (listing: any) => boolean;
-  onBoostPress?: (listing: any) => void;
   onEditPress?: (listing: any) => void;
   savedListingIds?: string[];
   onToggleSave?: (listingId: string) => void;
@@ -163,16 +164,10 @@ interface ListingDetailModalProps {
   onToggleFollow?: (sellerId: string, sellerName?: string) => void;
   inline?: boolean;
   // In-flow overlay support (keeps ListingDetailModal open underneath with zero flicker)
-  coinsBalance?: number;
-  walletCurrency?: 'TZS' | 'KES' | 'UGX' | 'RWF' | 'BIF' | 'NGN' | 'USD';
   isSavingEdit?: boolean;
-  isBoosting?: boolean;
   onSaveEdit?: (listing: any, payload: EditListingPayload) => Promise<boolean> | void;
   onDeleteListing?: (listing: any) => Promise<void> | void;
   onChangeStatus?: (listing: any, status: 'active' | 'sold') => Promise<boolean> | void;
-  onConfirmBoost?: (listing: any, plan: BoostPlan) => Promise<boolean> | void;
-  onOpenRecharge?: () => void;
-  onRefreshWallet?: () => Promise<void> | void;
   onSellerPress?: (seller: any) => void;
   onPublishStory?: (story: StoryItem) => void;
   myListings?: any[];
@@ -185,23 +180,16 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
   onClose,
   currentSeller,
   isListingBoostActive = (l) => Boolean(l?.is_boosted),
-  onBoostPress,
   onEditPress,
   savedListingIds = [],
   onToggleSave,
   followedSellerIds = [],
   onToggleFollow,
   inline = false,
-  coinsBalance = 0,
-  walletCurrency = 'TZS',
   isSavingEdit = false,
-  isBoosting = false,
   onSaveEdit,
   onDeleteListing,
   onChangeStatus,
-  onConfirmBoost,
-  onOpenRecharge,
-  onRefreshWallet,
   onSellerPress,
   onPublishStory,
   myListings = [],
@@ -213,7 +201,6 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
 
   // In-flow stacked overlays: never cut off & reopen — always layer smoothly on top
   const [showInlineEdit, setShowInlineEdit] = useState(false);
-  const [showInlineBoost, setShowInlineBoost] = useState(false);
   const [showMoreSheet, setShowMoreSheet] = useState(false);
   const [showDeletePostConfirm, setShowDeletePostConfirm] = useState(false);
   const [isUpdatingStatus, setIsUpdatingStatus] = useState(false);
@@ -292,8 +279,9 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
   );
 
   useEffect(() => {
-    if (!visible || !activeDetailListing) return;
-    if (activeDetailListing.media_type === 'video' && activeDetailListing.video_url) return;
+    if (!visible || !activeDetailListing) {
+      return;
+    }
     const track =
       activeDetailListing.music_track ||
       activeDetailListing.attributes?.music_track ||
@@ -316,8 +304,10 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
         title: track.title,
         artist: track.artist,
       });
+    } else if (activeDetailListing.media_type === 'video' && activeDetailListing.video_url) {
+      setActivePost(null);
     }
-  }, [visible, activeDetailListing?.id]);
+  }, [visible, activeDetailListing?.id, setActivePost]);
 
   const handleToggleDetailSpeaker = () => {
     triggerHaptic();
@@ -338,6 +328,15 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
   const [isSubmittingRating, setIsSubmittingRating] = useState(false);
 
   const { activeCall, startInAppCall } = useVoiceCall();
+  const sellerPresence = useUserPresence(
+    visible && activeDetailListing
+      ? String(activeDetailListing.seller_id || activeDetailListing.sellers?.id || '')
+      : null,
+    {
+      lastSeenAt: activeDetailListing?.sellers?.last_seen_at,
+      showOnlineStatus: activeDetailListing?.sellers?.show_online_status,
+    }
+  );
   const [showCallSheet, setShowCallSheet] = useState(false);
 
   // Order full-page checkout & button reaction state
@@ -746,10 +745,11 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
             : "Pickup"
           : orderLocation.trim() || "Dar es Salaam";
 
+      const cleanListingTitle = sanitizeListingTitle(listing.title, "Product Item");
       const orderPayload: any = {
         buyer_id: currentSeller?.id ? String(currentSeller.id) : null,
         buyer_phone: orderBuyerPhone.trim(),
-        item_requested: listing.title || "Product Item",
+        item_requested: cleanListingTitle,
         category: listing.category || "general",
         budget_tzs: totalPriceNum,
         location: resolvedLocation,
@@ -840,12 +840,12 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
           type: 'order',
           channelId: 'orders',
           title: 'New Direct Order!',
-          body: `${buyerLabel} ordered ${orderQuantity > 1 ? `${orderQuantity}× ` : ''}"${listing.title || 'your product'}"${priceLabel ? ` (${priceLabel})` : ''}.`,
+          body: `${buyerLabel} ordered ${orderQuantity > 1 ? `${orderQuantity}× ` : ''}"${sanitizeListingTitle(listing.title, 'your product')}"${priceLabel ? ` (${priceLabel})` : ''}.`,
           data: {
             route: 'notifications',
             orderId: createdOrderId,
             listingId: String(listing.id),
-            listingTitle: listing.title || 'Product Item',
+            listingTitle: sanitizeListingTitle(listing.title, 'Product Item'),
             listingImage: coverImg,
             actorAvatar: currentSeller?.avatar_url || null,
             buyerName: orderBuyerName.trim() || null,
@@ -872,7 +872,9 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
     }
     triggerHaptic();
     const cleanPhone = phone.replace(/[^0-9]/g, "");
-    const message = `Habari ${seller.full_name || ""}, nimeona tangazo lako la "${activeDetailListing.title}" (${formatTzs(activeDetailListing.price_tzs || activeDetailListing.price)}) kwenye Nia.`;
+    const sellerLabel = sanitizeDisplayName(seller.full_name, "");
+    const titleLabel = sanitizeListingTitle(activeDetailListing.title, "Product Item");
+    const message = `Habari ${sellerLabel}, nimeona tangazo lako la "${titleLabel}" (${formatTzs(activeDetailListing.price_tzs || activeDetailListing.price)}) kwenye Nia.`;
     const whatsappUrl = `whatsapp://send?phone=${cleanPhone}&text=${encodeURIComponent(message)}`;
     Linking.openURL(whatsappUrl).catch(() => {
       Linking.openURL(`tel:${cleanPhone}`);
@@ -882,9 +884,10 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
   const handleShareDetail = async () => {
     if (!activeDetailListing) return;
     triggerHaptic();
+    const titleLabel = sanitizeListingTitle(activeDetailListing.title, "Product Item");
     try {
       await Share.share({
-        message: `Check out ${activeDetailListing.title} for ${formatTzs(activeDetailListing.price_tzs || activeDetailListing.price)} on Nia!\nhttps://nia.co.tz/p/${activeDetailListing.id}`,
+        message: `Check out ${titleLabel} for ${formatTzs(activeDetailListing.price_tzs || activeDetailListing.price)} on Nia!\nhttps://nia.co.tz/p/${activeDetailListing.id}`,
       });
     } catch (e) {}
   };
@@ -1260,6 +1263,31 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
           const isSaved = savedListingIds.includes(activeDetailListing.id);
           const effectiveStatus: 'active' | 'sold' =
             localStatusOverride || (activeDetailListing.status === 'sold' ? 'sold' : 'active');
+          const handleQuickAvailabilityChange = async (nextStatus: 'active' | 'sold') => {
+            if (isUpdatingStatus || effectiveStatus === nextStatus) return;
+            triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+            setIsUpdatingStatus(true);
+            setLocalStatusOverride(nextStatus);
+            try {
+              if (onChangeStatus) {
+                const ok = await onChangeStatus(activeDetailListing, nextStatus);
+                if (ok === false) {
+                  setLocalStatusOverride(null);
+                }
+              } else {
+                const { error } = await supabase
+                  .from('listings')
+                  .update({ status: nextStatus, updated_at: new Date().toISOString() })
+                  .eq('id', activeDetailListing.id);
+                if (error) throw error;
+              }
+            } catch (err: any) {
+              setLocalStatusOverride(null);
+              Alert.alert('Update Failed', err?.message || 'Could not update listing availability.');
+            } finally {
+              setIsUpdatingStatus(false);
+            }
+          };
           const isVideoListing = Boolean(
             activeDetailListing?.media_type === 'video' && activeDetailListing?.video_url
           );
@@ -1275,7 +1303,6 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
             isDetailVideoPaused ||
             isDetailVideoScrolledOut ||
             showInlineEdit ||
-            showInlineBoost ||
             showInlineAddToStory ||
             Boolean(inlineSellerProfile) ||
             Boolean(stackedDetailListing);
@@ -1283,7 +1310,6 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
             !visible ||
             isDetailVideoPaused ||
             showInlineEdit ||
-            showInlineBoost ||
             showInlineAddToStory ||
             Boolean(inlineSellerProfile) ||
             Boolean(stackedDetailListing);
@@ -1344,7 +1370,7 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                           contentFit="cover"
                           surfaceType="textureView"
                           paused={shouldPauseDetailVideo}
-                          muted={isMuted}
+                          muted={isMuted || Boolean(musicTrack?.previewUrl)}
                           loop={true}
                           onMediaDimensions={handleDetailMediaDimensions}
                         />
@@ -1465,7 +1491,7 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                   {/* Row 1: Product Name */}
                   <View style={styles.detailTitleRow}>
                     <Text style={styles.detailProductTitle}>
-                      {activeDetailListing.title || 'Product Item'}
+                      {sanitizeListingTitle(activeDetailListing.title, 'Product Item')}
                     </Text>
                   </View>
 
@@ -1491,29 +1517,38 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                   </View>
 
                   {/* Row 3: Product Description (Three lines max with Show More) */}
-                  <View style={styles.detailDescriptionRow}>
-                    <Text
-                      style={styles.detailDescriptionText}
-                      numberOfLines={isDescriptionExpanded ? undefined : 3}
-                    >
-                      {activeDetailListing.description ||
-                        `${activeDetailListing.title}. Available now on Nia Rails marketplace. Contact seller directly for quick pickup and inspection.`}
-                    </Text>
-                    {((activeDetailListing.description || activeDetailListing.title || '').length > 95) && (
-                      <TouchableOpacity
-                        onPress={() => {
-                          triggerHaptic();
-                          setIsDescriptionExpanded((prev) => !prev);
-                        }}
-                        activeOpacity={0.7}
-                        style={styles.detailShowMoreBtn}
-                      >
-                        <Text style={styles.detailShowMoreText}>
-                          {isDescriptionExpanded ? 'Show less' : 'Show more'}
+                  {(() => {
+                    const cleanTitle = sanitizeListingTitle(activeDetailListing.title, 'Product Item');
+                    const cleanDesc = sanitizeListingText(activeDetailListing.description);
+                    const displayedDesc =
+                      cleanDesc ||
+                      `${cleanTitle}. Available now on Nia Rails marketplace. Contact seller directly for quick pickup and inspection.`;
+                    const showMoreAvailable = (cleanDesc || cleanTitle).length > 95;
+                    return (
+                      <View style={styles.detailDescriptionRow}>
+                        <Text
+                          style={styles.detailDescriptionText}
+                          numberOfLines={isDescriptionExpanded ? undefined : 3}
+                        >
+                          {displayedDesc}
                         </Text>
-                      </TouchableOpacity>
-                    )}
-                  </View>
+                        {showMoreAvailable && (
+                          <TouchableOpacity
+                            onPress={() => {
+                              triggerHaptic();
+                              setIsDescriptionExpanded((prev) => !prev);
+                            }}
+                            activeOpacity={0.7}
+                            style={styles.detailShowMoreBtn}
+                          >
+                            <Text style={styles.detailShowMoreText}>
+                              {isDescriptionExpanded ? 'Show less' : 'Show more'}
+                            </Text>
+                          </TouchableOpacity>
+                        )}
+                      </View>
+                    );
+                  })()}
 
                   {/* Row 4: Details Section (Category Taxonomy Grid in 2-Column Flow) */}
                   {taxonomyFields.length > 0 && (
@@ -1582,11 +1617,16 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                       }}
                       activeOpacity={0.72}
                     >
-                      {seller.avatar_url ? (
-                        <Image source={{ uri: seller.avatar_url }} style={styles.detailSellerCardAvatar} />
-                      ) : (
-                        <DefaultUserAvatar size={46} />
-                      )}
+                      <View style={styles.detailSellerCardAvatarWrap}>
+                        {seller.avatar_url ? (
+                          <Image source={{ uri: seller.avatar_url }} style={styles.detailSellerCardAvatar} />
+                        ) : (
+                          <DefaultUserAvatar size={46} />
+                        )}
+                        {!isMyPost && sellerPresence.isOnline && (
+                          <OnlineDot size={12} borderColor={colors.surface} />
+                        )}
+                      </View>
                       <View style={styles.detailSellerCardInfo}>
                         <View style={{ flexDirection: 'row', alignItems: 'center' }}>
                           <Text style={styles.detailSellerCardName} numberOfLines={1}>
@@ -1861,7 +1901,7 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                                     style={{ fontSize: 12.5, fontWeight: '700', color: colors.textPrimary }}
                                     numberOfLines={1}
                                   >
-                                    {rel.title || 'Item'}
+                                    {sanitizeListingTitle(rel.title, 'Item')}
                                   </Text>
                                   <Text
                                     style={{ fontSize: 12, fontWeight: '800', color: colors.textSecondary, marginTop: 2 }}
@@ -1884,48 +1924,9 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
               <View style={[styles.detailBottomBar, { paddingBottom: Math.max(insets.bottom, 16) }]}>
                 {isMyPost ? (
                   <View style={styles.detailBottomActionsRow}>
-                    {/* Left: Primary Boost Button (Inverted with strip when already Boosted) */}
+                    {/* Left: Black Primary Edit Button */}
                     <TouchableOpacity
-                      style={[
-                        styles.detailPrimaryActionBtn,
-                        isListingBoostActive(activeDetailListing) && {
-                          backgroundColor: colors.secondaryBg,
-                          borderWidth: 2,
-                          borderColor: colors.outlineStroke,
-                          shadowOpacity: 0,
-                          elevation: 0,
-                        },
-                      ]}
-                      onPress={() => {
-                        const targetListing = activeDetailListing;
-                        if (onConfirmBoost) {
-                          setShowInlineBoost(true);
-                        } else {
-                          onClose();
-                          onBoostPress?.(targetListing);
-                        }
-                      }}
-                      activeOpacity={0.85}
-                    >
-                      <Ionicons
-                        name="flash"
-                        size={16}
-                        color={isListingBoostActive(activeDetailListing) ? colors.secondaryText : colors.primaryText}
-                        style={{ marginRight: 6 }}
-                      />
-                      <Text
-                        style={[
-                          styles.detailPrimaryActionText,
-                          isListingBoostActive(activeDetailListing) && { color: colors.secondaryText },
-                        ]}
-                      >
-                        {isListingBoostActive(activeDetailListing) ? 'Boosted' : 'Boost'}
-                      </Text>
-                    </TouchableOpacity>
-
-                    {/* Middle/Right (Next to 3 dots): Edit Ad Button */}
-                    <TouchableOpacity
-                      style={styles.detailSecondaryActionBtn}
+                      style={[styles.detailPrimaryActionBtn, { flex: 1 }]}
                       onPress={() => {
                         const targetListing = activeDetailListing;
                         if (onSaveEdit) {
@@ -1937,22 +1938,44 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                       }}
                       activeOpacity={0.85}
                     >
-                      <Ionicons name="create-outline" size={17} color={colors.secondaryText} style={{ marginRight: 6 }} />
-                      <Text style={styles.detailSecondaryActionText}>Edit Ad</Text>
+                      <Ionicons name="create-outline" size={17} color={colors.primaryText} style={{ marginRight: 6 }} />
+                      <Text style={styles.detailPrimaryActionText}>Edit</Text>
                     </TouchableOpacity>
 
-                    {/* Third Circular Button: Three Vertical Dots (Share / Add to Story) */}
+                    {/* Right: White Outlined Mark as Sold / Mark Available Button */}
                     <TouchableOpacity
-                      style={styles.detailMoreCircleBtn}
-                      onPress={() => {
-                        triggerHaptic();
-                        setCopiedLink(false);
-                        setShowMoreSheet(true);
-                      }}
-                      activeOpacity={0.8}
-                      accessibilityLabel="More options"
+                      style={[
+                        styles.detailSecondaryActionBtn,
+                        { flex: 1 },
+                        isUpdatingStatus && { opacity: 0.6 },
+                      ]}
+                      onPress={() =>
+                        void handleQuickAvailabilityChange(
+                          effectiveStatus === 'sold' ? 'active' : 'sold'
+                        )
+                      }
+                      disabled={isUpdatingStatus}
+                      activeOpacity={0.85}
                     >
-                      <Ionicons name="ellipsis-vertical" size={19} color={colors.secondaryText} />
+                      {isUpdatingStatus ? (
+                        <ActivityIndicator size="small" color={colors.secondaryText} />
+                      ) : (
+                        <>
+                          <Ionicons
+                            name={
+                              effectiveStatus === 'sold'
+                                ? 'refresh-outline'
+                                : 'checkmark-done'
+                            }
+                            size={18}
+                            color={colors.secondaryText}
+                            style={{ marginRight: 6 }}
+                          />
+                          <Text style={styles.detailSecondaryActionText}>
+                            {effectiveStatus === 'sold' ? 'Mark Available' : 'Mark as Sold'}
+                          </Text>
+                        </>
+                      )}
                     </TouchableOpacity>
                   </View>
                 ) : effectiveStatus === 'sold' ? (
@@ -2091,14 +2114,14 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                           />
                           <View style={styles.reportListingInfo}>
                             <Text style={styles.reportListingTitle} numberOfLines={1}>
-                              {activeDetailListing.title || 'Product Item'}
+                              {sanitizeListingTitle(activeDetailListing.title, 'Product Item')}
                             </Text>
                             <Text style={styles.reportListingPrice}>
                               {formatTzs(activeDetailListing.price_tzs || activeDetailListing.price)}
                             </Text>
                             <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 1 }}>
                               <Text style={styles.reportListingSeller} numberOfLines={1}>
-                                Seller: {seller.full_name || 'Nia Seller'}
+                                Seller: {sanitizeDisplayName(seller.full_name, 'Nia Seller')}
                               </Text>
                               {Boolean(seller.is_verified) && (
                                 <Image
@@ -2268,14 +2291,14 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                           />
                           <View style={styles.reportListingInfo}>
                             <Text style={styles.reportListingTitle} numberOfLines={1}>
-                              {activeDetailListing.title || 'Product Item'}
+                              {sanitizeListingTitle(activeDetailListing.title, 'Product Item')}
                             </Text>
                             <Text style={styles.reportListingPrice}>
                               {formatTzs(activeDetailListing.price_tzs || activeDetailListing.price)}
                             </Text>
                             <View style={{ flexDirection: 'row', alignItems: 'center', marginTop: 1 }}>
                               <Text style={styles.reportListingSeller} numberOfLines={1}>
-                                Seller: {seller.full_name || 'Nia Seller'}
+                                Seller: {sanitizeDisplayName(seller.full_name, 'Nia Seller')}
                               </Text>
                               {Boolean(seller.is_verified) && (
                                 <Image
@@ -2484,7 +2507,7 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                               style={styles.checkoutProductTitle}
                               numberOfLines={2}
                             >
-                              {activeDetailListing.title || "Product Item"}
+                              {sanitizeListingTitle(activeDetailListing.title, "Product Item")}
                             </Text>
                             <View style={styles.checkoutSellerRow}>
                               <Text
@@ -2890,7 +2913,7 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                 </View>
               )}
 
-              {/* IN-FLOW OVERLAYS: Edit Ad & Boost Ad open directly on top of Listing Details */}
+              {/* IN-FLOW OVERLAY: Edit Ad opens directly on top of Listing Details */}
               {showInlineEdit && onSaveEdit && (
                 <EditListingModal
                   inline={true}
@@ -2911,22 +2934,6 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                 />
               )}
 
-              {showInlineBoost && onConfirmBoost && (
-                <BoostListingModal
-                  inline={true}
-                  visible={showInlineBoost}
-                  listing={activeDetailListing}
-                  sellerId={currentSeller?.id}
-                  coinsBalance={coinsBalance}
-                  walletCurrency={walletCurrency}
-                  isBoosting={isBoosting}
-                  onClose={() => setShowInlineBoost(false)}
-                  onConfirmBoost={(plan) => onConfirmBoost(activeDetailListing, plan)}
-                  onRefreshWallet={onRefreshWallet}
-                  formatTzs={formatTzs}
-                />
-              )}
-
               {/* MORE ACTIONS POPUP SHEET (Add to Story, Copy Link, Download + Owner Availability & Delete) */}
               {(() => {
                 const listingThumb =
@@ -2936,32 +2943,6 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                     : activeDetailListing.image_url ||
                       'https://eoifowuzoskxbsjejqek.supabase.co/storage/v1/object/public/NIA-ASSETS/listing_images/listing-photos/1794419974080-55gg3.webp');
                 const listingUrl = `https://nia.co.tz/p/${activeDetailListing.id}`;
-
-                const handleQuickAvailabilityChange = async (nextStatus: 'active' | 'sold') => {
-                  if (isUpdatingStatus || effectiveStatus === nextStatus) return;
-                  triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
-                  setIsUpdatingStatus(true);
-                  setLocalStatusOverride(nextStatus);
-                  try {
-                    if (onChangeStatus) {
-                      const ok = await onChangeStatus(activeDetailListing, nextStatus);
-                      if (ok === false) {
-                        setLocalStatusOverride(null);
-                      }
-                    } else {
-                      const { error } = await supabase
-                        .from('listings')
-                        .update({ status: nextStatus, updated_at: new Date().toISOString() })
-                        .eq('id', activeDetailListing.id);
-                      if (error) throw error;
-                    }
-                  } catch (err: any) {
-                    setLocalStatusOverride(null);
-                    Alert.alert('Update Failed', err?.message || 'Could not update listing availability.');
-                  } finally {
-                    setIsUpdatingStatus(false);
-                  }
-                };
 
                 const handleConfirmDeletePost = async () => {
                   if (isDeletingPost) return;
@@ -3050,7 +3031,7 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                                   />
                                   <View style={{ flex: 1, marginLeft: 12 }}>
                                     <Text style={styles.moreSheetProductTitle} numberOfLines={1}>
-                                      {activeDetailListing.title || 'Listing'}
+                                      {sanitizeListingTitle(activeDetailListing.title, 'Listing')}
                                     </Text>
                                     <Text style={styles.moreSheetProductPrice}>
                                       {formatTzs(activeDetailListing.price_tzs || activeDetailListing.price)}
@@ -3330,14 +3311,10 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                         onToggleSave={onToggleSave}
                         followedSellerIds={followedSellerIds}
                         onToggleFollow={onToggleFollow}
-                        coinsBalance={coinsBalance}
                         isSavingEdit={isSavingEdit}
-                        isBoosting={isBoosting}
                         onSaveEdit={onSaveEdit}
                         onDeleteListing={onDeleteListing}
                         onChangeStatus={onChangeStatus}
-                        onConfirmBoost={onConfirmBoost}
-                        onOpenRecharge={onOpenRecharge}
                         onPublishStory={onPublishStory}
                         myListings={myListings}
                         allListings={allListings}
@@ -3361,7 +3338,7 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                             contentFit="contain"
                             surfaceType="textureView"
                             paused={shouldPauseFullscreenVideo}
-                            muted={isMuted}
+                            muted={isMuted || Boolean(musicTrack?.previewUrl)}
                             loop={true}
                           />
                           {isDetailVideoPaused && (
@@ -3664,10 +3641,8 @@ const createStyles = (colors: ThemeColors) =>
     marginBottom: 6,
   },
   detailProductTitle: {
-    fontSize: 22,
-    fontWeight: '800',
+    ...POST_TYPOGRAPHY.detailTitle,
     color: colors.textPrimary,
-    lineHeight: 28,
   },
   detailPriceRow: {
     marginBottom: 4,
@@ -3682,9 +3657,8 @@ const createStyles = (colors: ThemeColors) =>
     marginBottom: 6,
   },
   detailDescriptionText: {
-    fontSize: 14,
+    ...POST_TYPOGRAPHY.detailDescription,
     color: colors.textSecondary,
-    lineHeight: 21,
   },
   detailShowMoreBtn: {
     marginTop: 4,
@@ -3748,6 +3722,11 @@ const createStyles = (colors: ThemeColors) =>
     marginTop: 20,
     borderWidth: 1,
     borderColor: colors.border,
+  },
+  detailSellerCardAvatarWrap: {
+    position: 'relative',
+    width: 46,
+    height: 46,
   },
   detailSellerCardAvatar: {
     width: 46,

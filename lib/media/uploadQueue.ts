@@ -1,3 +1,6 @@
+import { getFriendlyErrorMessage } from '../core/networkManager';
+import { reportError } from '../core/logger';
+
 export interface UploadJob {
   id: string;
   type: 'story' | 'listing';
@@ -105,10 +108,11 @@ export function enqueueUploadJob(params: EnqueueUploadJobParams): string {
       }, 2800);
       autoDismissTimers.set(id, timer);
     } catch (err: any) {
+      reportError(`uploadQueue.${params.type}`, err, { title: params.title });
       updateJob(id, {
         status: 'error',
         stage: 'Upload failed',
-        error: err?.message || 'Please check your connection and try again.',
+        error: getFriendlyErrorMessage(err, 'Please check your connection and try again.'),
         retry: () => {
           runJob();
         },

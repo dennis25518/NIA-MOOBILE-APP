@@ -14,9 +14,6 @@
       "icon": "./assets/icons/ios-icon.png",
       "backgroundColor": "#000000",
       "infoPlist": {
-        "NSAppTransportSecurity": {
-          "NSAllowsArbitraryLoads": true
-        },
         "UIStatusBarStyle": "UIStatusBarStyleLightContent",
         "UIViewControllerBasedStatusBarAppearance": false,
         "NSLocationWhenInUseUsageDescription": "NIA needs your location to find local sellers and provide accurate delivery options.",
@@ -34,15 +31,13 @@
       "icon": "./assets/icons/icon.png",
       "softwareKeyboardLayoutMode": "resize",
       "permissions": [
-        "READ_CONTACTS",
         "android.permission.POST_NOTIFICATIONS",
         "android.permission.RECORD_AUDIO",
         "android.permission.CAMERA",
         "android.permission.MODIFY_AUDIO_SETTINGS",
         "android.permission.FOREGROUND_SERVICE",
         "android.permission.FOREGROUND_SERVICE_MEDIA_PLAYBACK",
-        "android.permission.READ_CONTACTS",
-        "android.permission.WRITE_CONTACTS"
+        "android.permission.READ_CONTACTS"
       ],
       "adaptiveIcon": {
         "backgroundColor": "#FFFFFF",
@@ -94,7 +89,15 @@
         }
       ],
       "@livekit/react-native-expo-plugin",
-      "@config-plugins/react-native-webrtc"
+      "@config-plugins/react-native-webrtc",
+      [
+        "@sentry/react-native/expo",
+        {
+          "url": "https://sentry.io/",
+          "project": "nia-mobile",
+          "organization": "individual-rw"
+        }
+      ]
     ],
     "experiments": {
       "typedRoutes": true,

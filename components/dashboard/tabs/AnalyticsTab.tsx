@@ -19,6 +19,7 @@ import { DurationOption, DURATION_OPTIONS } from '../../../types/marketplace';
 import { ComputedSellerAnalytics } from '../../../lib/commerce/analyticsService';
 import { AnalyticsSkeleton } from '../../skeletons/AnalyticsSkeleton';
 import { useTheme, ThemeColors } from '../../../lib/core/themeContext';
+import { sanitizeListingTitle } from '../../../lib/core/textNormalize';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 
@@ -602,7 +603,7 @@ export const AnalyticsTab: React.FC<AnalyticsTabProps> = ({
                   <Image source={{ uri: photoUrl }} style={styles.topPostThumbnail} />
                   <View style={styles.topPostDetails}>
                     <Text style={styles.topPostItemTitle} numberOfLines={1}>
-                      {item.title}
+                      {sanitizeListingTitle(item.title, 'Product Item')}
                     </Text>
                     {/* Icons below product name */}
                     <View style={styles.topPostStatsRow}>

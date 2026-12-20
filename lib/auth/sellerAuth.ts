@@ -262,3 +262,51 @@ export async function saveSellerProfile({
     return { success: false, error: err?.message || 'Failed to save profile.' };
   }
 }
+
+/**
+ * Permanently deletes the currently signed-in account and all associated profile/listing data.
+ */
+export async function deleteCurrentSellerAccount(): Promise<{
+  success: boolean;
+  error?: string;
+}> {
+  try {
+    const { data, error } = await supabase.functions.invoke('delete-account', {
+      method: 'POST',
+    });
+
+    if (error) {
+      if (isNetworkOrDnsError(error)) {
+        return {
+          success: false,
+          error: 'No internet connection — please check your network and try again.',
+        };
+      }
+      const msg = await extractFunctionErrorMessage(
+        error,
+        'Could not delete account. Please try again.'
+      );
+      return { success: false, error: msg };
+    }
+
+    if (!data?.success) {
+      return {
+        success: false,
+        error: data?.error || 'Could not delete account. Please try again.',
+      };
+    }
+
+    return { success: true };
+  } catch (err: any) {
+    if (isNetworkOrDnsError(err)) {
+      return {
+        success: false,
+        error: 'No internet connection — please check your network and try again.',
+      };
+    }
+    return {
+      success: false,
+      error: err?.message || 'Could not delete account. Please try again.',
+    };
+  }
+}

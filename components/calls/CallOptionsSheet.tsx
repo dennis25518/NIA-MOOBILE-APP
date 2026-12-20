@@ -20,7 +20,9 @@ import * as Haptics from 'expo-haptics';
 import { useTheme, ThemeColors } from '../../lib/core/themeContext';
 import { sanitizeDisplayName } from '../../lib/core/textNormalize';
 import { useVoiceCall, VoiceCallModalPortal } from '../../lib/calls/voiceCallContext';
+import { useUserPresence } from '../../lib/presence/presenceContext';
 import { DefaultUserAvatar } from '../common/DefaultUserAvatar';
+import { OnlineDot } from '../common/OnlineDot';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 
@@ -97,6 +99,13 @@ export const CallOptionsSheet: React.FC<CallOptionsSheetProps> = ({
   const { colors } = useTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
   const { activeCall } = useVoiceCall();
+  const targetPresence = useUserPresence(
+    visible && seller?.id ? String(seller.id) : null,
+    {
+      lastSeenAt: seller?.last_seen_at,
+      showOnlineStatus: seller?.show_online_status,
+    }
+  );
   const activeCallRef = useRef(activeCall);
   activeCallRef.current = activeCall;
 
@@ -283,15 +292,20 @@ export const CallOptionsSheet: React.FC<CallOptionsSheetProps> = ({
           >
             {/* Upper Centered Seller Hero & Item Card */}
             <View style={styles.heroSection}>
-              {sellerAvatar ? (
-                <Image
-                  source={{ uri: sellerAvatar }}
-                  style={styles.avatar}
-                  contentFit="cover"
-                />
-              ) : (
-                <DefaultUserAvatar size={96} />
-              )}
+              <View style={styles.avatarWrap}>
+                {sellerAvatar ? (
+                  <Image
+                    source={{ uri: sellerAvatar }}
+                    style={styles.avatar}
+                    contentFit="cover"
+                  />
+                ) : (
+                  <DefaultUserAvatar size={96} />
+                )}
+                {targetPresence.isOnline && (
+                  <OnlineDot size={17} borderColor={colors.bg} borderWidth={2.5} />
+                )}
+              </View>
 
               <View style={styles.nameRow}>
                 <Text style={styles.sellerName} numberOfLines={1}>
@@ -306,6 +320,20 @@ export const CallOptionsSheet: React.FC<CallOptionsSheetProps> = ({
                   />
                 )}
               </View>
+
+              {Boolean(targetPresence.label) && (
+                <View style={styles.presenceRow}>
+                  {targetPresence.isOnline && <View style={styles.presenceDot} />}
+                  <Text
+                    style={[
+                      styles.presenceText,
+                      targetPresence.isOnline && { color: colors.success, fontWeight: '700' },
+                    ]}
+                  >
+                    {targetPresence.label}
+                  </Text>
+                </View>
+              )}
 
               {Boolean(sellerLocation) && (
                 <View style={styles.locationRow}>
@@ -491,6 +519,11 @@ const createStyles = (colors: ThemeColors) =>
       width: '100%',
       alignItems: 'center',
     },
+    avatarWrap: {
+      position: 'relative',
+      width: 96,
+      height: 96,
+    },
     avatar: {
       width: 96,
       height: 96,
@@ -498,6 +531,24 @@ const createStyles = (colors: ThemeColors) =>
       backgroundColor: colors.surface,
       borderWidth: 1,
       borderColor: colors.border,
+    },
+    presenceRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 5,
+      marginTop: 5,
+    },
+    presenceDot: {
+      width: 7,
+      height: 7,
+      borderRadius: 3.5,
+      backgroundColor: '#22C55E',
+    },
+    presenceText: {
+      fontSize: 13,
+      fontWeight: '600',
+      color: colors.textSecondary,
     },
     nameRow: {
       flexDirection: 'row',

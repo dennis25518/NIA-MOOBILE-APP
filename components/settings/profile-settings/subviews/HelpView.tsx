@@ -48,33 +48,18 @@ export const HelpView: React.FC = () => {
       <View style={styles.card}>
         <View style={styles.row}>
           <View style={styles.iconCircle}>
-            <Ionicons name="flash-outline" size={17} color={colors.textPrimary} />
+            <Ionicons name="checkmark-circle-outline" size={17} color={colors.textPrimary} />
           </View>
           <View style={{ flex: 1 }}>
-            <Text style={styles.itemTitle}>How do Coins and Boosts work?</Text>
+            <Text style={styles.itemTitle}>How do I get the Verified Merchant badge?</Text>
             <Text style={styles.itemDesc}>
-              Nia Coins are used to activate Listing Boosts. A boosted item receives priority placement at the top of category feeds and search results for 24 hours or 3 days, increasing buyer calls and leads up to 4x.
+              The black verified badge is granted to verified sellers with a confirmed business phone, physical commercial hub in Tanzania, and positive listing history.
             </Text>
           </View>
         </View>
       </View>
 
       {/* Q4 */}
-      <View style={styles.card}>
-        <View style={styles.row}>
-          <View style={styles.iconCircle}>
-            <Ionicons name="checkmark-circle-outline" size={17} color={colors.textPrimary} />
-          </View>
-          <View style={{ flex: 1 }}>
-            <Text style={styles.itemTitle}>How do I get the Verified Merchant badge?</Text>
-            <Text style={styles.itemDesc}>
-              The black verified badge is granted to verified sellers with a confirmed business phone, physical commercial hub in Tanzania, and positive listing history. Check your current status under Tools → Verification.
-            </Text>
-          </View>
-        </View>
-      </View>
-
-      {/* Q5 */}
       <View style={[styles.card, { marginBottom: 16 }]}>
         <View style={styles.row}>
           <View style={styles.iconCircle}>

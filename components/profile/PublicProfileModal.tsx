@@ -30,9 +30,12 @@ import { CenteredConfirmDialog } from '../common/CenteredConfirmDialog';
 import { UserConnectionsPage } from './UserConnectionsPage';
 import { SuggestedSellersCarousel, SuggestedSellerItem } from '../feed/SuggestedSellersCarousel';
 import { CallOptionsSheet } from '../calls/CallOptionsSheet';
+import { OnlineDot } from '../common/OnlineDot';
 import { useVoiceCall } from '../../lib/calls/voiceCallContext';
+import { useUserPresence } from '../../lib/presence/presenceContext';
 import { useTheme, ThemeColors } from '../../lib/core/themeContext';
-import { sanitizeDisplayName, sanitizePlainText } from '../../lib/core/textNormalize';
+import { sanitizeDisplayName, sanitizeListingTitle, sanitizePlainText } from '../../lib/core/textNormalize';
+import { POST_TYPOGRAPHY } from '../../lib/core/typography';
 import { supabase } from '../../lib/core/supabase';
 import {
   BlockedRelationState,
@@ -315,6 +318,16 @@ export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
   );
 
   const { activeCall, startInAppCall } = useVoiceCall();
+  const isSelfSeller = Boolean(
+    currentSeller?.id && seller?.id && String(currentSeller.id) === String(seller.id)
+  );
+  const sellerPresence = useUserPresence(
+    visible && !isSelfSeller && seller?.id ? String(seller.id) : null,
+    {
+      lastSeenAt: seller?.last_seen_at,
+      showOnlineStatus: seller?.show_online_status,
+    }
+  );
   const [showCallSheet, setShowCallSheet] = useState(false);
 
   const [liveSnapshot, setLiveSnapshot] = useState<{
@@ -806,11 +819,16 @@ export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
           {/* CENTERED PROFILE SECTION */}
           <View style={styles.profileCenterSection}>
             {/* 1. Centered Profile Image */}
-            <View style={styles.profileAvatarWrap}>
-              {seller.avatar_url ? (
-                <Image source={{ uri: seller.avatar_url }} style={styles.profileAvatarImg} />
-              ) : (
-                <DefaultUserAvatar size={90} />
+            <View style={styles.profileAvatarOuter}>
+              <View style={styles.profileAvatarWrap}>
+                {seller.avatar_url ? (
+                  <Image source={{ uri: seller.avatar_url }} style={styles.profileAvatarImg} />
+                ) : (
+                  <DefaultUserAvatar size={90} />
+                )}
+              </View>
+              {!isMyOwnProfile && sellerPresence.isOnline && (
+                <OnlineDot size={17} borderColor={colors.bg} borderWidth={2.5} />
               )}
             </View>
 
@@ -828,6 +846,20 @@ export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
                 />
               )}
             </View>
+
+            {!isMyOwnProfile && Boolean(sellerPresence.label) && (
+              <View style={styles.presenceStatusRow}>
+                {sellerPresence.isOnline && <View style={styles.presenceInlineDot} />}
+                <Text
+                  style={[
+                    styles.presenceStatusText,
+                    sellerPresence.isOnline && { color: colors.success, fontWeight: '700' },
+                  ]}
+                >
+                  {sellerPresence.label}
+                </Text>
+              </View>
+            )}
 
             {/* 3. Category, Bio & Compact Location + Joined Date */}
             <View style={styles.profileMetaContainer}>
@@ -1099,7 +1131,7 @@ export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
 
                     <View style={styles.listingBody}>
                       <Text style={styles.listingTitle} numberOfLines={1}>
-                        {item.title || 'Product Item'}
+                        {sanitizeListingTitle(item.title, 'Product Item')}
                       </Text>
                       <Text style={styles.listingPrice}>
                         {formattedPriceNum} <Text style={styles.currencyText}>TZS</Text>
@@ -1369,6 +1401,12 @@ const createStyles = (colors: ThemeColors) =>
     paddingHorizontal: 16,
     marginBottom: 16,
   },
+  profileAvatarOuter: {
+    position: 'relative',
+    width: 90,
+    height: 90,
+    marginBottom: 12,
+  },
   profileAvatarWrap: {
     width: 90,
     height: 90,
@@ -1379,7 +1417,24 @@ const createStyles = (colors: ThemeColors) =>
     alignItems: 'center',
     justifyContent: 'center',
     overflow: 'hidden',
-    marginBottom: 12,
+  },
+  presenceStatusRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    gap: 5,
+    marginBottom: 6,
+  },
+  presenceInlineDot: {
+    width: 7,
+    height: 7,
+    borderRadius: 3.5,
+    backgroundColor: '#22C55E',
+  },
+  presenceStatusText: {
+    fontSize: 12.5,
+    fontWeight: '600',
+    color: colors.textSecondary,
   },
   profileAvatarImg: {
     width: '100%',
@@ -1638,8 +1693,7 @@ const createStyles = (colors: ThemeColors) =>
     padding: 10,
   },
   listingTitle: {
-    fontSize: 13,
-    fontWeight: '700',
+    ...POST_TYPOGRAPHY.gridTitle,
     color: colors.textPrimary,
     marginBottom: 4,
   },
