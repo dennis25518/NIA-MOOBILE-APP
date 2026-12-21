@@ -1139,8 +1139,6 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'space-between',
     paddingHorizontal: 16,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: colors.borderSubtle,
   },
   backBtn: {
     width: 40,
@@ -1160,8 +1158,6 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
   /* Dual Tabs */
   tabsRow: {
     flexDirection: 'row',
-    borderBottomWidth: 1,
-    borderBottomColor: colors.border,
     backgroundColor: colors.bg,
   },
   tabButton: {
@@ -1186,7 +1182,7 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
   },
   activeUnderline: {
     position: 'absolute',
-    bottom: -1,
+    bottom: 0,
     left: 24,
     right: 24,
     height: 2.5,
@@ -1314,8 +1310,6 @@ const createStyles = (colors: ThemeColors) => StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     paddingVertical: 11,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: colors.borderSubtle,
   },
   avatarWrap: {
     width: 50,

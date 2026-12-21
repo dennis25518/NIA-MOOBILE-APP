@@ -70,6 +70,7 @@ interface ProfileSettingsModalProps {
   selectedLanguage?: 'en' | 'sw';
   onSelectLanguage?: (lang: 'en' | 'sw') => void;
   onSignOut: () => void;
+  onAccountDeleted?: (deletedUserId: string, deletedAccountName?: string) => void;
   onSellerUpdated?: (updated: any) => void;
   onAlgorithmUpdated?: (prefs: any) => void;
   isContactsSynced?: boolean;
@@ -89,6 +90,7 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
   selectedLanguage,
   onSelectLanguage,
   onSignOut,
+  onAccountDeleted,
   onSellerUpdated,
   onAlgorithmUpdated,
   isContactsSynced = false,
@@ -533,12 +535,25 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
                 <View style={styles.cardRow}>
                   <View style={[styles.iconWrap, { backgroundColor: colors.iconBg }]}>
                     <Ionicons
-                      name={selectedTheme === 'dark' ? 'moon' : 'sunny'}
+                      name={
+                        selectedTheme === 'system'
+                          ? 'phone-portrait-outline'
+                          : selectedTheme === 'dark'
+                          ? 'moon'
+                          : 'sunny'
+                      }
                       size={21}
                       color={colors.textPrimary}
                     />
                   </View>
                   <Text style={[styles.cardTitle, { color: colors.textPrimary }]}>Theme</Text>
+                  <Text style={{ fontSize: 13, fontWeight: '600', color: colors.textMuted, marginRight: 6 }}>
+                    {selectedTheme === 'system'
+                      ? 'System'
+                      : selectedTheme === 'dark'
+                      ? 'Dark'
+                      : 'Light'}
+                  </Text>
                   <Ionicons name="chevron-forward" size={18} color={colors.textMuted} />
                 </View>
               </TouchableOpacity>
@@ -944,7 +959,11 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
           inline={true}
           visible={showDeleteAccountDialog}
           title="Delete your Nia account?"
-          message="This permanently deletes your profile, listings, stories, and account data. This action cannot be undone."
+          message={
+            savedAccountsCount > 1
+              ? "This permanently deletes your profile, listings, stories, and account data. You'll be switched to another signed-in account. This cannot be undone."
+              : 'This permanently deletes your profile, listings, stories, and account data. This action cannot be undone.'
+          }
           iconName="trash-outline"
           iconColor={colors.danger}
           cancelText="Cancel"
@@ -955,19 +974,25 @@ export const ProfileSettingsModal: React.FC<ProfileSettingsModalProps> = ({
           }}
           onConfirm={async () => {
             if (isDeletingAccount) return;
+            const deletingId = String(currentSeller?.id || '');
+            const deletingName = currentSeller?.full_name || 'Your account';
             setIsDeletingAccount(true);
             const res = await deleteCurrentSellerAccount();
             setIsDeletingAccount(false);
             if (!res.success) {
               Alert.alert(
-                'Delete Failed',
-                res.error || 'Could not delete account. Please try again.'
+                'Could not delete account',
+                res.error || 'Please try again in a moment.'
               );
               return;
             }
             setShowDeleteAccountDialog(false);
             onClose();
-            onSignOut();
+            if (onAccountDeleted) {
+              onAccountDeleted(deletingId, deletingName);
+            } else {
+              onSignOut();
+            }
           }}
         />
 

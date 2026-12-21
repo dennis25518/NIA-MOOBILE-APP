@@ -339,19 +339,19 @@ export const ContactSyncModal: React.FC<ContactSyncModalProps> = ({
                     })}
                   </ScrollView>
 
-                  {/* Footer Actions */}
-                  <View
-                    style={[
-                      styles.actionsCol,
-                      {
-                        marginTop: 14,
-                        paddingTop: 12,
-                        borderTopWidth: StyleSheet.hairlineWidth,
-                        borderTopColor: colors.border,
-                      },
-                    ]}
-                  >
-                    {unfollowedMatchIds.length > 0 && onFollowAll && (
+                  {/* Footer Action: Follow All only (top-right X closes modal) */}
+                  {unfollowedMatchIds.length > 0 && onFollowAll && (
+                    <View
+                      style={[
+                        styles.actionsCol,
+                        {
+                          marginTop: 14,
+                          paddingTop: 12,
+                          borderTopWidth: StyleSheet.hairlineWidth,
+                          borderTopColor: colors.border,
+                        },
+                      ]}
+                    >
                       <TouchableOpacity
                         style={[styles.primaryBtn, { backgroundColor: colors.primaryBg }]}
                         onPress={() => {
@@ -364,37 +364,8 @@ export const ContactSyncModal: React.FC<ContactSyncModalProps> = ({
                           Follow All ({unfollowedMatchIds.length})
                         </Text>
                       </TouchableOpacity>
-                    )}
-
-                    <TouchableOpacity
-                      style={[
-                        styles.secondaryBtn,
-                        {
-                          backgroundColor:
-                            unfollowedMatchIds.length === 0 ? colors.primaryBg : colors.surface,
-                        },
-                      ]}
-                      onPress={() => {
-                        triggerHaptic();
-                        onClose();
-                      }}
-                      activeOpacity={0.82}
-                    >
-                      <Text
-                        style={[
-                          styles.secondaryBtnText,
-                          {
-                            color:
-                              unfollowedMatchIds.length === 0
-                                ? colors.primaryText
-                                : colors.textSecondary,
-                          },
-                        ]}
-                      >
-                        Done
-                      </Text>
-                    </TouchableOpacity>
-                  </View>
+                    </View>
+                  )}
                 </View>
               )}
             </View>

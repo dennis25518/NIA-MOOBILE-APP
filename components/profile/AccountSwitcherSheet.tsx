@@ -22,6 +22,7 @@ import { sanitizeDisplayName } from '../../lib/core/textNormalize';
 import {
   AccountSwitchResult,
   MAX_SAVED_ACCOUNTS,
+  pruneDeletedSavedAccounts,
   SavedAccountEntry,
 } from '../../lib/auth/accountVault';
 import { DefaultUserAvatar } from '../common/DefaultUserAvatar';
@@ -59,6 +60,7 @@ export const AccountSwitcherSheet: React.FC<AccountSwitcherSheetProps> = ({
   const [switchingUserId, setSwitchingUserId] = useState<string | null>(null);
   const [unreadCountsByAccount, setUnreadCountsByAccount] = useState<Record<string, number>>({});
   const [expiredPrompt, setExpiredPrompt] = useState<{
+    mode: 'relogin' | 'deleted';
     userId: string;
     fullName: string;
     phone: string | null;
@@ -134,9 +136,10 @@ export const AccountSwitcherSheet: React.FC<AccountSwitcherSheetProps> = ({
     }
   }, [visible, backdropAnim, sheetAnim, isMounted]);
 
-  // Lightweight unread count fetch for inactive accounts on this device
+  // Lightweight unread count fetch + stale deleted account pruning
   useEffect(() => {
     if (!visible) return;
+    void pruneDeletedSavedAccounts();
     const inactiveIds = accounts
       .map((a) => a.userId)
       .filter((id) => id && id !== activeAccountId);
@@ -196,8 +199,19 @@ export const AccountSwitcherSheet: React.FC<AccountSwitcherSheetProps> = ({
       return;
     }
 
+    if (res.deleted) {
+      setExpiredPrompt({
+        mode: 'deleted',
+        userId: entry.userId,
+        fullName: entry.fullName,
+        phone: null,
+      });
+      return;
+    }
+
     if (res.expired) {
       setExpiredPrompt({
+        mode: 'relogin',
         userId: entry.userId,
         fullName: entry.fullName,
         phone: res.phone ?? entry.phone ?? null,
@@ -346,7 +360,7 @@ export const AccountSwitcherSheet: React.FC<AccountSwitcherSheetProps> = ({
           )}
         </Animated.View>
 
-        {/* Inline session-expired re-verification prompt */}
+        {/* Inline plain-language re-sign-in / account-removed prompt */}
         {Boolean(expiredPrompt) && (
           <View style={styles.inlineDialogOverlay}>
             <TouchableWithoutFeedback onPress={() => setExpiredPrompt(null)}>
@@ -354,43 +368,68 @@ export const AccountSwitcherSheet: React.FC<AccountSwitcherSheetProps> = ({
             </TouchableWithoutFeedback>
             <View style={styles.inlineDialogCard}>
               <View style={styles.inlineDialogIcon}>
-                <Ionicons name="key-outline" size={26} color={colors.textPrimary} />
+                <Ionicons
+                  name={
+                    expiredPrompt?.mode === 'deleted'
+                      ? 'person-remove-outline'
+                      : 'log-in-outline'
+                  }
+                  size={26}
+                  color={colors.textPrimary}
+                />
               </View>
-              <Text style={styles.inlineDialogTitle}>Session expired</Text>
+              <Text style={styles.inlineDialogTitle}>
+                {expiredPrompt?.mode === 'deleted' ? 'Account removed' : 'Sign in again'}
+              </Text>
               <Text style={styles.inlineDialogMsg}>
-                {expiredPrompt?.phone
-                  ? `Verify ${expiredPrompt.phone} again to switch back to ${sanitizeDisplayName(
+                {expiredPrompt?.mode === 'deleted'
+                  ? `${sanitizeDisplayName(
                       expiredPrompt.fullName,
-                      'this account'
-                    )}.`
-                  : `Verify your phone number again to switch back to ${sanitizeDisplayName(
+                      'This account'
+                    )} is no longer available and has been removed from this device.`
+                  : `Please sign in again to continue as ${sanitizeDisplayName(
                       expiredPrompt?.fullName,
                       'this account'
                     )}.`}
               </Text>
               <View style={styles.inlineDialogBtns}>
-                <TouchableOpacity
-                  style={styles.dialogPrimaryBtn}
-                  activeOpacity={0.85}
-                  onPress={() => {
-                    const phone = expiredPrompt?.phone || null;
-                    setExpiredPrompt(null);
-                    triggerHaptic();
-                    onReverifyAccount(phone);
-                  }}
-                >
-                  <Text style={styles.dialogPrimaryBtnText}>Verify</Text>
-                </TouchableOpacity>
-                <TouchableOpacity
-                  style={styles.dialogSecondaryBtn}
-                  activeOpacity={0.85}
-                  onPress={() => {
-                    triggerHaptic();
-                    setExpiredPrompt(null);
-                  }}
-                >
-                  <Text style={styles.dialogSecondaryBtnText}>Cancel</Text>
-                </TouchableOpacity>
+                {expiredPrompt?.mode === 'deleted' ? (
+                  <TouchableOpacity
+                    style={styles.dialogPrimaryBtn}
+                    activeOpacity={0.85}
+                    onPress={() => {
+                      triggerHaptic();
+                      setExpiredPrompt(null);
+                    }}
+                  >
+                    <Text style={styles.dialogPrimaryBtnText}>OK</Text>
+                  </TouchableOpacity>
+                ) : (
+                  <>
+                    <TouchableOpacity
+                      style={styles.dialogPrimaryBtn}
+                      activeOpacity={0.85}
+                      onPress={() => {
+                        const phone = expiredPrompt?.phone || null;
+                        setExpiredPrompt(null);
+                        triggerHaptic();
+                        onReverifyAccount(phone);
+                      }}
+                    >
+                      <Text style={styles.dialogPrimaryBtnText}>Sign In</Text>
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      style={styles.dialogSecondaryBtn}
+                      activeOpacity={0.85}
+                      onPress={() => {
+                        triggerHaptic();
+                        setExpiredPrompt(null);
+                      }}
+                    >
+                      <Text style={styles.dialogSecondaryBtnText}>Cancel</Text>
+                    </TouchableOpacity>
+                  </>
+                )}
               </View>
             </View>
           </View>

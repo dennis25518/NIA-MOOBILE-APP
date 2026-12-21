@@ -1,4 +1,4 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Alert,
   Animated,
@@ -56,6 +56,22 @@ import {
 import { DefaultUserAvatar } from '../common/DefaultUserAvatar';
 import { LiveCoHostRail } from './LiveCoHostRail';
 import { ModalOfflinePill } from '../common/ModalOfflinePill';
+import { LiveAuctionStageCard } from './LiveAuctionStageCard';
+import {
+  LiveInlineOrderSheet,
+  LiveInlineSheetMode,
+} from './LiveInlineOrderSheet';
+import {
+  computeRemainingSeconds,
+  confirmLiveWinnerFulfillment,
+  fetchActiveStreamAuction,
+  finalizeLiveAuction,
+  formatLiveTzs,
+  LiveAuctionRecord,
+  placeLiveBid,
+  purchaseLiveBuyNow,
+  subscribeToStreamAuctions,
+} from '../../lib/live/liveAuctionService';
 
 const { height: SCREEN_HEIGHT } = Dimensions.get('window');
 
@@ -123,6 +139,21 @@ export const LiveViewerScreen: React.FC<LiveViewerScreenProps> = ({
     Number(initialStream?.likes_count || 0)
   );
   const [openingPinned, setOpeningPinned] = useState(false);
+  const [activeAuction, setActiveAuction] = useState<LiveAuctionRecord | null>(null);
+  const [auctionRemainingSec, setAuctionRemainingSec] = useState<number>(0);
+  const [serverOffsetMs, setServerOffsetMs] = useState<number>(0);
+  const [antiSnipeFlash, setAntiSnipeFlash] = useState(false);
+  const [isPlacingBid, setIsPlacingBid] = useState(false);
+  const [isSubmittingInline, setIsSubmittingInline] = useState(false);
+  const [inlineSheetMode, setInlineSheetMode] = useState<LiveInlineSheetMode>(null);
+  const [pendingBidAmount, setPendingBidAmount] = useState<number | null>(null);
+  const [buyerPhoneOverride, setBuyerPhoneOverride] = useState<string>('');
+  const [liveToast, setLiveToast] = useState<string | null>(null);
+  const liveToastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const antiSnipeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevEndsAtRef = useRef<{ id: string; endsAtMs: number; bids: number } | null>(null);
+  const finalizedAuctionIdRef = useRef<string | null>(null);
+  const promptedWinnerIdsRef = useRef<Set<string>>(new Set());
 
   const [myMicOn, setMyMicOn] = useState(true);
   const [myCamOn, setMyCamOn] = useState(true);
@@ -433,6 +464,116 @@ export const LiveViewerScreen: React.FC<LiveViewerScreenProps> = ({
 
   const invertedComments = useMemo(() => [...comments].reverse(), [comments]);
 
+  const showLiveToast = useCallback((msg: string) => {
+    if (liveToastTimerRef.current) clearTimeout(liveToastTimerRef.current);
+    setLiveToast(msg);
+    liveToastTimerRef.current = setTimeout(() => setLiveToast(null), 2800);
+  }, []);
+
+  useEffect(() => {
+    const sid = initialStream?.id;
+    if (!sid) {
+      setActiveAuction(null);
+      setInlineSheetMode(null);
+      return;
+    }
+    let active = true;
+    void fetchActiveStreamAuction(sid).then((found) => {
+      if (!active) return;
+      setActiveAuction(found);
+      if (found?.ends_at) {
+        setAuctionRemainingSec(computeRemainingSeconds(found.ends_at));
+        prevEndsAtRef.current = {
+          id: String(found.id),
+          endsAtMs: new Date(found.ends_at).getTime(),
+          bids: found.bids_count,
+        };
+      }
+    });
+
+    const unsub = subscribeToStreamAuctions(sid, (record) => {
+      if (!active) return;
+      if (record.status === 'cancelled') {
+        setActiveAuction((prev) =>
+          prev && String(prev.id) === String(record.id) ? null : prev
+        );
+        return;
+      }
+
+      if (record.mode === 'auction' && record.status === 'active' && record.ends_at) {
+        const nextMs = new Date(record.ends_at).getTime();
+        const prevMeta = prevEndsAtRef.current;
+        if (
+          prevMeta &&
+          prevMeta.id === String(record.id) &&
+          record.bids_count > prevMeta.bids &&
+          nextMs > prevMeta.endsAtMs + 400
+        ) {
+          setAntiSnipeFlash(true);
+          if (antiSnipeTimerRef.current) clearTimeout(antiSnipeTimerRef.current);
+          antiSnipeTimerRef.current = setTimeout(() => setAntiSnipeFlash(false), 1800);
+        }
+        prevEndsAtRef.current = {
+          id: String(record.id),
+          endsAtMs: nextMs,
+          bids: record.bids_count,
+        };
+      }
+
+      if (
+        record.mode === 'auction' &&
+        record.status === 'sold' &&
+        currentSeller?.id &&
+        String(record.highest_bidder_id || '') === String(currentSeller.id) &&
+        !promptedWinnerIdsRef.current.has(String(record.id))
+      ) {
+        promptedWinnerIdsRef.current.add(String(record.id));
+        try {
+          void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+        } catch {}
+        setInlineSheetMode('winner_confirm');
+      }
+
+      setActiveAuction((prev) => {
+        if (!prev || String(prev.id) === String(record.id) || record.status === 'active') {
+          return record;
+        }
+        return prev;
+      });
+    });
+
+    return () => {
+      active = false;
+      unsub();
+      if (liveToastTimerRef.current) clearTimeout(liveToastTimerRef.current);
+      if (antiSnipeTimerRef.current) clearTimeout(antiSnipeTimerRef.current);
+    };
+  }, [initialStream?.id, currentSeller?.id]);
+
+  useEffect(() => {
+    if (!activeAuction || activeAuction.mode !== 'auction' || activeAuction.status !== 'active') {
+      setAuctionRemainingSec(0);
+      return;
+    }
+    const tick = () => {
+      const rem = computeRemainingSeconds(
+        activeAuction.ends_at,
+        Date.now() + serverOffsetMs
+      );
+      setAuctionRemainingSec(rem);
+      if (rem <= 0 && finalizedAuctionIdRef.current !== String(activeAuction.id)) {
+        finalizedAuctionIdRef.current = String(activeAuction.id);
+        void finalizeLiveAuction({
+          auction: activeAuction,
+          actorSellerId: currentSeller?.id ? String(currentSeller.id) : null,
+        });
+      }
+    };
+    tick();
+    const timer = setInterval(tick, 250);
+    return () => clearInterval(timer);
+  }, [activeAuction, serverOffsetMs, currentSeller?.id]);
+
   if (!liveStream) return null;
 
   const isHostOwn =
@@ -540,6 +681,136 @@ export const LiveViewerScreen: React.FC<LiveViewerScreenProps> = ({
         prev.some((c) => c.id === inserted.id) ? prev : [...prev.slice(-49), inserted]
       );
     }
+  };
+
+  const resolvedBuyerPhone = String(
+    buyerPhoneOverride || currentSeller?.phone || currentSeller?.whatsapp_phone || ''
+  ).trim();
+
+  const executeLiveBid = async (amountTzs: number, phoneOverride?: string) => {
+    if (!activeAuction) return;
+    if (!currentSeller?.id) {
+      Alert.alert('Sign In Required', 'Please sign in to bid in live auctions.');
+      return;
+    }
+    const phoneToUse = String(phoneOverride || resolvedBuyerPhone).trim();
+    if (!phoneToUse) {
+      setPendingBidAmount(amountTzs);
+      setInlineSheetMode('phone_gate');
+      return;
+    }
+
+    setIsPlacingBid(true);
+    const res = await placeLiveBid({
+      auctionId: activeAuction.id,
+      amountTzs,
+      bidderName: sanitizeDisplayName(currentSeller.full_name, 'Nia Buyer'),
+      bidderAvatar: currentSeller.avatar_url || null,
+      bidderPhone: phoneToUse,
+    });
+    setIsPlacingBid(false);
+
+    if (typeof res.serverOffsetMs === 'number') {
+      setServerOffsetMs(res.serverOffsetMs);
+    }
+
+    if (!res.ok) {
+      showLiveToast(res.error || 'Could not place bid.');
+      return;
+    }
+
+    if (res.extended) {
+      setAntiSnipeFlash(true);
+      if (antiSnipeTimerRef.current) clearTimeout(antiSnipeTimerRef.current);
+      antiSnipeTimerRef.current = setTimeout(() => setAntiSnipeFlash(false), 1800);
+      showLiveToast(`Bid placed! +5s added (${formatLiveTzs(res.amountTzs)})`);
+    } else {
+      showLiveToast(`You're leading · ${formatLiveTzs(res.amountTzs)}`);
+    }
+    if (inlineSheetMode === 'custom_bid') {
+      setInlineSheetMode(null);
+    }
+  };
+
+  const handleSubmitPhoneGate = async (phone: string) => {
+    setBuyerPhoneOverride(phone);
+    if (currentSeller?.id) {
+      try {
+        await supabase
+          .from('sellers')
+          .update({ phone })
+          .eq('id', currentSeller.id);
+      } catch {}
+    }
+    setInlineSheetMode(null);
+    if (pendingBidAmount) {
+      const nextAmt = pendingBidAmount;
+      setPendingBidAmount(null);
+      await executeLiveBid(nextAmt, phone);
+    }
+  };
+
+  const handleSubmitBuyNow = async (payload: {
+    quantity: number;
+    fulfillment: 'pickup' | 'delivery';
+    buyerName: string;
+    buyerPhone: string;
+    location: string;
+    notes: string;
+  }) => {
+    if (!activeAuction) return;
+    setIsSubmittingInline(true);
+    const res = await purchaseLiveBuyNow({
+      auction: activeAuction,
+      quantity: payload.quantity,
+      fulfillment: payload.fulfillment,
+      buyerId: currentSeller?.id ? String(currentSeller.id) : null,
+      buyerName: payload.buyerName,
+      buyerPhone: payload.buyerPhone,
+      buyerAvatar: currentSeller?.avatar_url || null,
+      location: payload.location,
+      notes: payload.notes,
+    });
+    setIsSubmittingInline(false);
+    if (!res.ok) {
+      showLiveToast(res.error || 'Could not complete order.');
+      return;
+    }
+    setBuyerPhoneOverride(payload.buyerPhone);
+    setInlineSheetMode(null);
+    try {
+      void Haptics.notificationAsync(Haptics.NotificationFeedbackType.Success);
+    } catch {}
+    showLiveToast(`Order sent! ${formatLiveTzs(res.totalTzs)}`);
+  };
+
+  const handleSubmitWinnerConfirm = async (payload: {
+    fulfillment: 'pickup' | 'delivery';
+    buyerPhone: string;
+    location: string;
+    notes: string;
+  }) => {
+    setBuyerPhoneOverride(payload.buyerPhone);
+    if (!activeAuction?.winning_order_id) {
+      setInlineSheetMode(null);
+      showLiveToast('Details saved! Seller will reach out.');
+      return;
+    }
+    setIsSubmittingInline(true);
+    const res = await confirmLiveWinnerFulfillment({
+      orderId: activeAuction.winning_order_id,
+      fulfillment: payload.fulfillment,
+      location: payload.location,
+      buyerPhone: payload.buyerPhone,
+      notes: payload.notes,
+    });
+    setIsSubmittingInline(false);
+    if (!res.ok) {
+      showLiveToast(res.error || 'Could not save delivery details.');
+      return;
+    }
+    setInlineSheetMode(null);
+    showLiveToast('Pickup / Delivery confirmed!');
   };
 
   const handleOpenPinnedProduct = async () => {
@@ -915,7 +1186,13 @@ export const LiveViewerScreen: React.FC<LiveViewerScreenProps> = ({
                 {
                   bottom:
                     Math.max(insets.bottom, 14) +
-                    (liveStream.pinned_listing_id ? 142 : 70) +
+                    (activeAuction
+                      ? activeAuction.mode === 'auction' && activeAuction.status === 'active'
+                        ? 210
+                        : 152
+                      : liveStream.pinned_listing_id
+                        ? 142
+                        : 70) +
                     (isCoHostActive ? 46 : 0),
                 },
               ]}
@@ -1022,6 +1299,26 @@ export const LiveViewerScreen: React.FC<LiveViewerScreenProps> = ({
                             liked the LIVE
                           </Text>
                         </View>
+                      ) : item.kind === 'bid' ? (
+                        <View style={styles.bidCommentPill}>
+                          <Ionicons name="flash" size={12} color="#FFFFFF" />
+                          <Text style={styles.bidCommentText}>
+                            <Text style={styles.bidCommentAuthor}>
+                              {item.sender_name}{' '}
+                            </Text>
+                            {item.message}
+                          </Text>
+                        </View>
+                      ) : item.kind === 'order' ? (
+                        <View style={styles.orderCommentPill}>
+                          <Ionicons name="trophy" size={12} color="#10B981" />
+                          <Text style={styles.orderCommentText}>
+                            <Text style={styles.orderCommentAuthor}>
+                              {item.sender_name}{' '}
+                            </Text>
+                            {item.message}
+                          </Text>
+                        </View>
                       ) : (
                         <Text style={styles.commentText}>
                           <Text style={styles.commentAuthor}>{item.sender_name} </Text>
@@ -1080,8 +1377,29 @@ export const LiveViewerScreen: React.FC<LiveViewerScreenProps> = ({
               </View>
             )}
 
-            {/* Live Pinned Shopping Card */}
-            {Boolean(liveStream.pinned_listing_id) && (
+            {Boolean(liveToast) && (
+              <View style={styles.liveToastPill}>
+                <Text style={styles.liveToastText} numberOfLines={1}>
+                  {liveToast}
+                </Text>
+              </View>
+            )}
+
+            {/* Live Auction / Buy It Now Stage Card (or legacy pinned card) */}
+            {activeAuction ? (
+              <LiveAuctionStageCard
+                auction={activeAuction}
+                isHost={false}
+                currentUserId={currentSeller?.id ? String(currentSeller.id) : null}
+                remainingSec={auctionRemainingSec}
+                antiSnipeFlash={antiSnipeFlash}
+                submittingBid={isPlacingBid}
+                onConfirmBid={(amount) => void executeLiveBid(amount)}
+                onPressCustomBid={() => setInlineSheetMode('custom_bid')}
+                onPressBuyNow={() => setInlineSheetMode('buy_now')}
+                onPressConfirmWinner={() => setInlineSheetMode('winner_confirm')}
+              />
+            ) : Boolean(liveStream.pinned_listing_id) ? (
               <TouchableOpacity
                 style={styles.pinnedCard}
                 onPress={() => void handleOpenPinnedProduct()}
@@ -1104,10 +1422,7 @@ export const LiveViewerScreen: React.FC<LiveViewerScreenProps> = ({
                   </Text>
                   {Boolean(liveStream.pinned_listing_price_tzs) && (
                     <Text style={styles.pinnedPrice}>
-                      {Number(liveStream.pinned_listing_price_tzs).toLocaleString(
-                        'en-US'
-                      )}{' '}
-                      TZS
+                      {formatLiveTzs(Number(liveStream.pinned_listing_price_tzs))}
                     </Text>
                   )}
                 </View>
@@ -1115,7 +1430,14 @@ export const LiveViewerScreen: React.FC<LiveViewerScreenProps> = ({
                   <Text style={styles.pinnedViewBtnText}>View</Text>
                 </View>
               </TouchableOpacity>
-            )}
+            ) : !hasEnded ? (
+              <View style={styles.waitingShoppingPill}>
+                <Ionicons name="flash" size={13} color="#FFFFFF" />
+                <Text style={styles.waitingShoppingText} numberOfLines={1}>
+                  Live Shopping · Auctions &amp; deals appear here
+                </Text>
+              </View>
+            ) : null}
 
             {/* Chat Input + Heart */}
             <View style={styles.actionBarRow}>
@@ -1381,6 +1703,21 @@ export const LiveViewerScreen: React.FC<LiveViewerScreenProps> = ({
         </View>
       )}
 
+      {/* INLINE LIVE CHECKOUT, WINNER CONFIRM, PHONE GATE & CUSTOM BID */}
+      <LiveInlineOrderSheet
+        mode={inlineSheetMode}
+        auction={activeAuction}
+        defaultName={sanitizeDisplayName(currentSeller?.full_name, '')}
+        defaultPhone={resolvedBuyerPhone}
+        defaultLocation={currentSeller?.location || ''}
+        submitting={isSubmittingInline || isPlacingBid}
+        onClose={() => setInlineSheetMode(null)}
+        onSubmitBuyNow={(payload) => void handleSubmitBuyNow(payload)}
+        onSubmitWinnerConfirm={(payload) => void handleSubmitWinnerConfirm(payload)}
+        onSubmitPhoneGate={(phone) => void handleSubmitPhoneGate(phone)}
+        onSubmitCustomBid={(amount) => void executeLiveBid(amount)}
+      />
+
       {/* ENDED STREAM OVERLAY */}
       {hasEnded && (
         <View style={styles.modalOverlay}>
@@ -1616,6 +1953,81 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
+  },
+  bidCommentPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    alignSelf: 'flex-start',
+    backgroundColor: 'rgba(255, 255, 255, 0.2)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 255, 255, 0.45)',
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
+  },
+  bidCommentAuthor: {
+    fontWeight: '800',
+    color: '#FFFFFF',
+  },
+  bidCommentText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: '#FFFFFF',
+  },
+  orderCommentPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    alignSelf: 'flex-start',
+    backgroundColor: 'rgba(16, 185, 129, 0.24)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(52, 211, 153, 0.65)',
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
+  },
+  orderCommentAuthor: {
+    fontWeight: '800',
+    color: '#6EE7B7',
+  },
+  orderCommentText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: '#FFFFFF',
+  },
+  liveToastPill: {
+    alignSelf: 'center',
+    backgroundColor: 'rgba(15, 23, 42, 0.94)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 255, 255, 0.24)',
+    paddingHorizontal: 14,
+    paddingVertical: 7,
+    borderRadius: 999,
+    marginBottom: 8,
+  },
+  liveToastText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: '#FFFFFF',
+  },
+  waitingShoppingPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    alignSelf: 'flex-start',
+    gap: 6,
+    backgroundColor: 'rgba(15, 23, 42, 0.72)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 255, 255, 0.3)',
+    paddingHorizontal: 11,
+    paddingVertical: 6,
+    borderRadius: 999,
+    marginBottom: 8,
+  },
+  waitingShoppingText: {
+    fontSize: 12,
+    fontWeight: '700',
+    color: 'rgba(255, 255, 255, 0.92)',
   },
   localCoHostPreviewBox: {
     position: 'absolute',

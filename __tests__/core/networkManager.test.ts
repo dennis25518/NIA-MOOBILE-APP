@@ -114,5 +114,21 @@ describe('Network resilience and offline detection', () => {
       );
       expect(globalThis.fetch).toHaveBeenCalledTimes(1);
     });
+
+    it('does not retry delete-account and does not mark offline on Edge Function abort', async () => {
+      const abortErr = new Error('The operation was aborted.');
+      abortErr.name = 'AbortError';
+      globalThis.fetch = jest.fn().mockRejectedValueOnce(abortErr);
+
+      networkMonitor.reportOnline();
+      await expect(
+        resilientFetch('https://eoifowuzoskxbsjejqek.supabase.co/functions/v1/delete-account', {
+          method: 'POST',
+        })
+      ).rejects.toThrow('The operation was aborted.');
+
+      expect(globalThis.fetch).toHaveBeenCalledTimes(1);
+      expect(networkMonitor.getIsOnline()).toBe(true);
+    });
   });
 });

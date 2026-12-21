@@ -12,8 +12,10 @@ import {
   ActivityIndicator,
   Animated,
   Easing,
+  LayoutAnimation,
   Image as RNImage,
 } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { Image } from 'expo-image';
@@ -25,7 +27,7 @@ import { DefaultUserAvatar } from '../../common/DefaultUserAvatar';
 import { FeedSkeleton } from '../../skeletons/FeedSkeleton';
 import { MusicTrack } from '../../../lib/media/musicService';
 import { FeedSoundPill } from '../../feed/FeedSoundPill';
-import { SafetyActionsSheet } from '../../common/SafetyActionsSheet';
+import { PostOptionsSheet } from '../../feed/PostOptionsSheet';
 import { useAudioPlayer } from '../../../hooks/useAudioPlayer';
 import { StoryViewerModal, StoryItem } from '../../feed/StoryViewerModal';
 import { PublicProfileModal } from '../../profile/PublicProfileModal';
@@ -726,6 +728,93 @@ export const HomeFeedTab: React.FC<HomeFeedTabProps> = ({
   const [justFollowedIds, setJustFollowedIds] = useState<string[]>([]);
   const followTimersRef = useRef<{ [sellerId: string]: any }>({});
   const [safetyListing, setSafetyListing] = useState<any | null>(null);
+  const [hiddenListingIds, setHiddenListingIds] = useState<string[]>([]);
+  const [feedFeedbackToast, setFeedFeedbackToast] = useState<{
+    message: string;
+    undoListingId?: string;
+  } | null>(null);
+  const feedbackTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    let active = true;
+    AsyncStorage.getItem('@nia_hidden_feed_posts_v1')
+      .then((raw) => {
+        if (!active || !raw) return;
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          setHiddenListingIds(parsed.map(String));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+      if (feedbackTimerRef.current) {
+        clearTimeout(feedbackTimerRef.current);
+      }
+    };
+  }, []);
+
+  const showFeedToast = useCallback((message: string, undoListingId?: string) => {
+    if (feedbackTimerRef.current) {
+      clearTimeout(feedbackTimerRef.current);
+    }
+    setFeedFeedbackToast({ message, undoListingId });
+    feedbackTimerRef.current = setTimeout(() => {
+      setFeedFeedbackToast(null);
+      feedbackTimerRef.current = null;
+    }, 2800);
+  }, []);
+
+  const recordInterestSignal = useCallback(async (listing: any, delta: 1 | -1) => {
+    const cat = String(listing?.category || '').trim();
+    if (!cat) return;
+    try {
+      const raw = await AsyncStorage.getItem('@nia_feed_interest_signals_v1');
+      const map: Record<string, number> = raw ? JSON.parse(raw) : {};
+      map[cat] = (Number(map[cat]) || 0) + delta;
+      await AsyncStorage.setItem('@nia_feed_interest_signals_v1', JSON.stringify(map));
+    } catch {}
+  }, []);
+
+  const handleMarkInterested = useCallback(
+    (listing: any) => {
+      setSafetyListing(null);
+      void recordInterestSignal(listing, 1);
+      showFeedToast("We'll show more posts like this");
+    },
+    [recordInterestSignal, showFeedToast]
+  );
+
+  const handleMarkNotInterested = useCallback(
+    (listing: any) => {
+      const targetId = listing?.id ? String(listing.id) : '';
+      setSafetyListing(null);
+      if (!targetId) return;
+      void recordInterestSignal(listing, -1);
+      LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+      setHiddenListingIds((prev) => {
+        const next = prev.includes(targetId) ? prev : [...prev, targetId];
+        AsyncStorage.setItem('@nia_hidden_feed_posts_v1', JSON.stringify(next)).catch(() => {});
+        return next;
+      });
+      showFeedToast('Post hidden', targetId);
+    },
+    [recordInterestSignal, showFeedToast]
+  );
+
+  const handleUndoHideListing = useCallback((listingId: string) => {
+    if (feedbackTimerRef.current) {
+      clearTimeout(feedbackTimerRef.current);
+      feedbackTimerRef.current = null;
+    }
+    setFeedFeedbackToast(null);
+    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+    setHiddenListingIds((prev) => {
+      const next = prev.filter((id) => id !== listingId);
+      AsyncStorage.setItem('@nia_hidden_feed_posts_v1', JSON.stringify(next)).catch(() => {});
+      return next;
+    });
+  }, []);
 
   const handleFollowPress = (sellerId: string, sellerName?: string) => {
     triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
@@ -1024,7 +1113,10 @@ export const HomeFeedTab: React.FC<HomeFeedTabProps> = ({
 
   // Polymorphic Feed Stream: injects "Suggested for you" after the 3rd post (auto-hides if 0 unfollowed left)
   const feedEntries = useMemo<FeedEntry[]>(() => {
-    const entries: FeedEntry[] = forYouListings.map((item, idx) => ({
+    const visibleListings = forYouListings.filter(
+      (item) => !hiddenListingIds.includes(String(item?.id))
+    );
+    const entries: FeedEntry[] = visibleListings.map((item, idx) => ({
       type: 'post',
       id: item?.id ? String(item.id) : `feed-post-${idx}`,
       data: item,
@@ -1039,7 +1131,7 @@ export const HomeFeedTab: React.FC<HomeFeedTabProps> = ({
     }
 
     return entries;
-  }, [forYouListings, hideSuggestionsSection, suggestedSellers.length]);
+  }, [forYouListings, hiddenListingIds, hideSuggestionsSection, suggestedSellers.length]);
 
   const currentListings = forYouListings;
   const effectiveActiveId = activeVisibleListingId || (currentListings[0]?.id ? String(currentListings[0].id) : null);
@@ -1234,19 +1326,14 @@ export const HomeFeedTab: React.FC<HomeFeedTabProps> = ({
     return parts[0] || '';
   };
 
-  const formatTimeAgo = (dateStr: string) => {
-    if (!dateStr) return 'Recently';
-    try {
-      const diffMs = Date.now() - new Date(dateStr).getTime();
-      const mins = Math.floor(diffMs / 60000);
-      if (mins < 60) return `${Math.max(1, mins)}m ago`;
-      const hours = Math.floor(mins / 60);
-      if (hours < 24) return `${hours}h ago`;
-      const days = Math.floor(hours / 24);
-      return `${days}d ago`;
-    } catch {
-      return 'Recently';
-    }
+  const formatFeedPriceAmount = (raw: any): string => {
+    if (raw === undefined || raw === null) return '0';
+    const num =
+      typeof raw === 'number'
+        ? raw
+        : parseInt(String(raw).replace(/[^0-9]/g, ''), 10);
+    if (isNaN(num)) return '0';
+    return num.toLocaleString('en-US');
   };
 
   const renderSocialFeedCard = (item: any) => {
@@ -1360,7 +1447,11 @@ export const HomeFeedTab: React.FC<HomeFeedTabProps> = ({
                 hitSlop={{ top: 8, bottom: 8, left: 6, right: 6 }}
                 accessibilityLabel="Post options"
               >
-                <Ionicons name="ellipsis-horizontal" size={20} color={colors.textPrimary} />
+                <View style={styles.staggeredMenuWrap}>
+                  <View style={[styles.staggeredMenuBar, { width: 18 }]} />
+                  <View style={[styles.staggeredMenuBar, { width: 11 }]} />
+                  <View style={[styles.staggeredMenuBar, { width: 6 }]} />
+                </View>
               </TouchableOpacity>
             )}
           </View>
@@ -1404,42 +1495,21 @@ export const HomeFeedTab: React.FC<HomeFeedTabProps> = ({
           );
         })()}
 
-        {/* 3. PRODUCT TITLE & DETAILS */}
+        {/* 3. ULTRA-MINIMAL EDITORIAL FOOTER: 2-Line Title Left | Muted TZS + Bold Price Top-Right */}
         <TouchableOpacity
           activeOpacity={0.92}
           onPress={() => onOpenListingDetail(item)}
           style={styles.socialCardDetails}
         >
-          <Text style={styles.socialProductName} numberOfLines={2}>
-            {sanitizeListingTitle(item.title, 'Product Item')}
-          </Text>
-        </TouchableOpacity>
-
-        {/* STATS: 3 METRICS ON LEFT | DURATION ON RIGHT */}
-        <TouchableOpacity
-          activeOpacity={0.92}
-          onPress={() => onOpenListingDetail(item)}
-          style={styles.socialCardStatsFooter}
-        >
-          <View style={styles.socialPostStatsRow}>
-            <View style={styles.socialStatGroup}>
-              <Ionicons name="eye-outline" size={22} color={colors.textPrimary} style={{ marginRight: 6 }} />
-              <Text style={styles.socialStatText}>{item.views_count || 0}</Text>
-            </View>
-            <View style={styles.socialStatGroup}>
-              <Ionicons name="call-outline" size={20} color={colors.textPrimary} style={{ marginRight: 6 }} />
-              <Text style={styles.socialStatText}>{item.calls_count || 0}</Text>
-            </View>
-            <View style={styles.socialStatGroup}>
-              <Ionicons name="bag-handle-outline" size={21} color={colors.textPrimary} style={{ marginRight: 6 }} />
-              <Text style={styles.socialStatText}>{item.orders_count || item.texts_count || 0}</Text>
-            </View>
+          <View style={styles.socialEditorialRow}>
+            <Text style={styles.socialProductName} numberOfLines={2}>
+              {sanitizeListingTitle(item.title, 'Product Item')}
+            </Text>
+            <Text style={styles.socialProductPrice} numberOfLines={1}>
+              <Text style={styles.socialProductCurrency}>TZS </Text>
+              {formatFeedPriceAmount(item.price_tzs ?? item.price)}
+            </Text>
           </View>
-
-          {/* Duration on Bottom Right */}
-          <Text style={styles.socialCardDurationText}>
-            {formatTimeAgo(item.created_at)}
-          </Text>
         </TouchableOpacity>
       </View>
     );
@@ -1627,20 +1697,40 @@ export const HomeFeedTab: React.FC<HomeFeedTabProps> = ({
           }
         }}
       />
-      <SafetyActionsSheet
+      <PostOptionsSheet
         visible={Boolean(safetyListing)}
         onClose={() => setSafetyListing(null)}
-        targetType="listing"
-        targetId={String(safetyListing?.id || '')}
-        targetSellerId={
-          safetyListing?.sellers?.id || safetyListing?.seller_id
-            ? String(safetyListing?.sellers?.id || safetyListing?.seller_id)
-            : null
-        }
-        targetSellerName={safetyListing?.sellers?.full_name || null}
+        listing={safetyListing}
         currentSellerId={currentSeller?.id ? String(currentSeller.id) : null}
-        onBlockedSeller={() => setSafetyListing(null)}
+        onInterested={handleMarkInterested}
+        onNotInterested={handleMarkNotInterested}
+        onAboutSeller={(targetSeller) => {
+          setSafetyListing(null);
+          onOpenSellerProfile?.(targetSeller);
+        }}
+        onReported={() => setSafetyListing(null)}
       />
+
+      {feedFeedbackToast && (
+        <View
+          style={[
+            styles.feedToastPill,
+            { bottom: Math.max(insets.bottom, 16) + 76 },
+          ]}
+        >
+          <Text style={styles.feedToastText} numberOfLines={1}>
+            {feedFeedbackToast.message}
+          </Text>
+          {Boolean(feedFeedbackToast.undoListingId) && (
+            <TouchableOpacity
+              onPress={() => handleUndoHideListing(feedFeedbackToast.undoListingId!)}
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+            >
+              <Text style={styles.feedToastUndo}>Undo</Text>
+            </TouchableOpacity>
+          )}
+        </View>
+      )}
     </View>
   );
 };
@@ -1955,12 +2045,43 @@ const createStyles = (colors: ThemeColors) =>
   },
   socialCardDetails: {
     paddingHorizontal: 14,
-    paddingTop: 10,
-    paddingBottom: 4,
+    paddingTop: 12,
+    paddingBottom: 16,
+  },
+  socialEditorialRow: {
+    flexDirection: 'row',
+    alignItems: 'flex-start',
+    justifyContent: 'space-between',
+    gap: 12,
   },
   socialProductName: {
     ...POST_TYPOGRAPHY.feedTitle,
     color: colors.textPrimary,
+    flex: 1,
+  },
+  socialProductPrice: {
+    fontSize: 16,
+    fontWeight: '800',
+    letterSpacing: -0.2,
+    lineHeight: 21,
+    color: colors.textPrimary,
+    flexShrink: 0,
+  },
+  socialProductCurrency: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    color: colors.textMuted,
+  },
+  staggeredMenuWrap: {
+    width: 18,
+    alignItems: 'flex-start',
+    justifyContent: 'center',
+    gap: 3.5,
+  },
+  staggeredMenuBar: {
+    height: 2,
+    borderRadius: 1,
+    backgroundColor: colors.textPrimary,
   },
   socialImageContainer: {
     width: SCREEN_WIDTH,
@@ -2056,33 +2177,6 @@ const createStyles = (colors: ThemeColors) =>
     left: 12,
     zIndex: 15,
   },
-  socialCardStatsFooter: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingHorizontal: 14,
-    paddingTop: 8,
-    paddingBottom: 14,
-  },
-  socialCardDurationText: {
-    fontSize: 12,
-    color: colors.textMuted,
-    fontWeight: '600',
-  },
-  socialPostStatsRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 20,
-  },
-  socialStatGroup: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  socialStatText: {
-    fontSize: 13,
-    color: colors.textPrimary,
-    fontWeight: '700',
-  },
   emptyFeedBox: {
     alignItems: 'center',
     justifyContent: 'center',
@@ -2119,5 +2213,32 @@ const createStyles = (colors: ThemeColors) =>
     fontSize: 14,
     fontWeight: '700',
     color: colors.primaryText,
+  },
+  feedToastPill: {
+    position: 'absolute',
+    alignSelf: 'center',
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 14,
+    backgroundColor: colors.heroCardBg,
+    paddingHorizontal: 16,
+    paddingVertical: 11,
+    borderRadius: 14,
+    shadowColor: '#000',
+    shadowOffset: { width: 0, height: 4 },
+    shadowOpacity: 0.22,
+    shadowRadius: 10,
+    elevation: 10,
+    zIndex: 50,
+  },
+  feedToastText: {
+    fontSize: 13.5,
+    fontWeight: '600',
+    color: colors.heroCardText,
+  },
+  feedToastUndo: {
+    fontSize: 13.5,
+    fontWeight: '800',
+    color: '#60A5FA',
   },
 });

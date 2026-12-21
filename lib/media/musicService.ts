@@ -72,23 +72,137 @@ function seededShuffle<T>(array: T[], seedStr?: string): T[] {
 }
 
 /**
- * Retrieve curated tracks for a given tab with zero latency.
+ * Build a canonical song identity key from title + primary artist so variants
+ * like "Espresso (On Vacation Version)" and "Espresso" collapse together.
+ */
+export function getCanonicalSongKey(track: MusicTrack): string {
+  const baseTitle = (track.title || '')
+    .toLowerCase()
+    .replace(/\s*[\(\[].*?[\)\]]/g, '')
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+  const primaryArtist = (track.artist || '')
+    .toLowerCase()
+    .split(/[,&]|feat\.?|ft\.?/)[0]
+    .replace(/[^a-z0-9]+/g, ' ')
+    .trim();
+  return `${baseTitle}::${primaryArtist}`;
+}
+
+const VARIANT_TITLE_REGEX =
+  /remix|radio edit|vhs|vacation|live|acoustic|sped up|slowed|version/i;
+
+function getTrackVariantPenalty(track: MusicTrack): number {
+  const penalty = VARIANT_TITLE_REGEX.test(track.title || '') ? 10 : 0;
+  return penalty + (track.title || '').length * 0.01;
+}
+
+/**
+ * Deduplicate tracks by id and canonical song key (title + primary artist),
+ * preferring the cleanest/original version in the same slot when variants collide.
+ */
+export function dedupeTracksBySong(tracks: MusicTrack[]): MusicTrack[] {
+  const result: MusicTrack[] = [];
+  const seenIds = new Set<string>();
+  const keyToIndex = new Map<string, number>();
+
+  for (const track of tracks) {
+    if (!track || !track.id || !track.title || !track.previewUrl) continue;
+    if (seenIds.has(track.id)) continue;
+    seenIds.add(track.id);
+
+    const key = getCanonicalSongKey(track);
+    const existingIdx = keyToIndex.get(key);
+    if (existingIdx !== undefined) {
+      if (getTrackVariantPenalty(track) < getTrackVariantPenalty(result[existingIdx])) {
+        result[existingIdx] = track;
+      }
+      continue;
+    }
+
+    keyToIndex.set(key, result.length);
+    result.push(track);
+  }
+
+  return result;
+}
+
+/**
+ * Retrieve curated, deduplicated, shuffled tracks for a given tab with zero latency.
  */
 export function getTracksForTab(tabId: string, userSeed?: string): MusicTrack[] {
+  let catalog: MusicTrack[];
   switch (tabId) {
     case 'for_you':
-      return seededShuffle(CATALOG_FOR_YOU, userSeed);
+      catalog = CATALOG_FOR_YOU;
+      break;
     case 'trending':
-      return CATALOG_TRENDING;
+      catalog = CATALOG_TRENDING;
+      break;
     case 'afrobeats':
-      return CATALOG_AFROBEATS;
+      catalog = CATALOG_AFROBEATS;
+      break;
     case 'amapiano':
-      return CATALOG_AMAPIANO;
+      catalog = CATALOG_AMAPIANO;
+      break;
     case 'bongofleva':
-      return CATALOG_BONGOFLEVA;
+      catalog = CATALOG_BONGOFLEVA;
+      break;
     default:
-      return CATALOG_FOR_YOU;
+      catalog = CATALOG_FOR_YOU;
+      break;
   }
+  return seededShuffle(dedupeTracksBySong(catalog), userSeed);
+}
+
+/**
+ * Return a freshly rotated, deduplicated multi-genre mix of tracks across all
+ * 5 genres (interleaved round-robin so every genre appears early in the row).
+ */
+export function getMultiGenreSuggestedTracks(
+  tracksPerGenre: number = 2,
+  seed?: string
+): MusicTrack[] {
+  const genreCatalogs: Array<{ id: string; catalog: MusicTrack[] }> = [
+    { id: 'for_you', catalog: CATALOG_FOR_YOU },
+    { id: 'trending', catalog: CATALOG_TRENDING },
+    { id: 'amapiano', catalog: CATALOG_AMAPIANO },
+    { id: 'afrobeats', catalog: CATALOG_AFROBEATS },
+    { id: 'bongofleva', catalog: CATALOG_BONGOFLEVA },
+  ];
+
+  const effectiveSeed =
+    seed || `${Date.now()}_${Math.random().toString(36).slice(2)}`;
+  const seenIds = new Set<string>();
+  const seenKeys = new Set<string>();
+  const buckets: MusicTrack[][] = [];
+
+  for (const genre of genreCatalogs) {
+    const shuffled = seededShuffle(
+      dedupeTracksBySong(genre.catalog),
+      `${effectiveSeed}::${genre.id}`
+    );
+    const picked: MusicTrack[] = [];
+    for (const track of shuffled) {
+      if (picked.length >= tracksPerGenre) break;
+      const key = getCanonicalSongKey(track);
+      if (seenIds.has(track.id) || seenKeys.has(key)) continue;
+      seenIds.add(track.id);
+      seenKeys.add(key);
+      picked.push(track);
+    }
+    buckets.push(picked);
+  }
+
+  const interleaved: MusicTrack[] = [];
+  for (let round = 0; round < tracksPerGenre; round++) {
+    for (const bucket of buckets) {
+      if (bucket[round]) {
+        interleaved.push(bucket[round]);
+      }
+    }
+  }
+  return interleaved;
 }
 
 // Default export for immediate rendering

@@ -20,14 +20,14 @@ import { UserConnectionsPage } from '../../profile/UserConnectionsPage';
 import { PublicProfileModal } from '../../profile/PublicProfileModal';
 import { StoryViewerModal, StoryItem } from '../../feed/StoryViewerModal';
 import { useTheme, ThemeColors } from '../../../lib/core/themeContext';
-import { sanitizeDisplayName, sanitizeListingTitle, sanitizePlainText } from '../../../lib/core/textNormalize';
-import { POST_TYPOGRAPHY } from '../../../lib/core/typography';
+import { sanitizeDisplayName, sanitizePlainText } from '../../../lib/core/textNormalize';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
 
 interface ProfileTabProps {
   currentSeller: SellerProfile | null;
   myListings: any[];
+  savedListings?: any[];
   followedSellerIds: string[];
   loading?: boolean;
   refreshing?: boolean;
@@ -69,24 +69,10 @@ const formatJoinedDate = (dateStr?: string) => {
   }
 };
 
-const formatTimeAgo = (dateStr?: string) => {
-  if (!dateStr) return 'Recently';
-  try {
-    const diffMs = Date.now() - new Date(dateStr).getTime();
-    const mins = Math.floor(diffMs / 60000);
-    if (mins < 60) return `${Math.max(1, mins)}m ago`;
-    const hours = Math.floor(mins / 60);
-    if (hours < 24) return `${hours}h ago`;
-    const days = Math.floor(hours / 24);
-    return `${days}d ago`;
-  } catch {
-    return 'Recently';
-  }
-};
-
 export const ProfileTab: React.FC<ProfileTabProps> = ({
   currentSeller,
   myListings,
+  savedListings = [],
   followedSellerIds,
   loading = false,
   refreshing: externalRefreshing,
@@ -115,9 +101,11 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
   const insets = useSafeAreaInsets();
   const { colors } = useTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
-  const cardWidth = (SCREEN_WIDTH - 28 - 10) / 2;
+  const GRID_GAP = 1.5;
+  const tileWidth = (SCREEN_WIDTH - GRID_GAP * 2) / 3;
   const scrollViewRef = useRef<any>(null);
-  const [gridY, setGridY] = useState(380);
+  const [gridY, setGridY] = useState(340);
+  const [activeContentTab, setActiveContentTab] = useState<'all' | 'videos' | 'sold' | 'saved'>('all');
   const [connectionsModalVisible, setConnectionsModalVisible] = useState(false);
   const [showStoryViewer, setShowStoryViewer] = useState(false);
   const hasActiveStory = userStories.length > 0;
@@ -148,6 +136,21 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
     triggerHaptic(Haptics.ImpactFeedbackStyle.Light);
     scrollViewRef.current?.scrollTo({ y: Math.max(0, gridY - 10), animated: true });
   };
+
+  const filteredListings = useMemo(() => {
+    if (activeContentTab === 'videos') {
+      return myListings.filter(
+        (item) => item.media_type === 'video' || Boolean(item.video_url)
+      );
+    }
+    if (activeContentTab === 'sold') {
+      return myListings.filter((item) => item.status === 'sold');
+    }
+    if (activeContentTab === 'saved') {
+      return savedListings;
+    }
+    return myListings;
+  }, [myListings, savedListings, activeContentTab]);
 
   const handleOpenConnections = (tab: 'followers' | 'following') => {
     triggerHaptic(Haptics.ImpactFeedbackStyle.Light);
@@ -182,7 +185,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
 
   return (
     <View style={{ flex: 1, backgroundColor: colors.bg }}>
-      {/* TOP BAR: Fixed Add/Switch Account (+) Top Left & Settings Menu Top Right */}
+      {/* TOP BAR: Switch Account Top Left & Settings Menu Top Right */}
       <View style={styles.profileTopBar}>
         <TouchableOpacity
           style={styles.profileSettingsGearBtn}
@@ -194,7 +197,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
           hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
           accessibilityLabel="Switch or add account"
         >
-          <Ionicons name="add" size={30} color={colors.textPrimary} />
+          <Ionicons name="swap-vertical" size={24} color={colors.textPrimary} />
         </TouchableOpacity>
         <TouchableOpacity
           style={styles.profileSettingsGearBtn}
@@ -204,6 +207,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
           }}
           activeOpacity={0.7}
           hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+          accessibilityLabel="Open settings"
         >
           <Ionicons name="menu" size={28} color={colors.textPrimary} />
         </TouchableOpacity>
@@ -251,7 +255,7 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
               {currentSeller?.avatar_url ? (
                 <Image source={{ uri: currentSeller.avatar_url }} style={styles.profileCenteredAvatarImg} />
               ) : (
-                <DefaultUserAvatar size={90} />
+                <DefaultUserAvatar size={78} />
               )}
             </View>
           </TouchableOpacity>
@@ -356,32 +360,110 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
           </TouchableOpacity>
         </View>
 
-        {/* 5. POSTS IN TWO/THREE COLUMNS */}
-        {myListings.length === 0 ? (
+        {/* 6. SLIM CONTENT TAB BAR (All Posts | Videos | Sold | Saved) */}
+        <View
+          style={styles.profileContentTabsRow}
+          onLayout={(e) => setGridY(e.nativeEvent.layout.y)}
+        >
+          {(
+            [
+              {
+                key: 'all',
+                activeIcon: 'grid',
+                inactiveIcon: 'grid-outline',
+                label: 'All posts',
+              },
+              {
+                key: 'videos',
+                activeIcon: 'play-circle',
+                inactiveIcon: 'play-circle-outline',
+                label: 'Videos',
+              },
+              {
+                key: 'sold',
+                activeIcon: 'checkmark-done',
+                inactiveIcon: 'checkmark-done-outline',
+                label: 'Sold items',
+              },
+              {
+                key: 'saved',
+                activeIcon: 'bookmark',
+                inactiveIcon: 'bookmark-outline',
+                label: 'Saved items',
+              },
+            ] as const
+          ).map((tab) => {
+            const isActive = activeContentTab === tab.key;
+            return (
+              <TouchableOpacity
+                key={tab.key}
+                style={[styles.profileContentTabBtn, isActive && styles.profileContentTabBtnActive]}
+                onPress={() => {
+                  triggerHaptic();
+                  setActiveContentTab(tab.key);
+                }}
+                activeOpacity={0.75}
+                accessibilityLabel={tab.label}
+              >
+                <Ionicons
+                  name={isActive ? tab.activeIcon : tab.inactiveIcon}
+                  size={22}
+                  color={isActive ? colors.textPrimary : colors.textMuted}
+                />
+              </TouchableOpacity>
+            );
+          })}
+        </View>
+
+        {/* 7. EDGE-TO-EDGE 3-COLUMN VISUAL GRID */}
+        {filteredListings.length === 0 ? (
           <View style={styles.profileEmptyPosts}>
-            <View style={styles.profileEmptyIconCircle}>
-              <Ionicons name="camera-outline" size={34} color={colors.textMuted} />
-            </View>
-            <Text style={styles.profileEmptyTitle}>No posts yet</Text>
-            <TouchableOpacity
-              style={styles.profileCreatePostBtn}
-              onPress={() => {
-                triggerHaptic();
-                onOpenPostModal();
-              }}
-              activeOpacity={0.85}
-            >
-              <Ionicons name="add" size={16} color={colors.primaryText} style={{ marginRight: 5 }} />
-              <Text style={styles.profileCreatePostBtnText}>Start Posting</Text>
-            </TouchableOpacity>
+            <Ionicons
+              name={
+                activeContentTab === 'videos'
+                  ? 'videocam-outline'
+                  : activeContentTab === 'sold'
+                  ? 'checkmark-done-outline'
+                  : activeContentTab === 'saved'
+                  ? 'bookmark-outline'
+                  : 'camera-outline'
+              }
+              size={38}
+              color={colors.textMuted}
+              style={{ marginBottom: 12 }}
+            />
+            <Text style={styles.profileEmptyTitle}>
+              {activeContentTab === 'videos'
+                ? 'No videos yet'
+                : activeContentTab === 'sold'
+                ? 'No sold items yet'
+                : activeContentTab === 'saved'
+                ? 'No saved items yet'
+                : 'No posts yet'}
+            </Text>
+            {activeContentTab === 'saved' && (
+              <Text style={styles.profileEmptySubtitle}>
+                Tap Save on any video or listing to find it here later.
+              </Text>
+            )}
+            {activeContentTab === 'all' && (
+              <TouchableOpacity
+                style={styles.profileCreatePostBtn}
+                onPress={() => {
+                  triggerHaptic();
+                  onOpenPostModal();
+                }}
+                activeOpacity={0.85}
+              >
+                <Ionicons name="add" size={16} color={colors.primaryText} style={{ marginRight: 5 }} />
+                <Text style={styles.profileCreatePostBtnText}>Start Posting</Text>
+              </TouchableOpacity>
+            )}
           </View>
         ) : (
-          <View
-            style={styles.profileGridContainer}
-            onLayout={(e) => setGridY(e.nativeEvent.layout.y)}
-          >
-            {myListings.map((item: any) => {
-              const isBoostActive = isListingBoostActive(item);
+          <View style={styles.profileGridContainer}>
+            {filteredListings.map((item: any) => {
+              const isSold = item.status === 'sold';
               const isVideo = item.media_type === 'video' || Boolean(item.video_url);
               const thumb =
                 item.thumbnail_url ||
@@ -404,86 +486,42 @@ export const ProfileTab: React.FC<ProfileTabProps> = ({
               return (
                 <TouchableOpacity
                   key={item.id}
-                  style={[styles.profileListingCard, { width: cardWidth }]}
+                  style={[styles.profileGridTile, { width: tileWidth }]}
                   onPress={() => {
                     triggerHaptic();
                     onOpenListingDetail(item);
                   }}
-                  activeOpacity={0.92}
+                  activeOpacity={0.88}
                 >
-                  {/* Top: Product Image */}
-                  <View style={styles.profileListingImageWrap}>
-                    <SkeletonImage
-                      source={{ uri: thumb }}
-                      style={styles.profileListingCardImage}
-                      contentFit="cover"
-                    />
-                    {isVideo ? (
-                      <View style={styles.profileGridVideoBadge}>
-                        <Ionicons name="play" size={11} color="#FFFFFF" style={{ marginLeft: 1 }} />
-                      </View>
-                    ) : hasMultiple ? (
-                      <View style={styles.profileGridMultiBadge}>
-                        <Ionicons name="copy-outline" size={12} color="#FFFFFF" />
-                      </View>
-                    ) : null}
-                  </View>
+                  <SkeletonImage
+                    source={{ uri: thumb }}
+                    style={styles.profileListingCardImage}
+                    contentFit="cover"
+                  />
 
-                  {/* Card Bottom Body */}
-                  <View style={styles.profileListingBody}>
-                    {/* Row 1: Name Row */}
-                    <Text style={styles.profileListingCardTitle} numberOfLines={1}>
-                      {sanitizeListingTitle(item.title, 'Product Item')}
-                    </Text>
-
-                    {/* Row 2: Price Row (Subscript TZS Currency) */}
-                    <Text style={styles.profileListingCardPrice} numberOfLines={1}>
-                      <Text style={styles.profileCardPriceCurrency}>TZS </Text>
-                      {formattedPriceNum}
-                    </Text>
-
-                    {/* Stats on Bottom Left | Duration on Bottom Right */}
-                    <View style={styles.profileCardStatsRow}>
-                      <View style={styles.profileCardStatsLeft}>
-                        <View style={styles.profileCardStatItem}>
-                          <Ionicons
-                            name="eye-outline"
-                            size={12}
-                            color={colors.textPrimary}
-                            style={{ marginRight: 3 }}
-                          />
-                          <Text style={styles.profileCardStatText}>{item.views_count || 0}</Text>
-                        </View>
-
-                        <View style={styles.profileCardStatItem}>
-                          <Ionicons
-                            name="call-outline"
-                            size={11}
-                            color={colors.textPrimary}
-                            style={{ marginRight: 3 }}
-                          />
-                          <Text style={styles.profileCardStatText}>{item.calls_count || 0}</Text>
-                        </View>
-
-                        <View style={styles.profileCardStatItem}>
-                          <Ionicons
-                            name="bag-handle-outline"
-                            size={11}
-                            color={colors.textPrimary}
-                            style={{ marginRight: 3 }}
-                          />
-                          <Text style={styles.profileCardStatText}>
-                            {item.orders_count || item.texts_count || 0}
-                          </Text>
-                        </View>
-                      </View>
-
-                      {/* Feed-Style Date on Bottom Right (e.g. 6d ago) */}
-                      <Text style={styles.profileCardDurationText}>
-                        {formatTimeAgo(item.created_at)}
-                      </Text>
+                  {isVideo ? (
+                    <View style={styles.profileGridVideoBadge}>
+                      <Ionicons name="play" size={12} color="#FFFFFF" style={{ marginLeft: 1 }} />
                     </View>
+                  ) : hasMultiple ? (
+                    <View style={styles.profileGridMultiBadge}>
+                      <Ionicons name="copy-outline" size={12} color="#FFFFFF" />
+                    </View>
+                  ) : null}
+
+                  <View style={styles.profileGridPricePill}>
+                    <Text style={styles.profileGridPriceText} numberOfLines={1}>
+                      TZS {formattedPriceNum}
+                    </Text>
                   </View>
+
+                  {isSold && (
+                    <View style={styles.profileGridSoldOverlay}>
+                      <View style={styles.profileGridSoldPill}>
+                        <Text style={styles.profileGridSoldText}>SOLD</Text>
+                      </View>
+                    </View>
+                  )}
                 </TouchableOpacity>
               );
             })}
@@ -588,18 +626,18 @@ const createStyles = (colors: ThemeColors) =>
   profileCenterSection: {
     alignItems: 'center',
     paddingHorizontal: 16,
-    marginBottom: 16,
+    marginBottom: 10,
   },
   profileAvatarStoryRing: {
-    width: 100,
-    height: 100,
-    borderRadius: 50,
+    width: 88,
+    height: 88,
+    borderRadius: 44,
     borderWidth: 2.5,
     borderColor: colors.border,
-    padding: 3.5,
+    padding: 3,
     alignItems: 'center',
     justifyContent: 'center',
-    marginBottom: 12,
+    marginBottom: 8,
   },
   profileAvatarStoryRingActive: {
     borderColor: colors.outlineStroke,
@@ -633,7 +671,7 @@ const createStyles = (colors: ThemeColors) =>
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    marginBottom: 6,
+    marginBottom: 4,
   },
   profileCenteredName: {
     fontSize: 19,
@@ -648,24 +686,24 @@ const createStyles = (colors: ThemeColors) =>
   },
   profileCenteredMetaContainer: {
     alignItems: 'center',
-    gap: 4,
-    marginBottom: 16,
+    gap: 3,
+    marginBottom: 10,
   },
   profileCenteredCategoryTag: {
     fontSize: 12,
     fontWeight: '700',
     color: colors.textMuted,
     letterSpacing: 0.4,
-    marginBottom: 2,
+    marginBottom: 1,
   },
   profileCenteredBio: {
     fontSize: 13.5,
-    fontWeight: '500',
-    color: colors.textPrimary,
+    fontWeight: '400',
+    color: colors.textSecondary,
     textAlign: 'center',
     lineHeight: 19,
-    paddingHorizontal: 14,
-    marginBottom: 4,
+    paddingHorizontal: 18,
+    marginBottom: 2,
   },
   profileCenteredCompactMetaRow: {
     flexDirection: 'row',
@@ -695,22 +733,22 @@ const createStyles = (colors: ThemeColors) =>
     alignItems: 'center',
     justifyContent: 'space-around',
     width: '100%',
-    paddingVertical: 10,
-    marginTop: 4,
+    paddingVertical: 8,
+    marginTop: 2,
   },
   profileBigStatItem: {
     alignItems: 'center',
     flex: 1,
   },
   profileBigStatNum: {
-    fontSize: 22,
+    fontSize: 20,
     fontWeight: '800',
     color: colors.textPrimary,
     letterSpacing: -0.5,
   },
   profileBigStatLabel: {
-    fontSize: 13,
-    fontWeight: '600',
+    fontSize: 12.5,
+    fontWeight: '500',
     color: colors.textSecondary,
     marginTop: 2,
   },
@@ -724,7 +762,7 @@ const createStyles = (colors: ThemeColors) =>
     alignItems: 'center',
     paddingHorizontal: 16,
     gap: 10,
-    marginBottom: 26,
+    marginBottom: 14,
   },
   profileActionBtn: {
     flex: 1,
@@ -741,26 +779,36 @@ const createStyles = (colors: ThemeColors) =>
     fontWeight: '700',
     color: colors.textPrimary,
   },
+  profileContentTabsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.bg,
+  },
+  profileContentTabBtn: {
+    flex: 1,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderBottomWidth: 2,
+    borderBottomColor: 'transparent',
+  },
+  profileContentTabBtnActive: {
+    borderBottomColor: colors.textPrimary,
+  },
   profileGridContainer: {
-    paddingHorizontal: 14,
+    paddingHorizontal: 0,
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 10,
-    paddingBottom: 16,
+    columnGap: 1.5,
+    rowGap: 1.5,
+    paddingBottom: 24,
   },
-  profileListingCard: {
-    backgroundColor: colors.cardBg,
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: colors.border,
-    overflow: 'hidden',
-    marginBottom: 10,
-  },
-  profileListingImageWrap: {
-    width: '100%',
-    aspectRatio: 1.05,
-    backgroundColor: colors.iconBg,
+  profileGridTile: {
+    aspectRatio: 0.8,
+    backgroundColor: colors.surface,
     position: 'relative',
+    overflow: 'hidden',
+    borderRadius: 0,
   },
   profileListingCardImage: {
     width: '100%',
@@ -785,24 +833,43 @@ const createStyles = (colors: ThemeColors) =>
     alignItems: 'center',
     justifyContent: 'center',
   },
-  profileListingBody: {
-    padding: 10,
+  profileGridPricePill: {
+    position: 'absolute',
+    bottom: 6,
+    left: 6,
+    maxWidth: '90%',
+    backgroundColor: 'rgba(0, 0, 0, 0.58)',
+    paddingHorizontal: 6,
+    paddingVertical: 2.5,
+    borderRadius: 5,
   },
-  profileListingCardTitle: {
-    ...POST_TYPOGRAPHY.gridTitle,
-    color: colors.textPrimary,
-    marginBottom: 3,
-  },
-  profileListingCardPrice: {
-    fontSize: 14.5,
-    fontWeight: '800',
-    color: colors.textPrimary,
-    marginBottom: 8,
-  },
-  profileCardPriceCurrency: {
-    fontSize: 10,
+  profileGridPriceText: {
+    color: '#FFFFFF',
+    fontSize: 10.5,
     fontWeight: '700',
-    color: colors.textSecondary,
+    letterSpacing: -0.1,
+  },
+  profileGridSoldOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: 'rgba(0, 0, 0, 0.36)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  profileGridSoldPill: {
+    backgroundColor: 'rgba(15, 23, 42, 0.9)',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 5,
+  },
+  profileGridSoldText: {
+    color: '#FFFFFF',
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.8,
   },
   profileCardBoostBtn: {
     height: 30,
@@ -826,52 +893,25 @@ const createStyles = (colors: ThemeColors) =>
   profileCardBoostBtnTextActive: {
     color: colors.secondaryText,
   },
-  profileCardStatsRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingTop: 5,
-    marginTop: 2,
-  },
-  profileCardStatsLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 7,
-  },
-  profileCardDurationText: {
-    fontSize: 10.5,
-    fontWeight: '500',
-    color: colors.textMuted,
-  },
-  profileCardStatItem: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  profileCardStatText: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: colors.textSecondary,
-  },
   profileEmptyPosts: {
     alignItems: 'center',
     paddingVertical: 48,
     paddingHorizontal: 24,
   },
-  profileEmptyIconCircle: {
-    width: 72,
-    height: 72,
-    borderRadius: 36,
-    borderWidth: 2,
-    borderColor: colors.border,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: 14,
-  },
   profileEmptyTitle: {
     fontSize: 18,
     fontWeight: '800',
     color: colors.textPrimary,
-    marginBottom: 18,
+    marginBottom: 10,
+  },
+  profileEmptySubtitle: {
+    fontSize: 13.5,
+    fontWeight: '400',
+    color: colors.textSecondary,
+    textAlign: 'center',
+    lineHeight: 19,
+    maxWidth: 260,
+    marginBottom: 12,
   },
   profileCreatePostBtn: {
     flexDirection: 'row',

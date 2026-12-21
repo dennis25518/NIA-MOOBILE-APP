@@ -1,5 +1,7 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
+  Keyboard,
+  Platform,
   ScrollView,
   StyleSheet,
   Text,
@@ -41,6 +43,26 @@ export const StoryStickerSheet: React.FC<StoryStickerSheetProps> = ({
 }) => {
   const insets = useSafeAreaInsets();
   const [query, setQuery] = useState('');
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
+
+  useEffect(() => {
+    if (!visible) {
+      setKeyboardHeight(0);
+      return;
+    }
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const onShow = Keyboard.addListener(showEvent, (e) => {
+      setKeyboardHeight(Math.max(0, e.endCoordinates?.height || 0));
+    });
+    const onHide = Keyboard.addListener(hideEvent, () => {
+      setKeyboardHeight(0);
+    });
+    return () => {
+      onShow.remove();
+      onHide.remove();
+    };
+  }, [visible]);
 
   const presets = useMemo<StickerPreset[]>(() => {
     const now = new Date();
@@ -248,7 +270,10 @@ export const StoryStickerSheet: React.FC<StoryStickerSheetProps> = ({
           style={styles.scrollArea}
           showsVerticalScrollIndicator={false}
           keyboardShouldPersistTaps="handled"
-          contentContainerStyle={styles.gridWrap}
+          contentContainerStyle={[
+            styles.gridWrap,
+            { paddingBottom: Platform.OS === 'ios' ? keyboardHeight + 16 : 16 },
+          ]}
         >
           {filteredPresets.map((preset) => (
             <TouchableOpacity

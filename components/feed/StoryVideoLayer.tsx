@@ -27,6 +27,7 @@ interface StoryVideoLayerProps {
   onDurationResolved?: (durationMs: number) => void;
   onMediaDimensions?: (width: number, height: number) => void;
   onBufferingChange?: (buffering: boolean) => void;
+  onProgress?: (currentTimeSec: number, durationSec: number) => void;
   onEnded?: () => void;
 }
 
@@ -50,11 +51,16 @@ export const StoryVideoLayer: React.FC<StoryVideoLayerProps> = ({
   onDurationResolved,
   onMediaDimensions,
   onBufferingChange,
+  onProgress,
   onEnded,
 }) => {
   const ownerId = useRef(allocateVideoOwnerId()).current;
   const latestStateRef = useRef({ paused, muted, loop });
   latestStateRef.current = { paused, muted, loop };
+  const onProgressRef = useRef(onProgress);
+  onProgressRef.current = onProgress;
+  const onEndedRef = useRef(onEnded);
+  onEndedRef.current = onEnded;
 
   const entry = useMemo(() => getOrCreatePooledEntry(uri), [uri]);
   const [, forceSurfaceRender] = useState(0);
@@ -108,6 +114,21 @@ export const StoryVideoLayer: React.FC<StoryVideoLayerProps> = ({
     updateVideoOwner(uri, ownerId, { paused, muted, loop });
   }, [uri, ownerId, paused, muted, loop]);
 
+  const hasProgressListener = Boolean(onProgress);
+  useEffect(() => {
+    if (!hasProgressListener) return;
+    try {
+      entry.player.timeUpdateEventInterval = paused ? 0 : 0.1;
+    } catch {}
+    return () => {
+      try {
+        if (entry.activeSurfaceOwnerId === ownerId) {
+          entry.player.timeUpdateEventInterval = 0;
+        }
+      } catch {}
+    };
+  }, [entry, ownerId, hasProgressListener, paused]);
+
   const lastRestartKeyRef = useRef(restartKey);
   useEffect(() => {
     if (lastRestartKeyRef.current === restartKey) return;
@@ -152,9 +173,22 @@ export const StoryVideoLayer: React.FC<StoryVideoLayerProps> = ({
     }
   });
 
+  useEventListener(entry.player, 'timeUpdate', ({ currentTime }) => {
+    if (
+      onProgressRef.current &&
+      entry.activeSurfaceOwnerId === ownerId &&
+      !latestStateRef.current.paused
+    ) {
+      const dur = entry.player.duration || 0;
+      if (dur > 0) {
+        onProgressRef.current(currentTime, dur);
+      }
+    }
+  });
+
   useEventListener(entry.player, 'playToEnd', () => {
-    if (!loop && entry.activeSurfaceOwnerId === ownerId) {
-      onEnded?.();
+    if (!latestStateRef.current.loop && entry.activeSurfaceOwnerId === ownerId) {
+      onEndedRef.current?.();
     }
   });
 

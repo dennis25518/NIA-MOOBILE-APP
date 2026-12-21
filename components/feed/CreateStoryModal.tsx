@@ -12,10 +12,10 @@ import {
   Dimensions,
   BackHandler,
   ActivityIndicator,
+  Keyboard,
   PanResponder,
 } from 'react-native';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
-import { KeyboardAvoidingView } from 'react-native-keyboard-controller';
 import { StatusBar } from 'expo-status-bar';
 import { Ionicons } from '@expo/vector-icons';
 import { Image } from 'expo-image';
@@ -56,6 +56,7 @@ interface CreateStoryModalProps {
   initialMediaUri?: string | null;
   initialMediaType?: 'image' | 'video';
   initialLinkedListing?: any | null;
+  initialMusicTrack?: MusicTrack | null;
   repostMode?: boolean;
   onBackToCamera?: () => void;
 }
@@ -84,6 +85,7 @@ export const CreateStoryModal: React.FC<CreateStoryModalProps> = ({
   initialMediaUri = null,
   initialMediaType,
   initialLinkedListing = null,
+  initialMusicTrack = null,
   repostMode = false,
   onBackToCamera,
 }) => {
@@ -104,12 +106,52 @@ export const CreateStoryModal: React.FC<CreateStoryModalProps> = ({
   const [draftFontSize, setDraftFontSize] = useState<number>(26);
   const [showStickerSheet, setShowStickerSheet] = useState(false);
   const [isDraggingOverlay, setIsDraggingOverlay] = useState(false);
-  const [musicTrack, setMusicTrack] = useState<MusicTrack | null>(null);
+  const [musicTrack, setMusicTrack] = useState<MusicTrack | null>(initialMusicTrack);
   const [showMusicPicker, setShowMusicPicker] = useState(false);
   const [linkedListing, setLinkedListing] = useState<any | null>(initialLinkedListing);
   const [showProductPicker, setShowProductPicker] = useState(false);
   const [repostStyle, setRepostStyle] = useState<'framed' | 'minimal'>('framed');
   const [showDiscardDialog, setShowDiscardDialog] = useState(false);
+  const [keyboardHeight, setKeyboardHeight] = useState(0);
+  const [editorLayoutHeight, setEditorLayoutHeight] = useState(0);
+  const editorBaseHeightRef = useRef(0);
+
+  useEffect(() => {
+    if (!visible) {
+      setKeyboardHeight(0);
+      return;
+    }
+    const showEvent = Platform.OS === 'ios' ? 'keyboardWillShow' : 'keyboardDidShow';
+    const hideEvent = Platform.OS === 'ios' ? 'keyboardWillHide' : 'keyboardDidHide';
+    const onShow = Keyboard.addListener(showEvent, (e) => {
+      setKeyboardHeight(Math.max(0, e.endCoordinates?.height || 0));
+    });
+    const onHide = Keyboard.addListener(hideEvent, () => {
+      setKeyboardHeight(0);
+    });
+    const onChangeFrame =
+      Platform.OS === 'ios'
+        ? Keyboard.addListener('keyboardWillChangeFrame', (e) => {
+            const winH = Dimensions.get('window').height;
+            const screenY = e.endCoordinates?.screenY ?? winH;
+            setKeyboardHeight(Math.max(0, winH - screenY));
+          })
+        : null;
+    return () => {
+      onShow.remove();
+      onHide.remove();
+      onChangeFrame?.remove();
+    };
+  }, [visible]);
+
+  const androidAlreadyResized =
+    Platform.OS === 'android' &&
+    keyboardHeight > 0 &&
+    editorBaseHeightRef.current > 0 &&
+    editorLayoutHeight > 0 &&
+    editorBaseHeightRef.current - editorLayoutHeight > keyboardHeight * 0.45;
+  const effectiveEditorKeyboardPad =
+    keyboardHeight <= 0 ? 0 : androidAlreadyResized ? 0 : keyboardHeight;
 
   const fontSizeRef = useRef(draftFontSize);
   fontSizeRef.current = draftFontSize;
@@ -187,6 +229,7 @@ export const CreateStoryModal: React.FC<CreateStoryModalProps> = ({
       if (initialLinkedListing) {
         setLinkedListing(initialLinkedListing);
       }
+      setMusicTrack(initialMusicTrack || null);
       setRepostStyle('framed');
       setShowDiscardDialog(false);
     } else if (!visible) {
@@ -205,7 +248,7 @@ export const CreateStoryModal: React.FC<CreateStoryModalProps> = ({
       setRepostStyle('framed');
       setShowDiscardDialog(false);
     }
-  }, [visible, initialMediaUri, initialMediaType, initialLinkedListing]);
+  }, [visible, initialMediaUri, initialMediaType, initialLinkedListing, initialMusicTrack]);
 
   const [isPublishing, setIsPublishing] = useState(false);
 
@@ -237,6 +280,7 @@ export const CreateStoryModal: React.FC<CreateStoryModalProps> = ({
 
   const handleCommitTextDraft = () => {
     triggerHaptic();
+    Keyboard.dismiss();
     const cleaned = draftText.trim();
     if (editingTextId) {
       if (!cleaned) {
@@ -376,10 +420,7 @@ export const CreateStoryModal: React.FC<CreateStoryModalProps> = ({
   const content = (
       <View style={styles.root}>
           {/* FULL-SCREEN 9:16 STORY STUDIO */}
-          <KeyboardAvoidingView
-            style={styles.studioContainer}
-            behavior="padding"
-          >
+          <View style={styles.studioContainer}>
             {/* Full-bleed Video or Photo Canvas (Blurred Ambient Canvas when Reposting a Listing) */}
             {mediaType === 'video' && !(repostMode && linkedListing) ? (
               <StoryVideoLayer
@@ -634,47 +675,77 @@ export const CreateStoryModal: React.FC<CreateStoryModalProps> = ({
               const sizeRatio = (draftFontSize - 18) / (42 - 18);
 
               return (
-                <View style={styles.textEditorBackdrop}>
-                  {/* Top Bar: Style Quick Controls + Done */}
-                  <View
-                    style={[
-                      styles.textEditorTopBar,
-                      { top: Math.max(insets.top, 42) },
-                    ]}
-                  >
+                <View
+                  style={[
+                    styles.textEditorBackdrop,
+                    {
+                      paddingTop: Math.max(insets.top, Platform.OS === 'ios' ? 48 : 16),
+                      paddingBottom:
+                        effectiveEditorKeyboardPad > 0
+                          ? effectiveEditorKeyboardPad + 8
+                          : Math.max(insets.bottom, 16),
+                    },
+                  ]}
+                  onLayout={(e) => {
+                    const nextH = e.nativeEvent.layout.height;
+                    setEditorLayoutHeight(nextH);
+                    if (keyboardHeight === 0 && nextH > 0) {
+                      editorBaseHeightRef.current = nextH;
+                    }
+                  }}
+                >
+                  {/* Band 1: Top Bar (Close, Style Controls, Done) */}
+                  <View style={styles.textEditorTopBar}>
                     <TouchableOpacity
                       style={styles.textToolChipBtn}
-                      onPress={cycleDraftBgStyle}
+                      onPress={() => {
+                        triggerHaptic();
+                        Keyboard.dismiss();
+                        setEditingTextId(null);
+                        setDraftText('');
+                        setIsEditingCaption(false);
+                      }}
                       activeOpacity={0.8}
+                      accessibilityLabel="Cancel text"
                     >
-                      <Text style={styles.textToolChipLabel}>
-                        {draftBgStyle === 'none'
-                          ? 'A'
-                          : draftBgStyle === 'solid'
-                          ? 'A■'
-                          : draftBgStyle === 'invert'
-                          ? 'A□'
-                          : 'A▫'}
-                      </Text>
+                      <Ionicons name="close" size={20} color="#FFFFFF" />
                     </TouchableOpacity>
 
-                    <TouchableOpacity
-                      style={styles.textToolChipBtn}
-                      onPress={cycleDraftAlign}
-                      activeOpacity={0.8}
-                    >
-                      <Ionicons
-                        name={
-                          draftAlign === 'left'
-                            ? 'reorder-three-outline'
-                            : draftAlign === 'right'
-                            ? 'menu-outline'
-                            : 'reorder-two-outline'
-                        }
-                        size={20}
-                        color="#FFFFFF"
-                      />
-                    </TouchableOpacity>
+                    <View style={styles.textEditorCenterTools}>
+                      <TouchableOpacity
+                        style={styles.textToolChipBtn}
+                        onPress={cycleDraftBgStyle}
+                        activeOpacity={0.8}
+                      >
+                        <Text style={styles.textToolChipLabel}>
+                          {draftBgStyle === 'none'
+                            ? 'A'
+                            : draftBgStyle === 'solid'
+                            ? 'A■'
+                            : draftBgStyle === 'invert'
+                            ? 'A□'
+                            : 'A▫'}
+                        </Text>
+                      </TouchableOpacity>
+
+                      <TouchableOpacity
+                        style={styles.textToolChipBtn}
+                        onPress={cycleDraftAlign}
+                        activeOpacity={0.8}
+                      >
+                        <Ionicons
+                          name={
+                            draftAlign === 'left'
+                              ? 'reorder-three-outline'
+                              : draftAlign === 'right'
+                              ? 'menu-outline'
+                              : 'reorder-two-outline'
+                          }
+                          size={20}
+                          color="#FFFFFF"
+                        />
+                      </TouchableOpacity>
+                    </View>
 
                     <TouchableOpacity
                       style={styles.textEditorDoneBtn}
@@ -685,55 +756,63 @@ export const CreateStoryModal: React.FC<CreateStoryModalProps> = ({
                     </TouchableOpacity>
                   </View>
 
-                  {/* Left-Edge Vertical Font Size Slider */}
-                  <View
-                    style={styles.sizeSliderWrap}
-                    {...fontSizePanResponder.panHandlers}
-                  >
-                    <View style={styles.sizeSliderTrack}>
-                      <View
-                        style={[
-                          styles.sizeSliderFill,
-                          { height: `${Math.round(sizeRatio * 100)}%` },
-                        ]}
-                      />
-                      <View
-                        style={[
-                          styles.sizeSliderThumb,
-                          { bottom: `${Math.max(0, Math.min(92, Math.round(sizeRatio * 88)))}%` },
-                        ]}
-                      />
+                  {/* Band 2: Workspace (Size Slider + Centered Live Input) */}
+                  <View style={styles.textEditorWorkspace}>
+                    <View
+                      style={styles.sizeSliderWrap}
+                      {...fontSizePanResponder.panHandlers}
+                    >
+                      <View style={styles.sizeSliderTrack}>
+                        <View
+                          style={[
+                            styles.sizeSliderFill,
+                            { height: `${Math.round(sizeRatio * 100)}%` },
+                          ]}
+                        />
+                        <View
+                          style={[
+                            styles.sizeSliderThumb,
+                            {
+                              bottom: `${Math.max(
+                                0,
+                                Math.min(90, Math.round(sizeRatio * 86))
+                              )}%`,
+                            },
+                          ]}
+                        />
+                      </View>
                     </View>
+
+                    <ScrollView
+                      style={{ flex: 1 }}
+                      contentContainerStyle={styles.textInputCenterArea}
+                      keyboardShouldPersistTaps="handled"
+                      showsVerticalScrollIndicator={false}
+                    >
+                      <View style={previewAppearance.boxStyle}>
+                        <TextInput
+                          style={[
+                            previewAppearance.textStyle,
+                            styles.liveStyledInput,
+                            { minWidth: 120 },
+                          ]}
+                          placeholder="Type something..."
+                          placeholderTextColor="rgba(255,255,255,0.5)"
+                          value={draftText}
+                          onChangeText={setDraftText}
+                          multiline
+                          maxLength={140}
+                          autoFocus
+                          autoCapitalize={
+                            previewAppearance.uppercase ? 'characters' : 'sentences'
+                          }
+                        />
+                      </View>
+                    </ScrollView>
                   </View>
 
-                  {/* Live Styled Text Input */}
-                  <View style={styles.textInputCenterArea}>
-                    <View style={previewAppearance.boxStyle}>
-                      <TextInput
-                        style={[
-                          previewAppearance.textStyle,
-                          styles.liveStyledInput,
-                          { minWidth: 120 },
-                        ]}
-                        placeholder="Type something..."
-                        placeholderTextColor="rgba(255,255,255,0.5)"
-                        value={draftText}
-                        onChangeText={setDraftText}
-                        multiline
-                        maxLength={140}
-                        autoFocus
-                        autoCapitalize={previewAppearance.uppercase ? 'characters' : 'sentences'}
-                      />
-                    </View>
-                  </View>
-
-                  {/* Bottom Toolbar Above Keyboard: Fonts + Color Swatches */}
-                  <View
-                    style={[
-                      styles.textEditorBottomBar,
-                      { paddingBottom: Math.max(insets.bottom, 12) },
-                    ]}
-                  >
+                  {/* Band 3: Bottom Toolbar Above Keyboard (Fonts + Color Swatches) */}
+                  <View style={styles.textEditorBottomBar}>
                     <ScrollView
                       horizontal
                       showsHorizontalScrollIndicator={false}
@@ -951,7 +1030,7 @@ export const CreateStoryModal: React.FC<CreateStoryModalProps> = ({
               }}
               heroImageUri={mediaUri}
             />
-          </KeyboardAvoidingView>
+          </View>
 
         <CenteredConfirmDialog
           inline={true}
@@ -1186,20 +1265,27 @@ const styles = StyleSheet.create({
     zIndex: 22,
   },
   textEditorBackdrop: {
-    ...StyleSheet.absoluteFill,
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    bottom: 0,
     backgroundColor: 'rgba(0, 0, 0, 0.58)',
     justifyContent: 'space-between',
     zIndex: 35,
   },
   textEditorTopBar: {
-    position: 'absolute',
-    left: 16,
-    right: 16,
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'flex-end',
-    gap: 10,
+    justifyContent: 'space-between',
+    paddingHorizontal: 16,
+    paddingBottom: 6,
     zIndex: 40,
+  },
+  textEditorCenterTools: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
   },
   textToolChipBtn: {
     width: 38,
@@ -1221,26 +1307,30 @@ const styles = StyleSheet.create({
     paddingHorizontal: 18,
     paddingVertical: 8,
     borderRadius: 20,
-    marginLeft: 4,
   },
   textEditorDoneText: {
     fontSize: 14,
     fontWeight: '800',
     color: '#0F172A',
   },
+  textEditorWorkspace: {
+    flex: 1,
+    position: 'relative',
+    justifyContent: 'center',
+  },
   sizeSliderWrap: {
     position: 'absolute',
     left: 10,
-    top: '28%',
-    width: 28,
-    height: 170,
+    top: 0,
+    bottom: 0,
+    width: 32,
     alignItems: 'center',
     justifyContent: 'center',
     zIndex: 40,
   },
   sizeSliderTrack: {
     width: 4,
-    height: 150,
+    height: 136,
     borderRadius: 2,
     backgroundColor: 'rgba(255, 255, 255, 0.28)',
     justifyContent: 'flex-end',
@@ -1263,10 +1353,12 @@ const styles = StyleSheet.create({
     shadowRadius: 4,
   },
   textInputCenterArea: {
-    flex: 1,
+    flexGrow: 1,
     alignItems: 'center',
     justifyContent: 'center',
-    paddingHorizontal: 42,
+    paddingLeft: 48,
+    paddingRight: 28,
+    paddingVertical: 12,
   },
   liveStyledInput: {
     paddingVertical: 0,
@@ -1274,6 +1366,7 @@ const styles = StyleSheet.create({
   },
   textEditorBottomBar: {
     paddingTop: 8,
+    paddingBottom: 4,
     gap: 10,
   },
   fontPresetsRow: {
@@ -1301,6 +1394,7 @@ const styles = StyleSheet.create({
   },
   colorSwatchesRow: {
     paddingHorizontal: 16,
+    paddingVertical: 4,
     gap: 10,
     alignItems: 'center',
   },

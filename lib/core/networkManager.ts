@@ -146,26 +146,35 @@ export async function resilientFetch(
   input: RequestInfo | URL,
   init?: RequestInit
 ): Promise<Response> {
-  const MAX_RETRIES = 1;
-  const TIMEOUT_MS = 12000;
+  const urlStr =
+    typeof input === 'string'
+      ? input
+      : input instanceof URL
+      ? input.toString()
+      : String((input as any)?.url || '');
+  const isEdgeFunction = urlStr.includes('/functions/v1/');
+  const isNonIdempotentDelete = urlStr.includes('/functions/v1/delete-account');
+  const maxRetries = isNonIdempotentDelete ? 0 : 1;
+  const timeoutMs = isEdgeFunction ? 30000 : 12000;
 
   let lastError: any;
 
-  for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
     try {
-      const response = await fetchWithTimeout(input, init, TIMEOUT_MS);
+      const response = await fetchWithTimeout(input, init, timeoutMs);
       networkMonitor.reportOnline();
       return response;
     } catch (err: any) {
       lastError = err;
       const transient = isNetworkError(err);
 
-      if (transient && attempt < MAX_RETRIES) {
+      if (transient && attempt < maxRetries) {
         await new Promise((resolve) => setTimeout(resolve, 650));
         continue;
       }
 
-      if (transient) {
+      const isEdgeTimeout = isEdgeFunction && err?.name === 'AbortError';
+      if (transient && !isEdgeTimeout) {
         networkMonitor.reportOffline();
       }
       throw err;

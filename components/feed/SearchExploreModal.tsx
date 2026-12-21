@@ -26,8 +26,7 @@ import * as Haptics from 'expo-haptics';
 import { SellerProfile } from '../../types/marketplace';
 import { CANONICAL_CATEGORIES, MainCategoryItem } from '../../lib/commerce/taxonomy';
 import { supabase } from '../../lib/core/supabase';
-import { sanitizeDisplayName, sanitizeListingTitle } from '../../lib/core/textNormalize';
-import { POST_TYPOGRAPHY } from '../../lib/core/typography';
+import { sanitizeDisplayName } from '../../lib/core/textNormalize';
 import {
   getCachedBlockedRelation,
   subscribeToBlockChanges,
@@ -40,11 +39,15 @@ import { VoiceCallModalPortal } from '../../lib/calls/voiceCallContext';
 import { useTheme, ThemeColors } from '../../lib/core/themeContext';
 
 const { width: SCREEN_WIDTH } = Dimensions.get('window');
-const CARD_GAP = 10;
-const CARD_HORIZONTAL_PADDING = 16;
-const PRODUCT_CARD_WIDTH = (SCREEN_WIDTH - CARD_HORIZONTAL_PADDING * 2 - CARD_GAP) / 2;
+const EXPLORE_GRID_GAP = 1.5;
+const EXPLORE_TILE_WIDTH = (SCREEN_WIDTH - EXPLORE_GRID_GAP * 2) / 3;
+const SECTION_HORIZONTAL_PADDING = 16;
 const RECENT_SEARCHES_KEY = '@nia_recent_searches_v1';
 const MAX_RECENT_SEARCHES = 8;
+
+// Session-stable seed so closing & reopening Search keeps the exact same
+// Explore products and Suggested Users until the user pulls down to refresh.
+let sessionExploreSeed = Date.now();
 
 type ResultTab = 'all' | 'products' | 'shops';
 type SortOption = 'relevant' | 'newest' | 'price_asc' | 'price_desc';
@@ -105,8 +108,8 @@ const parsePriceNum = (item: any): number => {
 
 const formatTzsPrice = (item: any): string => {
   const num = parsePriceNum(item);
-  if (num <= 0) return 'Price on request';
-  return `${num.toLocaleString()} TZS`;
+  if (num <= 0) return '';
+  return `TZS ${num.toLocaleString('en-US')}`;
 };
 
 const sanitizePostgrestTerm = (raw: string): string =>
@@ -196,13 +199,17 @@ export const SearchExploreModal: React.FC<SearchExploreModalProps> = ({
 
   // Live remote Supabase results + broader Explore discovery pool merged with local data
   const [explorePool, setExplorePool] = useState<any[]>([]);
-  const [exploreSeed, setExploreSeed] = useState<number>(() => Date.now());
+  const [exploreSeed, setExploreSeed] = useState<number>(() => sessionExploreSeed);
   const [refreshingExplore, setRefreshingExplore] = useState(false);
   const [remoteListings, setRemoteListings] = useState<any[]>([]);
   const [remoteSellers, setRemoteSellers] = useState<SellerProfile[]>([]);
   const [isSearchingRemote, setIsSearchingRemote] = useState(false);
   const searchSeqRef = useRef(0);
   const prevVisibleRef = useRef(false);
+  const hasFetchedExplorePoolRef = useRef(false);
+  const lastExploreSellerIdRef = useRef<string | undefined>(
+    currentSeller?.id ? String(currentSeller.id) : undefined
+  );
   const [isMounted, setIsMounted] = useState(visible);
   const slideAnim = useRef(new Animated.Value(visible ? 1 : 0)).current;
   const onCloseRef = useRef(onClose);
@@ -246,11 +253,17 @@ export const SearchExploreModal: React.FC<SearchExploreModalProps> = ({
     } catch {}
   }, [currentSeller?.id]);
 
-  // Hydrate recent searches & fresh Explore mix on open
+  // Hydrate recent searches & fetch Explore pool once per session/account
   useEffect(() => {
+    const sellerKey = currentSeller?.id ? String(currentSeller.id) : undefined;
+    if (lastExploreSellerIdRef.current !== sellerKey) {
+      lastExploreSellerIdRef.current = sellerKey;
+      hasFetchedExplorePoolRef.current = false;
+    }
+
     if (visible) {
-      if (!prevVisibleRef.current) {
-        setExploreSeed(Date.now());
+      if (!prevVisibleRef.current && !hasFetchedExplorePoolRef.current) {
+        hasFetchedExplorePoolRef.current = true;
         void fetchExplorePool();
       }
       prevVisibleRef.current = true;
@@ -268,7 +281,7 @@ export const SearchExploreModal: React.FC<SearchExploreModalProps> = ({
     } else {
       prevVisibleRef.current = false;
     }
-  }, [visible, fetchExplorePool]);
+  }, [visible, fetchExplorePool, currentSeller?.id]);
 
   // Right-to-left slide mount & exit animation
   useEffect(() => {
@@ -304,7 +317,8 @@ export const SearchExploreModal: React.FC<SearchExploreModalProps> = ({
   const handleRefreshExplore = useCallback(async () => {
     triggerHaptic();
     setRefreshingExplore(true);
-    setExploreSeed(Date.now());
+    sessionExploreSeed = Date.now();
+    setExploreSeed(sessionExploreSeed);
     await fetchExplorePool();
     setRefreshingExplore(false);
   }, [fetchExplorePool]);
@@ -497,9 +511,10 @@ export const SearchExploreModal: React.FC<SearchExploreModalProps> = ({
   }, [allSellers, mergedListings, remoteSellers, excludedSet]);
 
   const hasQuery = searchQuery.trim().length > 0;
-  const hasActiveFilters =
-    sortBy !== 'relevant' || verifiedOnly || selectedSearchCategory !== 'All';
+  const hasNonCategoryFilters = sortBy !== 'relevant' || verifiedOnly;
+  const hasActiveFilters = hasNonCategoryFilters || selectedSearchCategory !== 'All';
   const isExploreMode = !hasQuery && !hasActiveFilters;
+  const showCategoryStrip = !hasQuery || activeResultTab !== 'shops';
 
   // Filtered & sorted products (Explore mode hides own posts & sold items)
   const productResults = useMemo(() => {
@@ -583,18 +598,61 @@ export const SearchExploreModal: React.FC<SearchExploreModalProps> = ({
     isListingBoostActive,
   ]);
 
-  // Featured users for Explore strip (excludes self & blocked, rotates gently each visit)
+  // Track sellers with at least one active listing for Suggested Users ranking
+  const activeListingSellerIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const item of mergedListings) {
+      if (String(item?.status || '').toLowerCase() === 'sold') continue;
+      const sid = item?.seller_id || item?.sellers?.id;
+      if (sid) ids.add(String(sid));
+    }
+    return ids;
+  }, [mergedListings]);
+
+  // Featured users for Explore strip (excludes self & blocked; ranks verified/photo/active
+  // sellers first while keeping users without profile pictures included and discoverable)
   const featuredShops = useMemo(() => {
     const myId = currentSeller?.id ? String(currentSeller.id) : '';
     const eligible = mergedSellers.filter((s) => String(s.id) !== myId);
-    const verifiedPool = eligible.filter((s) => Boolean(s.is_verified));
-    const organicPool = eligible.filter((s) => !s.is_verified);
+    const hasAvatar = (s: SellerProfile) =>
+      Boolean(s.avatar_url && String(s.avatar_url).trim().length > 0);
+    const hasActivePost = (s: SellerProfile) => activeListingSellerIds.has(String(s.id));
+
+    const verifiedWithAvatar: SellerProfile[] = [];
+    const verifiedNoAvatar: SellerProfile[] = [];
+    const photoAndActive: SellerProfile[] = [];
+    const photoOnly: SellerProfile[] = [];
+    const activeNoPhoto: SellerProfile[] = [];
+    const otherNoPhoto: SellerProfile[] = [];
+
+    for (const s of eligible) {
+      const verified = Boolean(s.is_verified);
+      const avatar = hasAvatar(s);
+      const active = hasActivePost(s);
+      if (verified && avatar) {
+        verifiedWithAvatar.push(s);
+      } else if (verified) {
+        verifiedNoAvatar.push(s);
+      } else if (avatar && active) {
+        photoAndActive.push(s);
+      } else if (avatar) {
+        photoOnly.push(s);
+      } else if (active) {
+        activeNoPhoto.push(s);
+      } else {
+        otherNoPhoto.push(s);
+      }
+    }
 
     return [
-      ...seededShuffle(verifiedPool, exploreSeed + 7),
-      ...seededShuffle(organicPool, exploreSeed + 19),
-    ].slice(0, 12);
-  }, [mergedSellers, currentSeller?.id, exploreSeed]);
+      ...seededShuffle(verifiedWithAvatar, exploreSeed + 7),
+      ...seededShuffle(verifiedNoAvatar, exploreSeed + 11),
+      ...seededShuffle(photoAndActive, exploreSeed + 19),
+      ...seededShuffle(photoOnly, exploreSeed + 29),
+      ...seededShuffle(activeNoPhoto, exploreSeed + 37),
+      ...seededShuffle(otherNoPhoto, exploreSeed + 43),
+    ].slice(0, 18);
+  }, [mergedSellers, currentSeller?.id, exploreSeed, activeListingSellerIds]);
 
   // Matching shops for Search Results
   const shopResults = useMemo(() => {
@@ -735,76 +793,57 @@ export const SearchExploreModal: React.FC<SearchExploreModalProps> = ({
 
   const renderProductCard = (item: any) => {
     const isVideo = item.media_type === 'video' || Boolean(item.video_url);
+    const hasMultiple = !isVideo && Array.isArray(item.images) && item.images.length > 1;
     const isBoosted = isListingBoostActive(item);
     const isSold = String(item.status || '').toLowerCase() === 'sold';
     const thumb = getListingThumb(item);
-    const sellerName = sanitizeDisplayName(item.sellers?.full_name, '');
-    const shortLocation = String(item.location || item.sellers?.location || '')
-      .split(',')[0]
-      .trim();
+    const priceLabel = formatTzsPrice(item);
 
     return (
       <TouchableOpacity
         key={String(item.id)}
-        style={styles.productCard}
+        style={styles.exploreGridTile}
         onPress={() => handleOpenProduct(item)}
-        activeOpacity={0.86}
+        activeOpacity={0.88}
       >
-        <View style={styles.productMediaWrap}>
-          <Image
-            source={{ uri: thumb }}
-            style={styles.productImage}
-            contentFit="cover"
-            cachePolicy="memory-disk"
-          />
+        <Image
+          source={{ uri: thumb }}
+          style={styles.exploreTileImage}
+          contentFit="cover"
+          cachePolicy="memory-disk"
+        />
 
-          {isSold ? (
-            <View style={[styles.statusBadge, styles.soldBadge]}>
-              <Text style={styles.statusBadgeText}>Sold</Text>
-            </View>
-          ) : isBoosted ? (
-            <View style={[styles.statusBadge, styles.boostBadge]}>
-              <Ionicons name="flash" size={10} color="#FFFFFF" style={{ marginRight: 3 }} />
-              <Text style={styles.statusBadgeText}>Boosted</Text>
-            </View>
-          ) : null}
+        {!isSold && isBoosted && (
+          <View style={styles.exploreBoostBadge}>
+            <Ionicons name="flash" size={11} color="#FFFFFF" />
+          </View>
+        )}
 
-          {isVideo && (
-            <View style={styles.videoBadge}>
-              <Ionicons name="play" size={11} color="#FFFFFF" style={{ marginLeft: 1 }} />
-            </View>
-          )}
-        </View>
+        {isVideo ? (
+          <View style={styles.exploreVideoBadge}>
+            <Ionicons name="play" size={12} color="#FFFFFF" style={{ marginLeft: 1 }} />
+          </View>
+        ) : hasMultiple ? (
+          <View style={styles.exploreMultiBadge}>
+            <Ionicons name="copy-outline" size={12} color="#FFFFFF" />
+          </View>
+        ) : null}
 
-        <View style={styles.productInfo}>
-          <Text style={styles.productTitle} numberOfLines={1}>
-            {sanitizeListingTitle(item.title, 'Untitled Product')}
-          </Text>
-          <Text style={styles.productPrice} numberOfLines={1}>
-            {formatTzsPrice(item)}
-          </Text>
-          {(shortLocation || sellerName) && (
-            <View style={styles.productMetaRow}>
-              {shortLocation ? (
-                <>
-                  <Ionicons
-                    name="location-outline"
-                    size={11}
-                    color={colors.textMuted}
-                    style={{ marginRight: 2 }}
-                  />
-                  <Text style={styles.productMetaText} numberOfLines={1}>
-                    {shortLocation}
-                  </Text>
-                </>
-              ) : (
-                <Text style={styles.productMetaText} numberOfLines={1}>
-                  {sellerName}
-                </Text>
-              )}
+        {!isSold && priceLabel ? (
+          <View style={styles.explorePricePill}>
+            <Text style={styles.explorePriceText} numberOfLines={1}>
+              {priceLabel}
+            </Text>
+          </View>
+        ) : null}
+
+        {isSold && (
+          <View style={styles.exploreSoldOverlay}>
+            <View style={styles.exploreSoldPill}>
+              <Text style={styles.exploreSoldText}>SOLD</Text>
             </View>
-          )}
-        </View>
+          </View>
+        )}
       </TouchableOpacity>
     );
   };
@@ -913,7 +952,7 @@ export const SearchExploreModal: React.FC<SearchExploreModalProps> = ({
           ]}
         >
         {/* 1. TOP SEARCH BAR + FILTER BUTTON */}
-        <View style={[styles.topBar, !hasQuery && styles.topBarWithBorder]}>
+        <View style={[styles.topBar, !hasQuery && !showCategoryStrip && styles.topBarWithBorder]}>
           <TouchableOpacity
             style={styles.backBtn}
             onPress={() => {
@@ -1007,6 +1046,88 @@ export const SearchExploreModal: React.FC<SearchExploreModalProps> = ({
                 </TouchableOpacity>
               );
             })}
+          </View>
+        )}
+
+        {/* 3. 1-TAP HORIZONTAL CATEGORY STRIP */}
+        {showCategoryStrip && (
+          <View
+            style={[
+              styles.categoryStripWrap,
+              !hasQuery && styles.categoryStripWithBorder,
+            ]}
+          >
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
+              contentContainerStyle={styles.categoryStripContent}
+            >
+              <TouchableOpacity
+                style={[
+                  styles.stripCategoryPill,
+                  selectedSearchCategory === 'All' && styles.stripCategoryPillActive,
+                ]}
+                onPress={() => {
+                  triggerHaptic();
+                  setSelectedSearchCategory('All');
+                }}
+                activeOpacity={0.8}
+              >
+                <Ionicons
+                  name="apps-outline"
+                  size={13}
+                  color={
+                    selectedSearchCategory === 'All'
+                      ? colors.primaryText
+                      : colors.textSecondary
+                  }
+                  style={{ marginRight: 5 }}
+                />
+                <Text
+                  style={[
+                    styles.stripCategoryPillText,
+                    selectedSearchCategory === 'All' && styles.stripCategoryPillTextActive,
+                  ]}
+                >
+                  All
+                </Text>
+              </TouchableOpacity>
+
+              {CANONICAL_CATEGORIES.map((cat) => {
+                const matched = findCanonicalCategory(selectedSearchCategory);
+                const isSelected = matched?.id === cat.id;
+                return (
+                  <TouchableOpacity
+                    key={cat.id}
+                    style={[
+                      styles.stripCategoryPill,
+                      isSelected && styles.stripCategoryPillActive,
+                    ]}
+                    onPress={() => {
+                      triggerHaptic();
+                      setSelectedSearchCategory(isSelected ? 'All' : cat.id);
+                    }}
+                    activeOpacity={0.8}
+                  >
+                    <Ionicons
+                      name={cat.icon as keyof typeof Ionicons.glyphMap}
+                      size={13}
+                      color={isSelected ? colors.primaryText : colors.textSecondary}
+                      style={{ marginRight: 5 }}
+                    />
+                    <Text
+                      style={[
+                        styles.stripCategoryPillText,
+                        isSelected && styles.stripCategoryPillTextActive,
+                      ]}
+                    >
+                      {getShortCategoryLabel(cat.label)}
+                    </Text>
+                  </TouchableOpacity>
+                );
+              })}
+            </ScrollView>
           </View>
         )}
 
@@ -1134,26 +1255,9 @@ export const SearchExploreModal: React.FC<SearchExploreModalProps> = ({
             </View>
           )}
 
-          {/* ACTIVE FILTER CHIPS WHEN FILTERS OR CATEGORY APPLIED */}
-          {!isExploreMode && hasActiveFilters && (
+          {/* ACTIVE FILTER CHIPS WHEN SORT OR VERIFIED FILTER APPLIED */}
+          {!isExploreMode && hasNonCategoryFilters && (
             <View style={styles.activeSummaryRow}>
-              {selectedSearchCategory !== 'All' && (
-                <TouchableOpacity
-                  style={styles.summaryPill}
-                  onPress={() => {
-                    triggerHaptic();
-                    setSelectedSearchCategory('All');
-                  }}
-                >
-                  <Text style={styles.summaryPillText}>
-                    {(() => {
-                      const cat = findCanonicalCategory(selectedSearchCategory);
-                      return cat ? getShortCategoryLabel(cat.label) : selectedSearchCategory;
-                    })()}
-                  </Text>
-                  <Ionicons name="close" size={13} color={colors.textPrimary} style={{ marginLeft: 4 }} />
-                </TouchableOpacity>
-              )}
               {sortBy !== 'relevant' && (
                 <TouchableOpacity
                   style={styles.summaryPill}
@@ -1624,6 +1728,42 @@ const createStyles = (colors: ThemeColors, isDark: boolean) =>
       borderRadius: 3.5,
       backgroundColor: '#EF4444',
     },
+    categoryStripWrap: {
+      backgroundColor: colors.bg,
+      paddingTop: 2,
+      paddingBottom: 10,
+    },
+    categoryStripWithBorder: {
+      borderBottomWidth: StyleSheet.hairlineWidth,
+      borderBottomColor: colors.borderSubtle,
+    },
+    categoryStripContent: {
+      paddingHorizontal: SECTION_HORIZONTAL_PADDING,
+      gap: 8,
+    },
+    stripCategoryPill: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      paddingHorizontal: 11,
+      paddingVertical: 6,
+      borderRadius: 999,
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.border,
+    },
+    stripCategoryPillActive: {
+      backgroundColor: colors.primaryBg,
+      borderColor: colors.primaryBg,
+    },
+    stripCategoryPillText: {
+      fontSize: 12.5,
+      fontWeight: '600',
+      color: colors.textSecondary,
+    },
+    stripCategoryPillTextActive: {
+      color: colors.primaryText,
+      fontWeight: '700',
+    },
     filterCategoryGrid: {
       flexDirection: 'row',
       flexWrap: 'wrap',
@@ -1688,7 +1828,7 @@ const createStyles = (colors: ThemeColors, isDark: boolean) =>
       flexDirection: 'row',
       alignItems: 'center',
       justifyContent: 'space-between',
-      paddingHorizontal: CARD_HORIZONTAL_PADDING,
+      paddingHorizontal: SECTION_HORIZONTAL_PADDING,
       marginBottom: 10,
     },
     sectionTitle: {
@@ -1708,7 +1848,7 @@ const createStyles = (colors: ThemeColors, isDark: boolean) =>
       color: colors.textMuted,
     },
     recentChipsRow: {
-      paddingHorizontal: CARD_HORIZONTAL_PADDING,
+      paddingHorizontal: SECTION_HORIZONTAL_PADDING,
       gap: 8,
     },
     recentChip: {
@@ -1735,7 +1875,7 @@ const createStyles = (colors: ThemeColors, isDark: boolean) =>
       color: colors.textPrimary,
     },
     shopsStripContent: {
-      paddingHorizontal: CARD_HORIZONTAL_PADDING,
+      paddingHorizontal: SECTION_HORIZONTAL_PADDING,
       gap: 14,
     },
     shopBubbleCard: {
@@ -1785,7 +1925,7 @@ const createStyles = (colors: ThemeColors, isDark: boolean) =>
       flexDirection: 'row',
       alignItems: 'center',
       flexWrap: 'wrap',
-      paddingHorizontal: CARD_HORIZONTAL_PADDING,
+      paddingHorizontal: SECTION_HORIZONTAL_PADDING,
       marginBottom: 14,
       gap: 8,
     },
@@ -1814,7 +1954,7 @@ const createStyles = (colors: ThemeColors, isDark: boolean) =>
       color: colors.danger,
     },
     shopsListCard: {
-      marginHorizontal: CARD_HORIZONTAL_PADDING,
+      marginHorizontal: SECTION_HORIZONTAL_PADDING,
       backgroundColor: colors.cardBg,
       borderWidth: 1,
       borderColor: colors.border,
@@ -1886,83 +2026,89 @@ const createStyles = (colors: ThemeColors, isDark: boolean) =>
     productsGrid: {
       flexDirection: 'row',
       flexWrap: 'wrap',
-      paddingHorizontal: CARD_HORIZONTAL_PADDING,
-      gap: CARD_GAP,
+      paddingHorizontal: 0,
+      columnGap: EXPLORE_GRID_GAP,
+      rowGap: EXPLORE_GRID_GAP,
     },
-    productCard: {
-      width: PRODUCT_CARD_WIDTH,
-      backgroundColor: colors.cardBg,
-      borderRadius: 14,
-      borderWidth: 1,
-      borderColor: colors.borderSubtle,
-      overflow: 'hidden',
-    },
-    productMediaWrap: {
-      width: '100%',
-      aspectRatio: 4 / 4.6,
+    exploreGridTile: {
+      width: EXPLORE_TILE_WIDTH,
+      aspectRatio: 0.8,
       backgroundColor: colors.surface,
       position: 'relative',
+      overflow: 'hidden',
+      borderRadius: 0,
     },
-    productImage: {
+    exploreTileImage: {
       width: '100%',
       height: '100%',
     },
-    statusBadge: {
+    exploreBoostBadge: {
       position: 'absolute',
-      top: 8,
-      left: 8,
-      flexDirection: 'row',
-      alignItems: 'center',
-      paddingHorizontal: 8,
-      paddingVertical: 3,
-      borderRadius: 999,
-    },
-    boostBadge: {
-      backgroundColor: 'rgba(15, 23, 42, 0.82)',
-    },
-    soldBadge: {
-      backgroundColor: 'rgba(220, 38, 38, 0.88)',
-    },
-    statusBadgeText: {
-      fontSize: 10.5,
-      fontWeight: '700',
-      color: '#FFFFFF',
-    },
-    videoBadge: {
-      position: 'absolute',
-      top: 8,
-      right: 8,
-      width: 24,
-      height: 24,
-      borderRadius: 12,
-      backgroundColor: 'rgba(0, 0, 0, 0.6)',
+      top: 6,
+      left: 6,
+      width: 20,
+      height: 20,
+      borderRadius: 10,
+      backgroundColor: 'rgba(0, 0, 0, 0.58)',
       alignItems: 'center',
       justifyContent: 'center',
     },
-    productInfo: {
-      paddingHorizontal: 10,
-      paddingVertical: 9,
-    },
-    productTitle: {
-      ...POST_TYPOGRAPHY.gridTitle,
-      color: colors.textPrimary,
-      marginBottom: 3,
-    },
-    productPrice: {
-      fontSize: 14,
-      fontWeight: '800',
-      color: colors.textPrimary,
-      letterSpacing: -0.2,
-    },
-    productMetaRow: {
-      flexDirection: 'row',
+    exploreVideoBadge: {
+      position: 'absolute',
+      top: 6,
+      right: 6,
+      width: 22,
+      height: 22,
+      borderRadius: 11,
+      backgroundColor: 'rgba(0, 0, 0, 0.62)',
       alignItems: 'center',
-      marginTop: 4,
+      justifyContent: 'center',
     },
-    productMetaText: {
-      fontSize: 11,
-      color: colors.textMuted,
-      flexShrink: 1,
+    exploreMultiBadge: {
+      position: 'absolute',
+      top: 6,
+      right: 6,
+      backgroundColor: 'rgba(0, 0, 0, 0.5)',
+      borderRadius: 4,
+      padding: 3,
+    },
+    explorePricePill: {
+      position: 'absolute',
+      bottom: 6,
+      left: 6,
+      maxWidth: '90%',
+      backgroundColor: 'rgba(0, 0, 0, 0.58)',
+      paddingHorizontal: 6,
+      paddingVertical: 2.5,
+      borderRadius: 5,
+    },
+    explorePriceText: {
+      color: '#FFFFFF',
+      fontSize: 10.5,
+      fontWeight: '700',
+      letterSpacing: -0.1,
+    },
+    exploreSoldOverlay: {
+      position: 'absolute',
+      top: 0,
+      right: 0,
+      bottom: 0,
+      left: 0,
+      backgroundColor: 'rgba(0, 0, 0, 0.36)',
+      alignItems: 'center',
+      justifyContent: 'center',
+    },
+    exploreSoldPill: {
+      backgroundColor: 'rgba(15, 23, 42, 0.9)',
+      paddingHorizontal: 8,
+      paddingVertical: 3,
+      borderRadius: 5,
+    },
+    exploreSoldText: {
+      color: '#FFFFFF',
+      fontSize: 10,
+      fontWeight: '800',
+      letterSpacing: 0.8,
     },
     emptyBox: {
       alignItems: 'center',

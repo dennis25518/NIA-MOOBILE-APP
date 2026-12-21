@@ -1,13 +1,17 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { Alert } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 import { supabase } from '../lib/core/supabase';
 import { clearBlockCache } from '../lib/auth/blockService';
 import {
   AccountSwitchResult,
+  clearDeletedAccountLocalData,
   getSavedAccounts,
+  pruneDeletedSavedAccounts,
   removeSavedAccount,
   SavedAccountEntry,
   subscribeToSavedAccounts,
+  switchToNextLiveAccount,
   switchToSavedAccount,
   syncCurrentSessionToVault,
   updateSavedAccountProfile,
@@ -37,6 +41,10 @@ export default function IndexRoute() {
   const [addAccountPrefillPhone, setAddAccountPrefillPhone] = useState<string | null>(null);
   const [pendingNotificationPayload, setPendingNotificationPayload] =
     useState<NotificationTapPayload | null>(null);
+  const [accountDeletedNotice, setAccountDeletedNotice] = useState<{
+    deletedName: string;
+    switchedToName: string;
+  } | null>(null);
 
   const isSwitchingAccountRef = useRef(false);
   const isAddingAccountRef = useRef(false);
@@ -80,6 +88,7 @@ export default function IndexRoute() {
           setHasSeenOnboarding(true);
           AsyncStorage.setItem(ONBOARDING_SEEN_KEY, 'true').catch(() => {});
           void registerDevicePushTokensForAccounts(updatedVault.map((a) => a.userId));
+          void pruneDeletedSavedAccounts();
           return;
         }
       }
@@ -87,7 +96,8 @@ export default function IndexRoute() {
       if (vaultAccounts.length > 0) {
         isSwitchingAccountRef.current = true;
         try {
-          for (const entry of vaultAccounts) {
+          const liveAccounts = await pruneDeletedSavedAccounts();
+          for (const entry of liveAccounts) {
             const res = await switchToSavedAccount(entry.userId);
             if (res.success && res.seller) {
               setActiveSeller(res.seller);
@@ -134,7 +144,24 @@ export default function IndexRoute() {
 
       if (event === 'SIGNED_OUT' || !session) {
         if (!isSwitchingAccountRef.current && !isAddingAccountRef.current) {
-          setActiveSeller(null);
+          isSwitchingAccountRef.current = true;
+          try {
+            const leavingId = activeSellerRef.current?.id
+              ? String(activeSellerRef.current.id)
+              : '';
+            const nextLive = await switchToNextLiveAccount(leavingId);
+            if (nextLive?.seller) {
+              setSavedAccounts(nextLive.remainingAccounts);
+              void registerDevicePushTokensForAccounts(
+                nextLive.remainingAccounts.map((a) => a.userId)
+              );
+              setActiveSeller(nextLive.seller);
+            } else {
+              setActiveSeller(null);
+            }
+          } finally {
+            isSwitchingAccountRef.current = false;
+          }
         }
       }
     });
@@ -248,6 +275,54 @@ export default function IndexRoute() {
     }
   }, []);
 
+  const handleAccountDeleted = useCallback(
+    async (deletedUserId: string, deletedAccountName?: string) => {
+      const uid = String(deletedUserId || activeSellerRef.current?.id || '').trim();
+      const deletedName = deletedAccountName?.trim() || 'Your account';
+      setHasSeenOnboarding(true);
+      AsyncStorage.setItem(ONBOARDING_SEEN_KEY, 'true').catch(() => {});
+      isSwitchingAccountRef.current = true;
+
+      try {
+        if (uid) {
+          await clearDeletedAccountLocalData(uid);
+        }
+
+        try {
+          await supabase.auth.signOut({ scope: 'local' });
+        } catch (e) {
+          console.warn('Local sign out after delete warning:', e);
+        }
+
+        clearBlockCache();
+
+        const nextLive = await switchToNextLiveAccount(uid);
+        if (nextLive?.seller) {
+          setSavedAccounts(nextLive.remainingAccounts);
+          void registerDevicePushTokensForAccounts(
+            nextLive.remainingAccounts.map((a) => a.userId)
+          );
+          setAccountDeletedNotice({
+            deletedName,
+            switchedToName: nextLive.seller.full_name || 'your other account',
+          });
+          setActiveSeller(nextLive.seller);
+          return;
+        }
+
+        setSavedAccounts(await getSavedAccounts());
+        setActiveSeller(null);
+        Alert.alert(
+          'Account deleted',
+          `${deletedName} and its listings have been permanently deleted.`
+        );
+      } finally {
+        isSwitchingAccountRef.current = false;
+      }
+    },
+    []
+  );
+
   const handleProfileUpdatedInVault = useCallback((updatedSeller: any) => {
     if (updatedSeller) {
       void updateSavedAccountProfile(updatedSeller);
@@ -303,6 +378,9 @@ export default function IndexRoute() {
             key={activeSeller.id}
             seller={activeSeller}
             onSignOut={handleSignOut}
+            onAccountDeleted={handleAccountDeleted}
+            accountDeletedNotice={accountDeletedNotice}
+            onDismissAccountDeletedNotice={() => setAccountDeletedNotice(null)}
             savedAccounts={savedAccounts}
             onSwitchAccount={handleSwitchAccount}
             onStartAddAccount={(options) => {

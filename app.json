@@ -6,7 +6,7 @@
     "orientation": "portrait",
     "icon": "./assets/icons/icon.png",
     "scheme": "nia",
-    "userInterfaceStyle": "light",
+    "userInterfaceStyle": "automatic",
     "backgroundColor": "#FFFFFF",
     "ios": {
       "supportsTablet": true,

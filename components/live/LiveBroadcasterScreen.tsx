@@ -56,6 +56,41 @@ import { DefaultUserAvatar } from '../common/DefaultUserAvatar';
 import { CenteredConfirmDialog } from '../common/CenteredConfirmDialog';
 import { ModalOfflinePill } from '../common/ModalOfflinePill';
 import { LiveCoHostRail } from './LiveCoHostRail';
+import { HostAuctionDrawer } from './HostAuctionDrawer';
+import { LiveAuctionStageCard } from './LiveAuctionStageCard';
+import {
+  cancelLiveAuction,
+  computeRemainingSeconds,
+  fetchStreamAuctions,
+  finalizeLiveAuction,
+  formatLiveTzs,
+  LiveAuctionRecord,
+  startLiveAuction,
+  startLiveBuyNow,
+  subscribeToStreamAuctions,
+  summarizeLiveSales,
+} from '../../lib/live/liveAuctionService';
+
+type QueuedLiveSaleItem =
+  | {
+      mode: 'auction';
+      title: string;
+      startingPriceTzs: number;
+      minIncrementTzs: number;
+      durationSec: number;
+      listingId?: string | null;
+      imageUrl?: string | null;
+      category?: string | null;
+    }
+  | {
+      mode: 'buy_now';
+      title: string;
+      priceTzs: number;
+      quantity: number;
+      listingId?: string | null;
+      imageUrl?: string | null;
+      category?: string | null;
+    };
 
 const { height: SCREEN_HEIGHT } = Dimensions.get('window');
 const NIA_APP_ICON = require('../../assets/icons/icon.png');
@@ -145,6 +180,7 @@ export const LiveBroadcasterScreen: React.FC<LiveBroadcasterScreenProps> = ({
   const [isMicMuted, setIsMicMuted] = useState(false);
   const [streamTitle, setStreamTitle] = useState('');
   const [pinnedListing, setPinnedListing] = useState<any | null>(null);
+  const [queuedSetupItem, setQueuedSetupItem] = useState<QueuedLiveSaleItem | null>(null);
   const [showPinPicker, setShowPinPicker] = useState(false);
   const [showCoHostSheet, setShowCoHostSheet] = useState(false);
   const [coHostSearch, setCoHostSearch] = useState('');
@@ -161,6 +197,14 @@ export const LiveBroadcasterScreen: React.FC<LiveBroadcasterScreenProps> = ({
   const [engineMode, setEngineMode] = useState<'livekit' | 'preview'>('preview');
   const [localVideoTrack, setLocalVideoTrack] = useState<any | null>(null);
   const [remoteVideoTracks, setRemoteVideoTracks] = useState<Record<string, any>>({});
+  const [activeAuction, setActiveAuction] = useState<LiveAuctionRecord | null>(null);
+  const [sessionAuctions, setSessionAuctions] = useState<LiveAuctionRecord[]>([]);
+  const [auctionRemainingSec, setAuctionRemainingSec] = useState<number>(0);
+  const [antiSnipeFlash, setAntiSnipeFlash] = useState(false);
+  const [isStartingAuction, setIsStartingAuction] = useState(false);
+  const finalizedAuctionIdRef = useRef<string | null>(null);
+  const antiSnipeTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const prevEndsAtRef = useRef<{ id: string; endsAtMs: number; bids: number } | null>(null);
 
   const activeStreamRef = useRef<LiveStreamRecord | null>(null);
   activeStreamRef.current = activeStream;
@@ -199,6 +243,7 @@ export const LiveBroadcasterScreen: React.FC<LiveBroadcasterScreenProps> = ({
     setIsMicMuted(false);
     setStreamTitle('');
     setPinnedListing(null);
+    setQueuedSetupItem(null);
     setShowPinPicker(false);
     setShowCoHostSheet(false);
     setCoHostSearch('');
@@ -214,6 +259,13 @@ export const LiveBroadcasterScreen: React.FC<LiveBroadcasterScreenProps> = ({
     setEngineMode('preview');
     setLocalVideoTrack(null);
     setRemoteVideoTracks({});
+    setActiveAuction(null);
+    setSessionAuctions([]);
+    setAuctionRemainingSec(0);
+    setAntiSnipeFlash(false);
+    setIsStartingAuction(false);
+    finalizedAuctionIdRef.current = null;
+    prevEndsAtRef.current = null;
 
     if (!camPermission?.granted) {
       void requestCamPermission();
@@ -222,6 +274,105 @@ export const LiveBroadcasterScreen: React.FC<LiveBroadcasterScreenProps> = ({
       void requestMicPermission();
     }
   }, [visible]);
+
+  useEffect(() => {
+    if (!visible || stage !== 'live' || !activeStream?.id) return;
+    let active = true;
+
+    void fetchStreamAuctions(activeStream.id).then((list) => {
+      if (!active) return;
+      setSessionAuctions(list);
+      const currentActive = list.find((a) => a.status === 'active') || null;
+      if (currentActive) {
+        setActiveAuction(currentActive);
+        setAuctionRemainingSec(computeRemainingSeconds(currentActive.ends_at));
+      }
+    });
+
+    const unsub = subscribeToStreamAuctions(activeStream.id, (record) => {
+      if (!active) return;
+      setSessionAuctions((prev) => {
+        const idx = prev.findIndex((a) => String(a.id) === String(record.id));
+        if (idx === -1) return [record, ...prev];
+        const copy = [...prev];
+        copy[idx] = record;
+        return copy;
+      });
+
+      if (record.status === 'cancelled') {
+        setActiveAuction((prev) =>
+          prev && String(prev.id) === String(record.id) ? null : prev
+        );
+        return;
+      }
+
+      if (
+        record.mode === 'auction' &&
+        record.status === 'active' &&
+        record.ends_at
+      ) {
+        const nextMs = new Date(record.ends_at).getTime();
+        const prevMeta = prevEndsAtRef.current;
+        if (
+          prevMeta &&
+          prevMeta.id === String(record.id) &&
+          record.bids_count > prevMeta.bids &&
+          nextMs > prevMeta.endsAtMs + 400
+        ) {
+          setAntiSnipeFlash(true);
+          if (antiSnipeTimerRef.current) clearTimeout(antiSnipeTimerRef.current);
+          antiSnipeTimerRef.current = setTimeout(() => setAntiSnipeFlash(false), 1800);
+        }
+        prevEndsAtRef.current = {
+          id: String(record.id),
+          endsAtMs: nextMs,
+          bids: record.bids_count,
+        };
+      }
+
+      setActiveAuction((prev) => {
+        if (!prev || String(prev.id) === String(record.id) || record.status === 'active') {
+          return record;
+        }
+        return prev;
+      });
+    });
+
+    return () => {
+      active = false;
+      unsub();
+      if (antiSnipeTimerRef.current) clearTimeout(antiSnipeTimerRef.current);
+    };
+  }, [visible, stage, activeStream?.id]);
+
+  useEffect(() => {
+    if (!activeAuction || activeAuction.mode !== 'auction' || activeAuction.status !== 'active') {
+      setAuctionRemainingSec(0);
+      return;
+    }
+    const tick = () => {
+      const rem = computeRemainingSeconds(activeAuction.ends_at);
+      setAuctionRemainingSec(rem);
+      if (
+        rem <= 0 &&
+        finalizedAuctionIdRef.current !== String(activeAuction.id)
+      ) {
+        finalizedAuctionIdRef.current = String(activeAuction.id);
+        void finalizeLiveAuction({
+          auction: activeAuction,
+          actorSellerId: currentSeller?.id ? String(currentSeller.id) : null,
+        });
+      }
+    };
+    tick();
+    const timer = setInterval(tick, 250);
+    return () => clearInterval(timer);
+  }, [activeAuction, currentSeller?.id]);
+
+  const salesSummary = useMemo(
+    () => summarizeLiveSales(sessionAuctions),
+    [sessionAuctions]
+  );
 
   useEffect(() => {
     if (!visible || stage !== 'live') return;
@@ -515,6 +666,52 @@ export const LiveBroadcasterScreen: React.FC<LiveBroadcasterScreenProps> = ({
       setStage('live');
       triggerHaptic(Haptics.ImpactFeedbackStyle.Heavy);
 
+      if (queuedSetupItem && currentSeller?.id) {
+        const queued = queuedSetupItem;
+        setQueuedSetupItem(null);
+        void (async () => {
+          const res =
+            queued.mode === 'auction'
+              ? await startLiveAuction({
+                  streamId: setupRes.stream.id,
+                  hostSellerId: String(currentSeller.id),
+                  title: queued.title,
+                  startingPriceTzs: queued.startingPriceTzs,
+                  minIncrementTzs: queued.minIncrementTzs,
+                  durationSec: queued.durationSec,
+                  listingId: queued.listingId,
+                  imageUrl: queued.imageUrl,
+                  category: queued.category,
+                })
+              : await startLiveBuyNow({
+                  streamId: setupRes.stream.id,
+                  hostSellerId: String(currentSeller.id),
+                  title: queued.title,
+                  priceTzs: queued.priceTzs,
+                  quantity: queued.quantity,
+                  listingId: queued.listingId,
+                  imageUrl: queued.imageUrl,
+                  category: queued.category,
+                });
+          if (res.ok && res.auction) {
+            finalizedAuctionIdRef.current = null;
+            prevEndsAtRef.current = res.auction.ends_at
+              ? {
+                  id: String(res.auction.id),
+                  endsAtMs: new Date(res.auction.ends_at).getTime(),
+                  bids: 0,
+                }
+              : null;
+            setActiveAuction(res.auction);
+            setAuctionRemainingSec(computeRemainingSeconds(res.auction.ends_at));
+            setSessionAuctions((prev) => [
+              res.auction!,
+              ...prev.filter((a) => String(a.id) !== String(res.auction!.id)),
+            ]);
+          }
+        })();
+      }
+
       void notifyFollowersGoingLive({
         hostSeller: currentSeller,
         streamId: setupRes.stream.id,
@@ -556,6 +753,16 @@ export const LiveBroadcasterScreen: React.FC<LiveBroadcasterScreenProps> = ({
     setRemoteVideoTracks({});
 
     if (stream?.id) {
+      if (activeAuction?.status === 'active') {
+        if (activeAuction.mode === 'auction') {
+          await finalizeLiveAuction({
+            auction: activeAuction,
+            actorSellerId: currentSeller?.id ? String(currentSeller.id) : null,
+          });
+        } else {
+          await cancelLiveAuction(activeAuction.id);
+        }
+      }
       await endLiveStream(stream.id);
       onStreamEnded?.(stream.id);
     }
@@ -593,6 +800,90 @@ export const LiveBroadcasterScreen: React.FC<LiveBroadcasterScreenProps> = ({
     if (activeStream?.id) {
       await updatePinnedListing(activeStream.id, item);
     }
+  };
+
+  const handleHostStartAuction = async (payload: {
+    title: string;
+    startingPriceTzs: number;
+    minIncrementTzs: number;
+    durationSec: number;
+    listingId?: string | null;
+    imageUrl?: string | null;
+    category?: string | null;
+  }) => {
+    if (!activeStream?.id || !currentSeller?.id) return;
+    setIsStartingAuction(true);
+    const res = await startLiveAuction({
+      streamId: activeStream.id,
+      hostSellerId: String(currentSeller.id),
+      ...payload,
+    });
+    setIsStartingAuction(false);
+    if (!res.ok || !res.auction) {
+      setStartError(res.error || 'Could not start auction.');
+      return;
+    }
+    finalizedAuctionIdRef.current = null;
+    prevEndsAtRef.current = res.auction.ends_at
+      ? {
+          id: String(res.auction.id),
+          endsAtMs: new Date(res.auction.ends_at).getTime(),
+          bids: 0,
+        }
+      : null;
+    setActiveAuction(res.auction);
+    setAuctionRemainingSec(computeRemainingSeconds(res.auction.ends_at));
+    setSessionAuctions((prev) => [
+      res.auction!,
+      ...prev.filter((a) => String(a.id) !== String(res.auction!.id)),
+    ]);
+    setShowPinPicker(false);
+  };
+
+  const handleHostStartBuyNow = async (payload: {
+    title: string;
+    priceTzs: number;
+    quantity: number;
+    listingId?: string | null;
+    imageUrl?: string | null;
+    category?: string | null;
+  }) => {
+    if (!activeStream?.id || !currentSeller?.id) return;
+    setIsStartingAuction(true);
+    const res = await startLiveBuyNow({
+      streamId: activeStream.id,
+      hostSellerId: String(currentSeller.id),
+      ...payload,
+    });
+    setIsStartingAuction(false);
+    if (!res.ok || !res.auction) {
+      setStartError(res.error || 'Could not pin Buy It Now item.');
+      return;
+    }
+    setActiveAuction(res.auction);
+    setSessionAuctions((prev) => [
+      res.auction!,
+      ...prev.filter((a) => String(a.id) !== String(res.auction!.id)),
+    ]);
+    setShowPinPicker(false);
+  };
+
+  const handleHostEndAuctionNow = async () => {
+    if (!activeAuction || activeAuction.status !== 'active') return;
+    triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+    finalizedAuctionIdRef.current = String(activeAuction.id);
+    await finalizeLiveAuction({
+      auction: activeAuction,
+      actorSellerId: currentSeller?.id ? String(currentSeller.id) : null,
+    });
+  };
+
+  const handleHostCancelAuction = async () => {
+    if (!activeAuction) return;
+    triggerHaptic();
+    const idToCancel = activeAuction.id;
+    setActiveAuction(null);
+    await cancelLiveAuction(idToCancel);
   };
 
   const handleAcceptRequest = async (guest: LiveGuestRecord) => {
@@ -706,8 +997,8 @@ export const LiveBroadcasterScreen: React.FC<LiveBroadcasterScreenProps> = ({
               </TouchableOpacity>
 
               <View style={styles.setupTagPill}>
-                <Ionicons name="radio" size={14} color="#EF4444" />
-                <Text style={styles.setupTagText}>Live</Text>
+                <Ionicons name="flash" size={14} color="#FFFFFF" />
+                <Text style={styles.setupTagText}>Live Shopping</Text>
               </View>
 
               <TouchableOpacity
@@ -743,34 +1034,41 @@ export const LiveBroadcasterScreen: React.FC<LiveBroadcasterScreenProps> = ({
                 }}
                 activeOpacity={0.82}
               >
-                {pinnedListing && getListingThumb(pinnedListing) ? (
+                {queuedSetupItem?.imageUrl ? (
                   <Image
-                    source={{ uri: getListingThumb(pinnedListing)! }}
+                    source={{ uri: queuedSetupItem.imageUrl }}
                     style={styles.pinSetupThumb}
                     contentFit="cover"
                   />
                 ) : (
-                  <View style={styles.pinSetupIconBox}>
-                    <Ionicons name="bag-handle-outline" size={20} color="#FFFFFF" />
+                  <View style={styles.pinSetupIconBoxGold}>
+                    <Ionicons
+                      name={queuedSetupItem?.mode === 'buy_now' ? 'bag-handle' : 'flash'}
+                      size={20}
+                      color="#FFFFFF"
+                    />
                   </View>
                 )}
 
                 <View style={{ flex: 1 }}>
                   <Text style={styles.pinSetupTitle} numberOfLines={1}>
-                    {pinnedListing ? pinnedListing.title : 'Pin a product'}
+                    {queuedSetupItem ? queuedSetupItem.title : 'Add first auction or deal'}
                   </Text>
-                  {pinnedListing && Boolean(getListingPrice(pinnedListing)) && (
-                    <Text style={styles.pinSetupPrice}>
-                      {getListingPrice(pinnedListing)}
+                  {queuedSetupItem && (
+                    <Text style={styles.pinSetupPrice} numberOfLines={1}>
+                      {queuedSetupItem.mode === 'auction'
+                        ? `Auction · ${formatLiveTzs(queuedSetupItem.startingPriceTzs)} · ${queuedSetupItem.durationSec}s`
+                        : `Buy Now · ${formatLiveTzs(queuedSetupItem.priceTzs)} · ${queuedSetupItem.quantity} left`}
                     </Text>
                   )}
                 </View>
 
-                {pinnedListing ? (
+                {queuedSetupItem ? (
                   <TouchableOpacity
                     onPress={(e) => {
                       e.stopPropagation();
                       triggerHaptic();
+                      setQueuedSetupItem(null);
                       setPinnedListing(null);
                     }}
                     hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
@@ -829,14 +1127,50 @@ export const LiveBroadcasterScreen: React.FC<LiveBroadcasterScreenProps> = ({
             style={styles.gradientFill}
             pointerEvents="box-none"
           >
-            {/* Top Status Row */}
+            {/* Top Host Profile & Status Header */}
             <View
               style={[
-                styles.liveTopRow,
+                styles.liveTopHeader,
                 { paddingTop: Math.max(insets.top, 14) + 4 },
               ]}
             >
-              <View style={styles.liveLeftBadges}>
+              <View style={styles.liveTopRow}>
+                <View style={styles.hostIdentityPill}>
+                  {currentSeller?.avatar_url ? (
+                    <Image
+                      source={{ uri: currentSeller.avatar_url }}
+                      style={styles.hostHeaderAvatar}
+                      contentFit="cover"
+                    />
+                  ) : (
+                    <DefaultUserAvatar size={32} />
+                  )}
+                  <Text style={styles.hostHeaderName} numberOfLines={1}>
+                    {sanitizeDisplayName(currentSeller?.full_name, 'Nia Seller')}
+                  </Text>
+                  {Boolean(currentSeller?.is_verified) && (
+                    <Image
+                      source={require('../../assets/black-badge.png')}
+                      style={styles.hostHeaderVerifiedBadge}
+                      contentFit="contain"
+                      tintColor="#FFFFFF"
+                    />
+                  )}
+                </View>
+
+                <TouchableOpacity
+                  style={styles.endLiveBtn}
+                  onPress={() => {
+                    triggerHaptic();
+                    setShowEndConfirm(true);
+                  }}
+                  activeOpacity={0.85}
+                >
+                  <Text style={styles.endLiveBtnText}>End</Text>
+                </TouchableOpacity>
+              </View>
+
+              <View style={styles.liveStatsSubRow}>
                 <View style={styles.liveBadge}>
                   <Animated.View
                     style={[styles.liveBadgeDot, { opacity: pulseAnim }]}
@@ -861,18 +1195,16 @@ export const LiveBroadcasterScreen: React.FC<LiveBroadcasterScreenProps> = ({
                     {formatDurationClock(elapsedSec)}
                   </Text>
                 </View>
-              </View>
 
-              <TouchableOpacity
-                style={styles.endLiveBtn}
-                onPress={() => {
-                  triggerHaptic();
-                  setShowEndConfirm(true);
-                }}
-                activeOpacity={0.85}
-              >
-                <Text style={styles.endLiveBtnText}>End</Text>
-              </TouchableOpacity>
+                {salesSummary.soldCount > 0 && (
+                  <View style={styles.soldStatPill}>
+                    <Ionicons name="bag-check" size={12} color="#111827" />
+                    <Text style={styles.soldStatPillText}>
+                      {salesSummary.soldCount} sold
+                    </Text>
+                  </View>
+                )}
+              </View>
             </View>
 
             <ModalOfflinePill label="Weak connection · Stream may pause" />
@@ -1011,6 +1343,26 @@ export const LiveBroadcasterScreen: React.FC<LiveBroadcasterScreenProps> = ({
                               liked the LIVE
                             </Text>
                           </View>
+                        ) : comment.kind === 'bid' ? (
+                          <View style={styles.bidCommentPill}>
+                            <Ionicons name="flash" size={12} color="#FFFFFF" />
+                            <Text style={styles.bidCommentText}>
+                              <Text style={styles.bidCommentAuthor}>
+                                {comment.sender_name}{' '}
+                              </Text>
+                              {comment.message}
+                            </Text>
+                          </View>
+                        ) : comment.kind === 'order' ? (
+                          <View style={styles.orderCommentPill}>
+                            <Ionicons name="trophy" size={12} color="#10B981" />
+                            <Text style={styles.orderCommentText}>
+                              <Text style={styles.orderCommentAuthor}>
+                                {comment.sender_name}{' '}
+                              </Text>
+                              {comment.message}
+                            </Text>
+                          </View>
                         ) : (
                           <Text style={styles.commentText}>
                             <Text style={styles.commentAuthor}>
@@ -1025,7 +1377,21 @@ export const LiveBroadcasterScreen: React.FC<LiveBroadcasterScreenProps> = ({
                 />
               </View>
 
-              {pinnedListing && (
+              {activeAuction ? (
+                <LiveAuctionStageCard
+                  auction={activeAuction}
+                  isHost={true}
+                  currentUserId={currentSeller?.id ? String(currentSeller.id) : null}
+                  remainingSec={auctionRemainingSec}
+                  antiSnipeFlash={antiSnipeFlash}
+                  onHostEndAuction={() => void handleHostEndAuctionNow()}
+                  onHostCancel={() => void handleHostCancelAuction()}
+                  onHostNextItem={() => {
+                    triggerHaptic();
+                    setShowPinPicker(true);
+                  }}
+                />
+              ) : pinnedListing ? (
                 <View style={styles.pinnedCard}>
                   {getListingThumb(pinnedListing) ? (
                     <Image
@@ -1053,7 +1419,7 @@ export const LiveBroadcasterScreen: React.FC<LiveBroadcasterScreenProps> = ({
                       setShowPinPicker(true);
                     }}
                   >
-                    <Text style={styles.pinnedActionText}>Swap</Text>
+                    <Text style={styles.pinnedActionText}>Sell</Text>
                   </TouchableOpacity>
                   <TouchableOpacity
                     onPress={() => void handleSelectPinnedItem(null)}
@@ -1062,6 +1428,32 @@ export const LiveBroadcasterScreen: React.FC<LiveBroadcasterScreenProps> = ({
                     <Ionicons name="close" size={18} color="#64748B" />
                   </TouchableOpacity>
                 </View>
+              ) : (
+                <TouchableOpacity
+                  style={styles.emptySellStageBar}
+                  onPress={() => {
+                    triggerHaptic();
+                    setShowPinPicker(true);
+                  }}
+                  activeOpacity={0.86}
+                >
+                  <View style={styles.emptySellStageLeft}>
+                    <View style={styles.emptySellIconCircle}>
+                      <Ionicons name="flash" size={17} color="#FFFFFF" />
+                    </View>
+                    <View style={{ flex: 1 }}>
+                      <Text style={styles.emptySellTitle} numberOfLines={1}>
+                        Ready to sell?
+                      </Text>
+                      <Text style={styles.emptySellSub} numberOfLines={1}>
+                        Auction or Buy It Now
+                      </Text>
+                    </View>
+                  </View>
+                  <View style={styles.emptySellCtaPill}>
+                    <Text style={styles.emptySellCtaText}>Sell Item</Text>
+                  </View>
+                </TouchableOpacity>
               )}
 
               {/* Distributed 4-Icon Host Action Bar (No Text Input) */}
@@ -1143,18 +1535,19 @@ export const LiveBroadcasterScreen: React.FC<LiveBroadcasterScreenProps> = ({
                   }}
                   activeOpacity={0.8}
                 >
-                  <View style={styles.toolIconBtn}>
-                    <Ionicons name="bag-handle" size={20} color="#FFFFFF" />
-                    {Boolean(pinnedListing) && (
-                      <View
-                        style={[
-                          styles.toolBadgeDot,
-                          { backgroundColor: '#10B981' },
-                        ]}
-                      />
-                    )}
+                  <View
+                    style={[
+                      styles.toolIconBtn,
+                      Boolean(activeAuction) && styles.toolIconBtnSelling,
+                    ]}
+                  >
+                    <Ionicons
+                      name={activeAuction?.mode === 'auction' ? 'flash' : 'bag-handle'}
+                      size={20}
+                      color="#FFFFFF"
+                    />
                   </View>
-                  <Text style={styles.toolIconLabel}>Products</Text>
+                  <Text style={styles.toolIconLabel}>Sell</Text>
                 </TouchableOpacity>
               </View>
             </View>
@@ -1324,83 +1717,47 @@ export const LiveBroadcasterScreen: React.FC<LiveBroadcasterScreenProps> = ({
         </View>
       )}
 
-      {/* PIN PRODUCT PICKER SHEET */}
-      {showPinPicker && (
-        <View style={styles.pickerOverlay}>
-          <TouchableWithoutFeedback onPress={() => setShowPinPicker(false)}>
-            <View style={styles.pickerBackdrop} />
-          </TouchableWithoutFeedback>
-          <View
-            style={[
-              styles.pickerSheet,
-              { paddingBottom: Math.max(insets.bottom, 16) + 8 },
-            ]}
-          >
-            <View style={styles.pickerHandle} />
-            <View style={styles.pickerHeader}>
-              <Text style={styles.pickerTitle}>Pin Product to Live</Text>
-              <TouchableOpacity onPress={() => setShowPinPicker(false)}>
-                <Ionicons name="close" size={22} color="#0F172A" />
-              </TouchableOpacity>
-            </View>
-
-            {myListings.length === 0 ? (
-              <View style={styles.pickerEmpty}>
-                <Text style={styles.pickerEmptyText}>
-                  No active listings to pin yet.
-                </Text>
-              </View>
-            ) : (
-              <ScrollView
-                style={{ maxHeight: 340 }}
-                showsVerticalScrollIndicator={false}
-              >
-                {myListings.map((item) => {
-                  const thumb = getListingThumb(item);
-                  const isPinned =
-                    pinnedListing && String(pinnedListing.id) === String(item.id);
-                  return (
-                    <TouchableOpacity
-                      key={String(item.id)}
-                      style={[
-                        styles.pickerItemRow,
-                        isPinned && styles.pickerItemRowActive,
-                      ]}
-                      onPress={() => void handleSelectPinnedItem(item)}
-                      activeOpacity={0.75}
-                    >
-                      {thumb ? (
-                        <Image
-                          source={{ uri: thumb }}
-                          style={styles.pickerThumb}
-                          contentFit="cover"
-                        />
-                      ) : (
-                        <View style={styles.pickerThumbPlaceholder}>
-                          <Ionicons name="bag-outline" size={18} color="#64748B" />
-                        </View>
-                      )}
-                      <View style={{ flex: 1, marginRight: 10 }}>
-                        <Text style={styles.pickerItemTitle} numberOfLines={1}>
-                          {sanitizeListingTitle(item.title, 'Listing')}
-                        </Text>
-                        <Text style={styles.pickerItemPrice}>
-                          {getListingPrice(item)}
-                        </Text>
-                      </View>
-                      {isPinned ? (
-                        <Ionicons name="checkmark-circle" size={22} color="#0F172A" />
-                      ) : (
-                        <Text style={styles.pickerPinLabel}>Pin</Text>
-                      )}
-                    </TouchableOpacity>
-                  );
-                })}
-              </ScrollView>
-            )}
-          </View>
-        </View>
-      )}
+      {/* LIVE AUCTION & BUY IT NOW DRAWER (WORKS IN BOTH SETUP & LIVE) */}
+      <HostAuctionDrawer
+        visible={showPinPicker}
+        isSetupMode={stage !== 'live'}
+        myListings={myListings}
+        salesSummary={salesSummary}
+        submitting={isStartingAuction}
+        onClose={() => setShowPinPicker(false)}
+        onStartAuction={(payload) => {
+          if (stage !== 'live') {
+            setQueuedSetupItem({ mode: 'auction', ...payload });
+            if (payload.listingId) {
+              const found = myListings.find(
+                (l) => String(l.id) === String(payload.listingId)
+              );
+              setPinnedListing(found || null);
+            } else {
+              setPinnedListing(null);
+            }
+            setShowPinPicker(false);
+          } else {
+            void handleHostStartAuction(payload);
+          }
+        }}
+        onStartBuyNow={(payload) => {
+          if (stage !== 'live') {
+            setQueuedSetupItem({ mode: 'buy_now', ...payload });
+            if (payload.listingId) {
+              const found = myListings.find(
+                (l) => String(l.id) === String(payload.listingId)
+              );
+              setPinnedListing(found || null);
+            } else {
+              setPinnedListing(null);
+            }
+            setShowPinPicker(false);
+          } else {
+            void handleHostStartBuyNow(payload);
+          }
+        }}
+      />
 
       <CenteredConfirmDialog
         inline={true}
@@ -1591,10 +1948,50 @@ const styles = StyleSheet.create({
   },
 
   /* Live Studio */
+  liveTopHeader: {
+    width: '100%',
+  },
   liveTopRow: {
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
+    gap: 10,
+  },
+  hostIdentityPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: 'rgba(0, 0, 0, 0.42)',
+    borderRadius: 999,
+    paddingVertical: 3,
+    paddingLeft: 3,
+    paddingRight: 11,
+    gap: 8,
+    maxWidth: '72%',
+  },
+  hostHeaderAvatar: {
+    width: 32,
+    height: 32,
+    borderRadius: 16,
+    borderWidth: 1.5,
+    borderColor: '#FFFFFF',
+    backgroundColor: '#1E293B',
+  },
+  hostHeaderName: {
+    fontSize: 13.5,
+    fontWeight: '800',
+    color: '#FFFFFF',
+    flexShrink: 1,
+  },
+  hostHeaderVerifiedBadge: {
+    width: 14,
+    height: 14,
+  },
+  liveStatsSubRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    flexWrap: 'wrap',
+    gap: 6,
+    marginTop: 8,
   },
   liveLeftBadges: {
     flexDirection: 'row',
@@ -1672,6 +2069,127 @@ const styles = StyleSheet.create({
     flexDirection: 'row',
     alignItems: 'center',
     gap: 5,
+  },
+  pinSetupIconBoxGold: {
+    width: 40,
+    height: 40,
+    borderRadius: 10,
+    backgroundColor: 'rgba(255, 255, 255, 0.16)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 255, 255, 0.35)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  soldStatPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 4,
+    backgroundColor: '#FFFFFF',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 999,
+  },
+  soldStatPillText: {
+    fontSize: 11.5,
+    fontWeight: '800',
+    color: '#111827',
+  },
+  emptySellStageBar: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    gap: 10,
+    backgroundColor: 'rgba(15, 23, 42, 0.86)',
+    borderWidth: 1,
+    borderColor: 'rgba(255, 255, 255, 0.24)',
+    borderRadius: 16,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    marginBottom: 8,
+  },
+  emptySellStageLeft: {
+    flex: 1,
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 10,
+  },
+  emptySellIconCircle: {
+    width: 34,
+    height: 34,
+    borderRadius: 17,
+    backgroundColor: 'rgba(255, 255, 255, 0.14)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  emptySellTitle: {
+    fontSize: 13.5,
+    fontWeight: '800',
+    color: '#FFFFFF',
+  },
+  emptySellSub: {
+    fontSize: 11.5,
+    fontWeight: '500',
+    color: 'rgba(255, 255, 255, 0.72)',
+    marginTop: 1,
+  },
+  emptySellCtaPill: {
+    backgroundColor: '#FFFFFF',
+    paddingHorizontal: 14,
+    height: 34,
+    borderRadius: 999,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  emptySellCtaText: {
+    fontSize: 12.5,
+    fontWeight: '800',
+    color: '#111827',
+  },
+  toolIconBtnSelling: {
+    borderWidth: 1.5,
+    borderColor: '#FFFFFF',
+  },
+  bidCommentPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    alignSelf: 'flex-start',
+    backgroundColor: 'rgba(255, 255, 255, 0.2)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 255, 255, 0.45)',
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
+  },
+  bidCommentAuthor: {
+    fontWeight: '800',
+    color: '#FFFFFF',
+  },
+  bidCommentText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: '#FFFFFF',
+  },
+  orderCommentPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 5,
+    alignSelf: 'flex-start',
+    backgroundColor: 'rgba(16, 185, 129, 0.24)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(52, 211, 153, 0.65)',
+    paddingHorizontal: 9,
+    paddingVertical: 4,
+    borderRadius: 999,
+  },
+  orderCommentAuthor: {
+    fontWeight: '800',
+    color: '#6EE7B7',
+  },
+  orderCommentText: {
+    fontSize: 12.5,
+    fontWeight: '700',
+    color: '#FFFFFF',
   },
   systemRow: {
     flexDirection: 'row',

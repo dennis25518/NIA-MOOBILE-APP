@@ -263,6 +263,39 @@ export async function saveSellerProfile({
   }
 }
 
+async function wasAccountAlreadyDeletedOnServer(userId?: string): Promise<boolean> {
+  try {
+    const authUserRes = await supabase.auth.getUser?.();
+    if (authUserRes?.error) {
+      const status = Number((authUserRes.error as any)?.status || 0);
+      const msg = String(authUserRes.error.message || '').toLowerCase();
+      if (
+        status === 403 ||
+        status === 404 ||
+        msg.includes('user not found') ||
+        msg.includes('user_not_found') ||
+        msg.includes('does not exist')
+      ) {
+        return true;
+      }
+    }
+  } catch {}
+
+  if (userId) {
+    try {
+      const query = supabase.from('sellers');
+      if (query && typeof query.select === 'function') {
+        const res = await query.select('id').eq('id', userId).maybeSingle();
+        if (!res?.error && res?.data === null) {
+          return true;
+        }
+      }
+    } catch {}
+  }
+
+  return false;
+}
+
 /**
  * Permanently deletes the currently signed-in account and all associated profile/listing data.
  */
@@ -270,16 +303,45 @@ export async function deleteCurrentSellerAccount(): Promise<{
   success: boolean;
   error?: string;
 }> {
+  let currentUserId: string | undefined;
+  let accessToken: string | undefined;
   try {
-    const { data, error } = await supabase.functions.invoke('delete-account', {
+    try {
+      const refreshed = await supabase.auth.refreshSession?.();
+      accessToken = refreshed?.data?.session?.access_token;
+      currentUserId = refreshed?.data?.session?.user?.id;
+    } catch {}
+    if (!accessToken || !currentUserId) {
+      try {
+        const current = await supabase.auth.getSession?.();
+        if (!accessToken) accessToken = current?.data?.session?.access_token;
+        if (!currentUserId) currentUserId = current?.data?.session?.user?.id;
+      } catch {}
+    }
+
+    const invokeOptions: { method: 'POST'; headers?: Record<string, string> } = {
       method: 'POST',
-    });
+    };
+    if (accessToken) {
+      invokeOptions.headers = { Authorization: `Bearer ${accessToken}` };
+    }
+
+    const { data, error } = await supabase.functions.invoke('delete-account', invokeOptions);
 
     if (error) {
-      if (isNetworkOrDnsError(error)) {
+      const rawMsg = String(error?.message || '').toLowerCase();
+      const isTransportFailure =
+        isNetworkOrDnsError(error) ||
+        rawMsg.includes('failed to send a request to the edge function') ||
+        rawMsg.includes('relay error');
+
+      if (isTransportFailure) {
+        if (await wasAccountAlreadyDeletedOnServer(currentUserId)) {
+          return { success: true };
+        }
         return {
           success: false,
-          error: 'No internet connection — please check your network and try again.',
+          error: 'Could not reach the server. Please check your connection and try again.',
         };
       }
       const msg = await extractFunctionErrorMessage(
@@ -298,10 +360,19 @@ export async function deleteCurrentSellerAccount(): Promise<{
 
     return { success: true };
   } catch (err: any) {
-    if (isNetworkOrDnsError(err)) {
+    const rawMsg = String(err?.message || '').toLowerCase();
+    const isTransportFailure =
+      isNetworkOrDnsError(err) ||
+      rawMsg.includes('failed to send a request to the edge function') ||
+      rawMsg.includes('relay error');
+
+    if (isTransportFailure) {
+      if (await wasAccountAlreadyDeletedOnServer(currentUserId)) {
+        return { success: true };
+      }
       return {
         success: false,
-        error: 'No internet connection — please check your network and try again.',
+        error: 'Could not reach the server. Please check your connection and try again.',
       };
     }
     return {

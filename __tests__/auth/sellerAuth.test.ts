@@ -13,6 +13,7 @@ jest.mock('../../lib/core/supabase', () => ({
     },
     auth: {
       setSession: jest.fn(),
+      getUser: jest.fn(),
     },
     from: jest.fn(),
   },
@@ -24,6 +25,7 @@ jest.mock('../../lib/media/sellerStorage', () => ({
 
 const mockInvoke = supabase.functions.invoke as jest.Mock;
 const mockSetSession = supabase.auth.setSession as jest.Mock;
+const mockGetUser = supabase.auth.getUser as jest.Mock;
 
 describe('Seller authentication flows', () => {
   beforeEach(() => {
@@ -192,6 +194,37 @@ describe('Seller authentication flows', () => {
         success: false,
         error: 'Session expired',
       });
+    });
+
+    it('replaces raw Edge Function send failure with friendly copy when user still exists', async () => {
+      mockInvoke.mockResolvedValueOnce({
+        data: null,
+        error: new Error('Failed to send a request to the Edge Function'),
+      });
+      mockGetUser.mockResolvedValueOnce({
+        data: { user: { id: 'u-still-here' } },
+        error: null,
+      });
+
+      const result = await deleteCurrentSellerAccount();
+      expect(result).toEqual({
+        success: false,
+        error: 'Could not reach the server. Please check your connection and try again.',
+      });
+    });
+
+    it('returns success when Edge Function request drops but user was already deleted on server', async () => {
+      mockInvoke.mockResolvedValueOnce({
+        data: null,
+        error: new Error('Failed to send a request to the Edge Function'),
+      });
+      mockGetUser.mockResolvedValueOnce({
+        data: { user: null },
+        error: { status: 403, message: 'User not found' },
+      });
+
+      const result = await deleteCurrentSellerAccount();
+      expect(result).toEqual({ success: true });
     });
   });
 });

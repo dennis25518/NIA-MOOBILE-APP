@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useState } from 'react';
 import {
   ActivityIndicator,
   Modal,
@@ -21,29 +21,37 @@ interface PermissionsSetupModalProps {
   onClose: () => void;
 }
 
-const PERMISSION_ITEMS: Array<{
-  key: string;
+type PermissionKey = 'photos' | 'camera' | 'notifications';
+
+interface PermissionStepDef {
+  key: PermissionKey;
   icon: keyof typeof Ionicons.glyphMap;
   title: string;
   description: string;
-}> = [
+  actionLabel: string;
+}
+
+const PERMISSION_STEPS: PermissionStepDef[] = [
   {
     key: 'photos',
     icon: 'images-outline',
-    title: 'Photos & Media',
+    title: 'Allow Photos & Media',
     description: 'Upload product photos, stories, and your profile picture.',
+    actionLabel: 'Allow Photos',
   },
   {
     key: 'camera',
     icon: 'camera-outline',
-    title: 'Camera',
-    description: 'Take live product shots and quick verification selfies.',
+    title: 'Allow Camera',
+    description: 'Take product shots, go live, and capture stories.',
+    actionLabel: 'Allow Camera',
   },
   {
     key: 'notifications',
     icon: 'notifications-outline',
-    title: 'Push Notifications',
-    description: 'Get instant alerts for new orders, followers, messages, and calls.',
+    title: 'Stay Updated',
+    description: 'Get instant alerts for new orders, followers, and calls.',
+    actionLabel: 'Allow Notifications',
   },
 ];
 
@@ -53,7 +61,71 @@ export const PermissionsSetupModal: React.FC<PermissionsSetupModalProps> = ({
 }) => {
   const { colors } = useTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
+
+  const [pendingSteps, setPendingSteps] = useState<PermissionStepDef[]>([]);
+  const [stepIndex, setStepIndex] = useState(0);
+  const [isChecking, setIsChecking] = useState(false);
   const [requesting, setRequesting] = useState(false);
+
+  useEffect(() => {
+    if (!visible) {
+      setPendingSteps([]);
+      setStepIndex(0);
+      setIsChecking(false);
+      setRequesting(false);
+      return;
+    }
+
+    let active = true;
+    setIsChecking(true);
+
+    (async () => {
+      try {
+        const [mediaStatus, cameraStatus, notifStatus] = await Promise.all([
+          ImagePicker.getMediaLibraryPermissionsAsync(),
+          ImagePicker.getCameraPermissionsAsync(),
+          Notifications.getPermissionsAsync(),
+        ]);
+
+        if (!active) return;
+
+        const needed: PermissionStepDef[] = [];
+        if (mediaStatus.status !== 'granted') {
+          needed.push(PERMISSION_STEPS[0]);
+        }
+        if (cameraStatus.status !== 'granted') {
+          needed.push(PERMISSION_STEPS[1]);
+        }
+        if (notifStatus.status !== 'granted') {
+          needed.push(PERMISSION_STEPS[2]);
+        }
+
+        if (needed.length === 0) {
+          await AsyncStorage.setItem(PERMISSIONS_PROMPTED_KEY, 'true').catch(() => {});
+          if (active) {
+            setIsChecking(false);
+            onClose();
+          }
+          return;
+        }
+
+        setPendingSteps(needed);
+        setStepIndex(0);
+        setIsChecking(false);
+      } catch (err) {
+        console.warn('[PermissionsSetupModal] check error:', err);
+        if (active) {
+          setPendingSteps(PERMISSION_STEPS);
+          setStepIndex(0);
+          setIsChecking(false);
+        }
+      }
+    })();
+
+    return () => {
+      active = false;
+    };
+  }, [visible, onClose]);
 
   const triggerHaptic = () => {
     try {
@@ -61,43 +133,50 @@ export const PermissionsSetupModal: React.FC<PermissionsSetupModalProps> = ({
     } catch {}
   };
 
-  const markPromptedAndClose = async () => {
+  const finishAndClose = async () => {
     await AsyncStorage.setItem(PERMISSIONS_PROMPTED_KEY, 'true').catch(() => {});
     onClose();
   };
 
-  const handleAllowAll = async () => {
-    if (requesting) return;
-    triggerHaptic();
-    setRequesting(true);
-    try {
-      const mediaStatus = await ImagePicker.getMediaLibraryPermissionsAsync();
-      if (mediaStatus.status !== 'granted') {
-        await ImagePicker.requestMediaLibraryPermissionsAsync();
-      }
-
-      const cameraStatus = await ImagePicker.getCameraPermissionsAsync();
-      if (cameraStatus.status !== 'granted') {
-        await ImagePicker.requestCameraPermissionsAsync();
-      }
-
-      const notifStatus = await Notifications.getPermissionsAsync();
-      if (notifStatus.status !== 'granted') {
-        await Notifications.requestPermissionsAsync();
-      }
-    } catch (err) {
-      console.warn('[PermissionsSetupModal] request error:', err);
-    } finally {
-      setRequesting(false);
-      await markPromptedAndClose();
+  const advanceOrClose = async () => {
+    if (stepIndex + 1 < pendingSteps.length) {
+      setStepIndex((prev) => prev + 1);
+    } else {
+      await finishAndClose();
     }
   };
 
-  const handleSkip = async () => {
+  const currentStep = pendingSteps[stepIndex];
+
+  const handleAllowCurrent = async () => {
+    if (!currentStep || requesting) return;
+    triggerHaptic();
+    setRequesting(true);
+    try {
+      if (currentStep.key === 'photos') {
+        await ImagePicker.requestMediaLibraryPermissionsAsync();
+      } else if (currentStep.key === 'camera') {
+        await ImagePicker.requestCameraPermissionsAsync();
+      } else if (currentStep.key === 'notifications') {
+        await Notifications.requestPermissionsAsync();
+      }
+    } catch (err) {
+      console.warn(`[PermissionsSetupModal] ${currentStep.key} request error:`, err);
+    } finally {
+      setRequesting(false);
+      await advanceOrClose();
+    }
+  };
+
+  const handleNotNow = async () => {
     if (requesting) return;
     triggerHaptic();
-    await markPromptedAndClose();
+    await advanceOrClose();
   };
+
+  if (!visible || isChecking || !currentStep) {
+    return null;
+  }
 
   return (
     <Modal
@@ -105,49 +184,45 @@ export const PermissionsSetupModal: React.FC<PermissionsSetupModalProps> = ({
       transparent
       animationType="fade"
       statusBarTranslucent
-      onRequestClose={handleSkip}
+      onRequestClose={() => {
+        void handleNotNow();
+      }}
     >
       <View style={styles.backdrop}>
         <View style={styles.card}>
+          {pendingSteps.length > 1 && (
+            <Text style={styles.stepCounter}>
+              {stepIndex + 1} of {pendingSteps.length}
+            </Text>
+          )}
+
           <View style={styles.badgeCircle}>
-            <Ionicons name="shield-checkmark-outline" size={28} color={colors.textPrimary} />
+            <Ionicons name={currentStep.icon} size={28} color={colors.textPrimary} />
           </View>
 
-          <Text style={styles.title}>Enable Permissions</Text>
-          <Text style={styles.subtitle}>
-            Allow access once so posting, stories, and finding friends work smoothly without interruptions.
-          </Text>
-
-          <View style={styles.list}>
-            {PERMISSION_ITEMS.map((item) => (
-              <View key={item.key} style={styles.row}>
-                <View style={styles.iconBox}>
-                  <Ionicons name={item.icon} size={20} color={colors.textPrimary} />
-                </View>
-                <View style={styles.rowText}>
-                  <Text style={styles.rowTitle}>{item.title}</Text>
-                  <Text style={styles.rowDesc}>{item.description}</Text>
-                </View>
-              </View>
-            ))}
-          </View>
+          <Text style={styles.title}>{currentStep.title}</Text>
+          <Text style={styles.subtitle}>{currentStep.description}</Text>
 
           <TouchableOpacity
             style={[styles.primaryBtn, requesting && { opacity: 0.7 }]}
-            onPress={handleAllowAll}
+            onPress={() => {
+              void handleAllowCurrent();
+            }}
             disabled={requesting}
             activeOpacity={0.88}
           >
             {requesting ? (
               <ActivityIndicator size="small" color={colors.primaryText} />
             ) : (
-              <Text style={styles.primaryBtnText}>Allow & Continue</Text>
+              <Text style={styles.primaryBtnText}>{currentStep.actionLabel}</Text>
             )}
           </TouchableOpacity>
 
           <TouchableOpacity
             style={styles.skipBtn}
-            onPress={handleSkip}
+            onPress={() => {
+              void handleNotNow();
+            }}
             disabled={requesting}
             activeOpacity={0.7}
           >
@@ -170,79 +245,48 @@ function createStyles(colors: ThemeColors) {
     },
     card: {
       width: '100%',
-      maxWidth: 400,
+      maxWidth: 380,
       backgroundColor: colors.cardBg,
       borderRadius: 24,
       borderWidth: 1,
       borderColor: colors.border,
-      paddingHorizontal: 22,
+      paddingHorizontal: 24,
       paddingTop: 26,
-      paddingBottom: 18,
+      paddingBottom: 16,
+    },
+    stepCounter: {
+      position: 'absolute',
+      top: 18,
+      right: 22,
+      fontSize: 12.5,
+      fontWeight: '700',
+      color: colors.textMuted,
     },
     badgeCircle: {
-      width: 54,
-      height: 54,
-      borderRadius: 27,
+      width: 60,
+      height: 60,
+      borderRadius: 30,
       backgroundColor: colors.surface,
       borderWidth: 1,
       borderColor: colors.border,
       alignItems: 'center',
       justifyContent: 'center',
       alignSelf: 'center',
-      marginBottom: 14,
+      marginBottom: 16,
     },
     title: {
       fontSize: 20,
       fontWeight: '800',
       color: colors.textPrimary,
       textAlign: 'center',
-      marginBottom: 6,
+      marginBottom: 8,
     },
     subtitle: {
-      fontSize: 13.5,
+      fontSize: 14,
       color: colors.textSecondary,
       textAlign: 'center',
-      lineHeight: 19,
-      marginBottom: 20,
-    },
-    list: {
-      gap: 12,
-      marginBottom: 22,
-    },
-    row: {
-      flexDirection: 'row',
-      alignItems: 'center',
-      backgroundColor: colors.surface,
-      borderRadius: 14,
-      borderWidth: 1,
-      borderColor: colors.borderSubtle,
-      paddingVertical: 11,
-      paddingHorizontal: 12,
-      gap: 12,
-    },
-    iconBox: {
-      width: 38,
-      height: 38,
-      borderRadius: 10,
-      backgroundColor: colors.cardBg,
-      borderWidth: 1,
-      borderColor: colors.border,
-      alignItems: 'center',
-      justifyContent: 'center',
-    },
-    rowText: {
-      flex: 1,
-    },
-    rowTitle: {
-      fontSize: 14.5,
-      fontWeight: '700',
-      color: colors.textPrimary,
-      marginBottom: 2,
-    },
-    rowDesc: {
-      fontSize: 12,
-      color: colors.textSecondary,
-      lineHeight: 16.5,
+      lineHeight: 20,
+      marginBottom: 24,
     },
     primaryBtn: {
       height: 50,

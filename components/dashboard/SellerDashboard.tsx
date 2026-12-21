@@ -121,6 +121,13 @@ import { ProfileTab } from './tabs/ProfileTab';
 import { OrderDetailScreen, OrderDetailData } from '../orders/OrderDetailScreen';
 import { ReviewDetailScreen, ReviewDetailData } from '../orders/ReviewDetailScreen';
 import { CallOptionsSheet } from '../calls/CallOptionsSheet';
+import { DirectCheckoutSheet } from '../orders/DirectCheckoutSheet';
+import {
+  fetchSavedListingsByIds,
+  loadSavedListingIds,
+  persistSavedListingIds,
+  toggleSavedListingId,
+} from '../../lib/commerce/savedListingsService';
 import { useVoiceCall } from '../../lib/calls/voiceCallContext';
 import {
   LiveBroadcasterScreen,
@@ -162,6 +169,15 @@ export type SocialFeedTab = 'for_you' | 'following';
 interface SellerDashboardProps {
   seller: any;
   onSignOut: () => void;
+  onAccountDeleted?: (
+    deletedUserId: string,
+    deletedAccountName?: string
+  ) => Promise<void> | void;
+  accountDeletedNotice?: {
+    deletedName: string;
+    switchedToName: string;
+  } | null;
+  onDismissAccountDeletedNotice?: () => void;
   savedAccounts?: SavedAccountEntry[];
   onSwitchAccount?: (
     userId: string,
@@ -242,6 +258,9 @@ const NiaCoinIcon: React.FC<{ size?: number; style?: any; opacity?: number }> = 
 export const SellerDashboard: React.FC<SellerDashboardProps> = ({
   seller: initialSeller,
   onSignOut,
+  onAccountDeleted,
+  accountDeletedNotice = null,
+  onDismissAccountDeletedNotice,
   savedAccounts = [],
   onSwitchAccount,
   onStartAddAccount,
@@ -324,6 +343,26 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
     clearBlockCache();
     onSignOut();
   }, [currentSeller?.id, onSignOut]);
+
+  const handleCleanAccountDeleted = useCallback(
+    async (deletedUserId: string, deletedAccountName?: string) => {
+      const uid = String(deletedUserId || currentSeller?.id || '').trim();
+      try {
+        await unregisterDevicePushToken(uid);
+      } catch {}
+      if (uid) {
+        setListings((prev) => prev.filter((l) => String(l?.seller_id || '') !== uid));
+        setAllSellers((prev) => prev.filter((s) => String(s?.id || '') !== uid));
+      }
+      clearBlockCache();
+      if (onAccountDeleted) {
+        await onAccountDeleted(uid, deletedAccountName);
+      } else {
+        onSignOut();
+      }
+    },
+    [currentSeller?.id, onAccountDeleted, onSignOut]
+  );
 
   const { activeCall, startInAppCall, openIncomingCallById } = useVoiceCall();
 
@@ -893,6 +932,7 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
   const [postsSortFilter, setPostsSortFilter] = useState<'latest' | 'Views' | 'Calls' | 'Orders'>('latest');
   const [dbReportsCount, setDbReportsCount] = useState<number | null>(null);
   const [dbRatingScore, setDbRatingScore] = useState<number | null>(null);
+  const [dbReviewsCount, setDbReviewsCount] = useState<number | null>(null);
   const [followerStats, setFollowerStats] = useState<FollowerPeriodStats | null>(null);
 
   // Privacy-First Contact Sync State (24h auto-refresh + Instagram/TikTok Centered Modal)
@@ -910,7 +950,7 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
     return matchedContacts.filter((c) => !excludedSellerSet.has(String(c.id)));
   }, [matchedContacts, excludedSellerSet]);
 
-  // One-time post-login/onboarding permissions prompt (Photos, Camera, Contacts)
+  // One-time post-login/onboarding permissions prompt (Photos, Camera, Notifications)
   useEffect(() => {
     let active = true;
     const timer = setTimeout(async () => {
@@ -918,12 +958,17 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
         const prompted = await AsyncStorage.getItem(PERMISSIONS_PROMPTED_KEY);
         if (prompted === 'true' || !active) return;
 
-        const [mediaPerm, cameraPerm] = await Promise.all([
+        const [mediaPerm, cameraPerm, notifPerm] = await Promise.all([
           ImagePicker.getMediaLibraryPermissionsAsync(),
           ImagePicker.getCameraPermissionsAsync(),
+          Notifications.getPermissionsAsync(),
         ]);
 
-        if (mediaPerm.status === 'granted' && cameraPerm.status === 'granted') {
+        if (
+          mediaPerm.status === 'granted' &&
+          cameraPerm.status === 'granted' &&
+          notifPerm.status === 'granted'
+        ) {
           await AsyncStorage.setItem(PERMISSIONS_PROMPTED_KEY, 'true').catch(() => {});
           return;
         }
@@ -1163,8 +1208,16 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
 
   // Listing Detail Modal State (Reference Design with Multi-Image Slider)
   const [activeDetailListing, setActiveDetailListing] = useState<any | null>(null);
+  const [activeReelCallListing, setActiveReelCallListing] = useState<any | null>(null);
+  const [activeReelCheckoutListing, setActiveReelCheckoutListing] = useState<any | null>(null);
+  const [reelOrderSuccessHud, setReelOrderSuccessHud] = useState<{
+    title: string;
+    subtitle: string;
+  } | null>(null);
   const [detailActiveImageIndex, setDetailActiveImageIndex] = useState(0);
   const [savedListingIds, setSavedListingIds] = useState<string[]>([]);
+  const [hydratedSavedListings, setHydratedSavedListings] = useState<any[]>([]);
+  const attemptedSavedFetchIdsRef = useRef<Set<string>>(new Set());
   const [isDescriptionExpanded, setIsDescriptionExpanded] = useState(false);
   const [isTaxonomyExpanded, setIsTaxonomyExpanded] = useState(false);
   const viewedListingIdsRef = useRef<Set<string>>(new Set());
@@ -1774,9 +1827,11 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
               ratingsData.reduce((acc: number, r: any) => acc + (Number(r.rating) || 0), 0) /
               ratingsData.length;
             setDbRatingScore(avg);
+            setDbReviewsCount(ratingsData.length);
           } else {
             // New seller with 0 real reviews always starts at 0.0
             setDbRatingScore(0);
+            setDbReviewsCount(0);
           }
         } catch {}
       }
@@ -2253,20 +2308,91 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
     }
   };
 
+  useEffect(() => {
+    let active = true;
+    attemptedSavedFetchIdsRef.current.clear();
+    setHydratedSavedListings([]);
+    void loadSavedListingIds(currentSeller?.id).then((ids) => {
+      if (active) {
+        setSavedListingIds(ids);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [currentSeller?.id]);
+
+  useEffect(() => {
+    if (savedListingIds.length === 0) return;
+    const knownIds = new Set<string>();
+    for (const item of visibleListings) {
+      if (item?.id) knownIds.add(String(item.id));
+    }
+    for (const item of myListings) {
+      if (item?.id) knownIds.add(String(item.id));
+    }
+    for (const item of hydratedSavedListings) {
+      if (item?.id) knownIds.add(String(item.id));
+    }
+    const missingIds = savedListingIds.filter(
+      (id) => !knownIds.has(String(id)) && !attemptedSavedFetchIdsRef.current.has(String(id))
+    );
+    if (missingIds.length === 0) return;
+    missingIds.forEach((id) => attemptedSavedFetchIdsRef.current.add(String(id)));
+    let active = true;
+    void fetchSavedListingsByIds(missingIds).then((rows) => {
+      if (!active || rows.length === 0) return;
+      setHydratedSavedListings((prev) => {
+        const byId = new Map<string, any>();
+        for (const item of prev) {
+          if (item?.id) byId.set(String(item.id), item);
+        }
+        for (const item of rows) {
+          if (item?.id) byId.set(String(item.id), item);
+        }
+        return Array.from(byId.values());
+      });
+    });
+    return () => {
+      active = false;
+    };
+  }, [savedListingIds, visibleListings, myListings, hydratedSavedListings]);
+
+  const savedListings = useMemo(() => {
+    if (savedListingIds.length === 0) return [];
+    const byId = new Map<string, any>();
+    for (const item of hydratedSavedListings) {
+      if (item?.id) byId.set(String(item.id), item);
+    }
+    for (const item of myListings) {
+      if (item?.id) byId.set(String(item.id), item);
+    }
+    for (const item of visibleListings) {
+      if (item?.id) byId.set(String(item.id), item);
+    }
+    const ordered: any[] = [];
+    for (const id of savedListingIds) {
+      const found = byId.get(String(id));
+      if (!found) continue;
+      const sid = String(found.seller_id || found.sellers?.id || '');
+      if (sid && excludedSellerSet.has(sid)) continue;
+      ordered.push(found);
+    }
+    return ordered;
+  }, [savedListingIds, hydratedSavedListings, myListings, visibleListings, excludedSellerSet]);
+
   const handleToggleSaveListing = (targetListingId?: string) => {
-    const targetId =
+    const rawTargetId =
       typeof targetListingId === 'string' && targetListingId
         ? targetListingId
         : activeDetailListing?.id;
-    if (!targetId) return;
+    if (!rawTargetId) return;
+    const targetId = String(rawTargetId);
     triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
     setSavedListingIds((prev) => {
-      const exists = prev.includes(targetId);
-      if (exists) {
-        return prev.filter((id) => id !== targetId);
-      } else {
-        return [...prev, targetId];
-      }
+      const { nextIds } = toggleSavedListingId(prev, targetId);
+      void persistSavedListingIds(currentSeller?.id, nextIds);
+      return nextIds;
     });
   };
 
@@ -2622,11 +2748,12 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
       computeSellerAnalytics({
         myListings,
         events: listingEvents as ListingEventRow[],
+        leads,
         duration: statsDuration,
         followerStats,
         fallbackFollowersCount: Number(currentSeller?.followers_count || 0),
       }),
-    [myListings, listingEvents, statsDuration, todayDateKey, followerStats, currentSeller?.followers_count]
+    [myListings, listingEvents, leads, statsDuration, todayDateKey, followerStats, currentSeller?.followers_count]
   );
 
   // Reports count from DB or seller record
@@ -3226,6 +3353,8 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
     Boolean(activeOrderDetail) ||
     Boolean(activeReviewDetail) ||
     Boolean(activeCallBackOrder) ||
+    Boolean(activeReelCallListing) ||
+    Boolean(activeReelCheckoutListing) ||
     isSearchOpen ||
     showSettingsModal ||
     showAccountSwitcher ||
@@ -3448,6 +3577,26 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
             isPagerDragging={isPagerDragging}
             onEndReached={handleLoadMoreListings}
             onOpenListingDetail={handleOpenListingDetail}
+            onOpenCallSeller={(item) => {
+              const sid = String(item?.seller_id || item?.sellers?.id || '');
+              if (currentSeller?.id && sid === String(currentSeller.id)) {
+                Alert.alert('Your Listing', 'This is your own video listing.');
+                return;
+              }
+              setActiveReelCallListing(item);
+            }}
+            onOpenCheckout={(item) => {
+              const sid = String(item?.seller_id || item?.sellers?.id || '');
+              if (currentSeller?.id && sid === String(currentSeller.id)) {
+                Alert.alert('Your Listing', 'You cannot place an order on your own listing.');
+                return;
+              }
+              if (String(item?.status || '').toLowerCase() === 'sold') {
+                Alert.alert('Item Sold', 'This item has already been marked as sold.');
+                return;
+              }
+              setActiveReelCheckoutListing(item);
+            }}
             onOpenSellerProfile={(targetSeller) => {
               if (targetSeller.id === currentSeller?.id) {
                 setActiveTab('profile');
@@ -3525,6 +3674,7 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
           <ProfileTab
             currentSeller={currentSeller}
             myListings={myListings}
+            savedListings={savedListings}
             followedSellerIds={followedSellerIds}
             loading={loading}
             refreshing={activeTab === 'profile' && refreshingTab === 'profile'}
@@ -3585,7 +3735,7 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
         visible={activeTab === 'analytics'}
         onClose={() => setActiveTab('profile')}
         zIndex={275}
-        hasOverlayAbove={Boolean(activeDetailListing)}
+        hasOverlayAbove={Boolean(activeDetailListing || myConnectionsTab)}
       >
         <View style={{ flex: 1, paddingTop: insets.top, backgroundColor: colors.bg }}>
           <AnalyticsTab
@@ -3597,6 +3747,7 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
             sortedMyPosts={sortedMyPosts}
             resolvedReportsCount={resolvedReportsCount}
             resolvedRatingScore={resolvedRatingScore}
+            resolvedReviewsCount={dbReviewsCount ?? Number(currentSeller?.reviews_count ?? 0)}
             loading={loading}
             refreshing={activeTab === 'analytics' && refreshingTab === 'analytics'}
             onRefresh={() => void handleTabRefresh('analytics')}
@@ -3606,6 +3757,8 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
               setActiveTab('profile');
             }}
             onOpenListingDetail={handleOpenListingDetail}
+            onOpenFollowers={() => setMyConnectionsTab('followers')}
+            onOpenOrders={() => setActiveTab('notifications')}
           />
         </View>
       </SlidePageOverlay>
@@ -3947,6 +4100,9 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
         onSignOut={() => {
           void handleCleanSignOut();
         }}
+        onAccountDeleted={(uid, name) => {
+          void handleCleanAccountDeleted(uid, name);
+        }}
         onSellerUpdated={(updated) => {
           setCurrentSeller((prev: any) => {
             const merged = { ...prev, ...updated };
@@ -4178,6 +4334,22 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
 
       <CenteredSuccessHud
         inline={true}
+        visible={Boolean(accountDeletedNotice)}
+        title="Account Deleted"
+        subtitle={
+          accountDeletedNotice
+            ? `${accountDeletedNotice.deletedName} and its listings were deleted. You're now signed in as ${accountDeletedNotice.switchedToName}.`
+            : 'Your account has been permanently deleted.'
+        }
+        iconName="checkmark-circle"
+        iconColor="#059669"
+        iconBgColor="rgba(5, 150, 105, 0.14)"
+        buttonText="Continue"
+        onDismiss={() => onDismissAccountDeletedNotice?.()}
+      />
+
+      <CenteredSuccessHud
+        inline={true}
         visible={Boolean(reviewSuccessSellerName)}
         title="Review Posted"
         subtitle={
@@ -4370,6 +4542,81 @@ export const SellerDashboard: React.FC<SellerDashboardProps> = ({
             Alert.alert('Dial Failed', `Could not start phone call to ${phone}.`);
           });
         }}
+      />
+
+      {/* DIRECT CALL SELLER OVER VIDEO TAB (NO LISTING DETAIL INTERMEDIATE) */}
+      <CallOptionsSheet
+        visible={Boolean(activeReelCallListing)}
+        role="seller"
+        seller={
+          activeReelCallListing?.sellers || {
+            id: activeReelCallListing?.seller_id,
+            full_name: 'Nia Seller',
+            location: activeReelCallListing?.location || null,
+          }
+        }
+        listing={activeReelCallListing || undefined}
+        onClose={() => setActiveReelCallListing(null)}
+        onCallInApp={() => {
+          if (!activeReelCallListing) return;
+          const seller = activeReelCallListing.sellers || {
+            id: activeReelCallListing.seller_id,
+            full_name: 'Nia Seller',
+          };
+          if (!seller?.id) {
+            Alert.alert('NIA Call Unavailable', 'Seller account information is unavailable.');
+            return;
+          }
+          if (currentSeller?.id && String(seller.id) === String(currentSeller.id)) {
+            Alert.alert('Your Listing', 'You cannot place an in-app call to your own listing.');
+            return;
+          }
+          void startInAppCall({
+            callee: seller,
+            listing: activeReelCallListing,
+          });
+        }}
+        onCallPhone={() => {
+          if (!activeReelCallListing) return;
+          const seller = activeReelCallListing.sellers || {};
+          const phone = String(seller.phone || seller.whatsapp_phone || '').trim();
+          if (!phone) {
+            Alert.alert('Phone Unavailable', 'Phone number not available for this seller.');
+            return;
+          }
+          trackListingEvent({
+            listingId: String(activeReelCallListing.id),
+            sellerId: seller.id || activeReelCallListing.seller_id,
+            eventType: 'call',
+            currentSellerId: currentSeller?.id,
+          }).catch(() => {});
+          Linking.openURL(`tel:${phone}`).catch(() => {
+            Alert.alert('Dial Failed', `Could not start phone call to ${phone}.`);
+          });
+        }}
+      />
+
+      {/* DIRECT CHECKOUT OVER VIDEO TAB (NO LISTING DETAIL INTERMEDIATE) */}
+      <DirectCheckoutSheet
+        visible={Boolean(activeReelCheckoutListing)}
+        listing={activeReelCheckoutListing}
+        currentSeller={currentSeller}
+        onClose={() => setActiveReelCheckoutListing(null)}
+        onOrderSuccess={(payload) => {
+          setReelOrderSuccessHud(payload);
+        }}
+      />
+
+      <CenteredSuccessHud
+        inline={true}
+        visible={Boolean(reelOrderSuccessHud)}
+        title={reelOrderSuccessHud?.title || 'Order Sent'}
+        subtitle={reelOrderSuccessHud?.subtitle}
+        iconName="bag-check"
+        iconColor="#059669"
+        iconBgColor="rgba(5, 150, 105, 0.14)"
+        buttonText="Done"
+        onDismiss={() => setReelOrderSuccessHud(null)}
       />
 
       {/* EPHEMERAL FOLLOWED SELLER NEW POST BANNER (never saved to Notifications tab) */}

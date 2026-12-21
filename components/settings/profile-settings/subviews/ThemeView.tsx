@@ -15,7 +15,37 @@ export const ThemeView: React.FC<ThemeViewProps> = ({ selectedTheme, onSelectThe
 
   return (
     <View style={styles.container}>
-      {/* Light Mode (Default) */}
+      {/* System (Matches Phone Theme) */}
+      <TouchableOpacity
+        style={[
+          styles.card,
+          {
+            backgroundColor: colors.cardBg,
+            borderColor: selectedTheme === 'system' ? colors.outlineStroke : colors.border,
+          },
+        ]}
+        onPress={() => {
+          triggerHaptic();
+          onSelectTheme('system');
+        }}
+        activeOpacity={0.75}
+      >
+        <View style={styles.row}>
+          <View style={[styles.iconCircle, { backgroundColor: colors.iconBg }]}>
+            <Ionicons name="phone-portrait-outline" size={19} color={colors.textPrimary} />
+          </View>
+          <View style={{ flex: 1 }}>
+            <Text style={[styles.title, { color: colors.textPrimary }]}>System</Text>
+          </View>
+          {selectedTheme === 'system' ? (
+            <Ionicons name="checkmark-circle" size={22} color={colors.textPrimary} />
+          ) : (
+            <View style={[styles.radioUnselected, { borderColor: colors.border }]} />
+          )}
+        </View>
+      </TouchableOpacity>
+
+      {/* Light Mode */}
       <TouchableOpacity
         style={[
           styles.card,

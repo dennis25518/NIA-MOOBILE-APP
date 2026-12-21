@@ -18,6 +18,13 @@ export interface FollowerPeriodStats {
   prevPeriodFollowers: number;
 }
 
+export interface AnalyticsInsight {
+  icon: string;
+  title: string;
+  body: string;
+  listingId?: string | null;
+}
+
 export interface ComputedSellerAnalytics {
   totalViews: number;
   totalCalls: number;
@@ -34,18 +41,29 @@ export interface ComputedSellerAnalytics {
   callsGrowthTrend: 'up' | 'down' | 'flat';
   ordersDeltaLabel: string;
   ordersGrowthTrend: 'up' | 'down' | 'flat';
+  orderValueTzs: number;
+  pendingOrdersCount: number;
+  completedOrdersCount: number;
+  conversionRate: number;
+  conversionRateLabel: string;
   sparklinePoints: number[];
   days: string[];
   dayDates: string[];
+  dayFullLabels: string[];
   todayIndex: number;
   dayViews: number[];
+  dayCalls: number[];
+  dayOrders: number[];
   maxDayViews: number;
   peakDay: string;
   peakCount: number;
   avgViews: string;
+  perPostStats: Record<string, { views: number; calls: number; orders: number }>;
+  insight: AnalyticsInsight | null;
 }
 
 const WEEKDAY_SHORT = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat'];
+const MONTH_SHORT = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 
 /**
  * Returns YYYY-MM-DD in the user's local timezone (e.g. EAT UTC+3)
@@ -360,11 +378,19 @@ function buildGrowthBadge(
 export function computeSellerAnalytics(params: {
   myListings: any[];
   events: ListingEventRow[];
+  leads?: any[];
   duration: DurationOption;
   followerStats?: FollowerPeriodStats | null;
   fallbackFollowersCount?: number;
 }): ComputedSellerAnalytics {
-  const { myListings, events, duration, followerStats, fallbackFollowersCount = 0 } = params;
+  const {
+    myListings,
+    events,
+    leads = [],
+    duration,
+    followerStats,
+    fallbackFollowersCount = 0,
+  } = params;
   const durationDays = parseDurationDays(duration);
   const now = new Date();
   const todayMidnight = getLocalMidnight(now);
@@ -376,33 +402,35 @@ export function computeSellerAnalytics(params: {
   const currentEndMs = todayMidnight.getTime() + DAY_MS - 1;
   const prevStartMs = currentStartMs - durationDays * DAY_MS;
 
-  // Build exact daily map for every local calendar day in the current window
+  // Build exact daily maps for every local calendar day in the current window
   const dailyViewsMap = new Map<string, number>();
+  const dailyCallsMap = new Map<string, number>();
+  const dailyOrdersMap = new Map<string, number>();
   const windowDateKeys: string[] = [];
   for (let i = durationDays - 1; i >= 0; i--) {
     const d = new Date(todayMidnight.getTime() - i * DAY_MS);
     const key = getLocalDateKey(d);
     windowDateKeys.push(key);
     dailyViewsMap.set(key, 0);
+    dailyCallsMap.set(key, 0);
+    dailyOrdersMap.set(key, 0);
   }
 
-  // Current calendar week: Monday -> Sunday (e.g. Mon 23, Tue 24, ..., Thu 26, Fri 27, Sat 28, Sun 29)
-  const todayJsDay = todayMidnight.getDay(); // 0=Sun, 1=Mon, ..., 6=Sat
-  const todayMonIndex = todayJsDay === 0 ? 6 : todayJsDay - 1; // 0=Mon .. 6=Sun
-  const mondayMidnight = new Date(todayMidnight.getTime() - todayMonIndex * DAY_MS);
-
-  const weekKeys: string[] = [];
+  // Rolling last 7 days ending TODAY (never shows empty future days on Mondays)
+  const rollingKeys: string[] = [];
   const days: string[] = [];
   const dayDates: string[] = [];
-  for (let i = 0; i < 7; i++) {
-    const d = new Date(mondayMidnight.getTime() + i * DAY_MS);
+  const dayFullLabels: string[] = [];
+  for (let i = 6; i >= 0; i--) {
+    const d = new Date(todayMidnight.getTime() - i * DAY_MS);
     const key = getLocalDateKey(d);
-    weekKeys.push(key);
+    rollingKeys.push(key);
     days.push(WEEKDAY_SHORT[d.getDay()]);
     dayDates.push(String(d.getDate()));
-    if (!dailyViewsMap.has(key)) {
-      dailyViewsMap.set(key, 0);
-    }
+    dayFullLabels.push(`${WEEKDAY_SHORT[d.getDay()]} ${d.getDate()} ${MONTH_SHORT[d.getMonth()]}`);
+    if (!dailyViewsMap.has(key)) dailyViewsMap.set(key, 0);
+    if (!dailyCallsMap.has(key)) dailyCallsMap.set(key, 0);
+    if (!dailyOrdersMap.has(key)) dailyOrdersMap.set(key, 0);
   }
 
   // Aggregate totals across the seller's listings (for legacy counts & reports)
@@ -422,23 +450,42 @@ export function computeSellerAnalytics(params: {
   let currOrders = 0;
   let prevOrders = 0;
 
+  const perPostStats: Record<string, { views: number; calls: number; orders: number }> = {};
+  const ensurePostBucket = (lid: string) => {
+    if (!perPostStats[lid]) {
+      perPostStats[lid] = { views: 0, calls: 0, orders: 0 };
+    }
+    return perPostStats[lid];
+  };
+  myListings.forEach((item) => ensurePostBucket(String(item.id)));
+
   events.forEach((ev) => {
     const d = new Date(ev.created_at);
     const ts = d.getTime();
     if (isNaN(ts)) return;
     const kind = classifyEventType(ev.event_type);
+    const lid = String(ev.listing_id || '');
 
     if (ts >= currentStartMs && ts <= currentEndMs) {
+      const key = getLocalDateKey(d);
       if (kind === 'view') {
         currViews += 1;
-        const key = getLocalDateKey(d);
         if (dailyViewsMap.has(key)) {
           dailyViewsMap.set(key, (dailyViewsMap.get(key) || 0) + 1);
         }
+        if (lid) ensurePostBucket(lid).views += 1;
       } else if (kind === 'call') {
         currCalls += 1;
+        if (dailyCallsMap.has(key)) {
+          dailyCallsMap.set(key, (dailyCallsMap.get(key) || 0) + 1);
+        }
+        if (lid) ensurePostBucket(lid).calls += 1;
       } else if (kind === 'order') {
         currOrders += 1;
+        if (dailyOrdersMap.has(key)) {
+          dailyOrdersMap.set(key, (dailyOrdersMap.get(key) || 0) + 1);
+        }
+        if (lid) ensurePostBucket(lid).orders += 1;
       }
     } else if (ts >= prevStartMs && ts < currentStartMs) {
       if (kind === 'view') prevViews += 1;
@@ -447,8 +494,45 @@ export function computeSellerAnalytics(params: {
     }
   });
 
+  // Real order value (TZS) & fulfillment status from buyer_leads in the current period
+  const activePeriodLeads = leads.filter((lead) => {
+    if (!lead) return false;
+    const status = String(lead.order_status || 'pending').toLowerCase();
+    if (status === 'declined') return false;
+    const ts = lead.created_at ? new Date(lead.created_at).getTime() : NaN;
+    return !isNaN(ts) && ts >= currentStartMs && ts <= currentEndMs;
+  });
+
+  let orderValueTzs = 0;
+  let pendingOrdersCount = 0;
+  let completedOrdersCount = 0;
+  const leadOrdersByListing = new Map<string, number>();
+  const leadOrdersByDay = new Map<string, number>();
+
+  activePeriodLeads.forEach((lead) => {
+    const budget = Number(lead.budget_tzs) || 0;
+    if (budget > 0) orderValueTzs += budget;
+
+    const status = String(lead.order_status || 'pending').toLowerCase();
+    if (status === 'confirmed' || status === 'completed') {
+      completedOrdersCount += 1;
+    } else {
+      pendingOrdersCount += 1;
+    }
+
+    const lid = lead.matched_listing_id ? String(lead.matched_listing_id) : '';
+    if (lid) {
+      leadOrdersByListing.set(lid, (leadOrdersByListing.get(lid) || 0) + 1);
+    }
+
+    if (lead.created_at) {
+      const key = getLocalDateKey(new Date(lead.created_at));
+      leadOrdersByDay.set(key, (leadOrdersByDay.get(key) || 0) + 1);
+    }
+  });
+
   // Reconcile any untracked residual views from listings.views_count onto the
-  // listing's exact local calendar day (so Thu 26 views stay pinned on Thu 26)
+  // listing's exact local calendar day
   const trackedViewsByListing = new Map<string, number>();
   events.forEach((ev) => {
     if (classifyEventType(ev.event_type) === 'view') {
@@ -457,12 +541,28 @@ export function computeSellerAnalytics(params: {
     }
   });
 
+  const hasAnyEvents = events.length > 0;
   let reconciledViews = 0;
   myListings.forEach((item) => {
     const lid = String(item.id);
+    const bucket = ensurePostBucket(lid);
     const dbViews = Number(item.views_count) || 0;
+    const dbCalls = Number(item.calls_count) || 0;
+    const dbOrders = Number(item.orders_count || item.texts_count) || 0;
     const loggedViews = trackedViewsByListing.get(lid) || 0;
     const residual = Math.max(0, dbViews - loggedViews);
+
+    if (!hasAnyEvents) {
+      bucket.views = Math.max(bucket.views, dbViews);
+      bucket.calls = Math.max(bucket.calls, dbCalls);
+      bucket.orders = Math.max(bucket.orders, dbOrders);
+    }
+
+    const leadOrders = leadOrdersByListing.get(lid) || 0;
+    if (leadOrders > bucket.orders) {
+      bucket.orders = leadOrders;
+    }
+
     if (residual <= 0) return;
 
     const tsRaw = item.updated_at || item.created_at;
@@ -470,6 +570,9 @@ export function computeSellerAnalytics(params: {
     const ts = d.getTime();
     if (!isNaN(ts) && ts >= currentStartMs && ts <= currentEndMs) {
       reconciledViews += residual;
+      if (!hasAnyEvents) {
+        bucket.views = Math.max(bucket.views, residual);
+      }
       const key = getLocalDateKey(d);
       if (dailyViewsMap.has(key)) {
         dailyViewsMap.set(key, (dailyViewsMap.get(key) || 0) + residual);
@@ -477,17 +580,34 @@ export function computeSellerAnalytics(params: {
     }
   });
 
+  // Merge any direct leads not reflected in listing_events into daily orders map
+  leadOrdersByDay.forEach((leadCount, key) => {
+    if (dailyOrdersMap.has(key)) {
+      const existing = dailyOrdersMap.get(key) || 0;
+      if (leadCount > existing) {
+        dailyOrdersMap.set(key, leadCount);
+      }
+    }
+  });
+
   const effectiveCurrViews = currViews + reconciledViews;
-  const hasAnyEvents = events.length > 0;
   const totalViews = hasAnyEvents ? currViews : effectiveCurrViews > 0 ? effectiveCurrViews : listingTotalViews;
   const totalCalls = hasAnyEvents ? currCalls : listingTotalCalls;
-  const totalOrders = hasAnyEvents ? currOrders : listingTotalOrders;
+  const totalOrders = hasAnyEvents
+    ? Math.max(currOrders, activePeriodLeads.length)
+    : Math.max(listingTotalOrders, activePeriodLeads.length);
+
+  const conversionRate =
+    totalViews > 0 ? Math.min(100, ((totalCalls + totalOrders) / totalViews) * 100) : 0;
+  const conversionRateLabel =
+    conversionRate === 0
+      ? '0%'
+      : `${conversionRate >= 10 ? Math.round(conversionRate) : conversionRate.toFixed(1)}%`;
 
   // Always compare apples-to-apples (real current-window events vs real previous-window events)
-  // so legacy lifetime listing views never inflate the "% vs last period" badge.
   const viewsGrowth = buildGrowthBadge(currViews, prevViews);
   const callsGrowth = buildGrowthBadge(currCalls, prevCalls);
-  const ordersGrowth = buildGrowthBadge(currOrders, prevOrders);
+  const ordersGrowth = buildGrowthBadge(totalOrders, prevOrders);
   const ordersDeltaLabel =
     totalOrders === 0 && prevOrders === 0
       ? '0 this period'
@@ -501,9 +621,8 @@ export function computeSellerAnalytics(params: {
       ? ordersGrowth.trend
       : 'up';
 
-  // Build exact day-by-day Sparkline across the selected duration window
+  // Build day-by-day Sparkline data across the selected duration window
   const rawDailySeries = windowDateKeys.map((k) => dailyViewsMap.get(k) || 0);
-  // Downsample to at most 14 clean buckets for 30/60/90d; keep exact 1-per-day for 7d/14d
   let sparkSeries: number[];
   if (rawDailySeries.length <= 14) {
     sparkSeries = rawDailySeries;
@@ -524,8 +643,10 @@ export function computeSellerAnalytics(params: {
       ? sparkSeries.map((val) => Number((val / maxSpark).toFixed(3)))
       : sparkSeries.map(() => 0);
 
-  // Mon -> Sun current week Activity Bar Chart values (exact per calendar day)
-  const dayViews = weekKeys.map((k) => dailyViewsMap.get(k) || 0);
+  // Rolling last 7 days Activity Bar Chart values (exact per local calendar day)
+  const dayViews = rollingKeys.map((k) => dailyViewsMap.get(k) || 0);
+  const dayCalls = rollingKeys.map((k) => dailyCallsMap.get(k) || 0);
+  const dayOrders = rollingKeys.map((k) => dailyOrdersMap.get(k) || 0);
   const maxDayCount = Math.max(...dayViews, 0);
   const maxDayViews = Math.max(maxDayCount, 1);
   const peakIndex = dayViews.indexOf(maxDayCount);
@@ -541,6 +662,63 @@ export function computeSellerAnalytics(params: {
   const followersDeltaLabel =
     newFollowersCount > 0 ? `+${newFollowersCount} this period` : '0 new this period';
   const followersTrend: 'up' | 'down' | 'flat' = newFollowersCount > 0 ? 'up' : 'flat';
+
+  // Build prioritized actionable seller insight
+  let insight: AnalyticsInsight | null = null;
+  const activeListings = myListings.filter((item) => item.status !== 'sold');
+  const formatTzs = (n: number) => `TZS ${Math.round(n).toLocaleString('en-US')}`;
+
+  if (pendingOrdersCount > 0) {
+    insight = {
+      icon: 'bag-handle-outline',
+      title: `You have ${pendingOrdersCount} pending ${pendingOrdersCount === 1 ? 'order' : 'orders'}`,
+      body:
+        orderValueTzs > 0
+          ? `Respond quickly to confirm and close ${formatTzs(orderValueTzs)} in orders this period.`
+          : 'Open Notifications to confirm or follow up with buyers.',
+      listingId: null,
+    };
+  } else {
+    const highViewNoAction = activeListings.find((item) => {
+      const s = perPostStats[String(item.id)];
+      return s && s.views >= 5 && s.calls === 0 && s.orders === 0;
+    });
+    const zeroViewListings = activeListings.filter((item) => {
+      const s = perPostStats[String(item.id)];
+      return !s || s.views === 0;
+    });
+
+    if (highViewNoAction) {
+      const shortTitle = String(highViewNoAction.title || 'your listing').trim();
+      insight = {
+        icon: 'pricetag-outline',
+        title: `"${shortTitle}" gets views but no calls yet`,
+        body: 'Try refreshing the cover photo, adjusting the price, or turning on Negotiable.',
+        listingId: String(highViewNoAction.id),
+      };
+    } else if (zeroViewListings.length > 0) {
+      insight = {
+        icon: 'sparkles-outline',
+        title: `${zeroViewListings.length} ${zeroViewListings.length === 1 ? 'listing has' : 'listings have'} 0 views`,
+        body: 'Share them to your Story or add a short video to boost discovery.',
+        listingId: String(zeroViewListings[0].id),
+      };
+    } else if (totalCalls + totalOrders > 0 && conversionRate >= 10) {
+      insight = {
+        icon: 'trending-up-outline',
+        title: `Strong ${conversionRateLabel} buyer interest`,
+        body: 'Shoppers are responding well to your posts — keep posting fresh items to grow.',
+        listingId: null,
+      };
+    } else if (myListings.length > 0) {
+      insight = {
+        icon: 'bulb-outline',
+        title: 'Grow your shop reach',
+        body: 'Sellers who post fresh photos or short videos regularly get more calls and orders.',
+        listingId: null,
+      };
+    }
+  }
 
   return {
     totalViews,
@@ -558,14 +736,24 @@ export function computeSellerAnalytics(params: {
     callsGrowthTrend: callsGrowth.trend,
     ordersDeltaLabel,
     ordersGrowthTrend,
+    orderValueTzs,
+    pendingOrdersCount,
+    completedOrdersCount,
+    conversionRate,
+    conversionRateLabel,
     sparklinePoints,
     days,
     dayDates,
-    todayIndex: todayMonIndex,
+    dayFullLabels,
+    todayIndex: 6,
     dayViews,
+    dayCalls,
+    dayOrders,
     maxDayViews,
     peakDay,
     peakCount,
     avgViews,
+    perPostStats,
+    insight,
   };
 }

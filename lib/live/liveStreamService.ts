@@ -34,7 +34,7 @@ export interface LiveCommentRecord {
   sender_name: string;
   sender_avatar?: string | null;
   sender_verified?: boolean;
-  kind: 'chat' | 'join' | 'like' | 'order';
+  kind: 'chat' | 'join' | 'like' | 'order' | 'bid';
   message: string;
   created_at: string;
 }

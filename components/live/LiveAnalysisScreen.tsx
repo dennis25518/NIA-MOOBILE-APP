@@ -20,6 +20,12 @@ import {
   LiveViewerRecord,
 } from '../../lib/live/liveStreamService';
 import { LiveEndedSummaryPayload } from './LiveBroadcasterScreen';
+import {
+  fetchStreamAuctions,
+  formatLiveTzs,
+  LiveAuctionRecord,
+  summarizeLiveSales,
+} from '../../lib/live/liveAuctionService';
 import { SlidePageOverlay } from '../common/SlidePageOverlay';
 import { DefaultUserAvatar } from '../common/DefaultUserAvatar';
 
@@ -87,11 +93,13 @@ export const LiveAnalysisScreen: React.FC<LiveAnalysisScreenProps> = ({
 
   const [loading, setLoading] = useState(false);
   const [analytics, setAnalytics] = useState<LiveStreamAnalyticsData | null>(null);
+  const [auctions, setAuctions] = useState<LiveAuctionRecord[]>([]);
   const [viewerTab, setViewerTab] = useState<'watch' | 'likes'>('watch');
 
   useEffect(() => {
     if (!summary?.stream?.id) {
       setAnalytics(null);
+      setAuctions([]);
       return;
     }
 
@@ -99,17 +107,23 @@ export const LiveAnalysisScreen: React.FC<LiveAnalysisScreenProps> = ({
     setLoading(true);
     setViewerTab('watch');
 
-    void fetchLiveStreamAnalytics({
-      streamId: summary.stream.id,
-      hostSellerId: String(currentSeller?.id || summary.stream.host_seller_id),
-      fallbackStream: summary.stream,
-      fallbackDurationSec: summary.durationSec,
-      fallbackPeakViewers: summary.peakViewers,
-      fallbackLikesCount: summary.likesCount,
-      fallbackCommentsCount: summary.commentsCount,
-    })
-      .then((res) => {
-        if (active) setAnalytics(res);
+    void Promise.all([
+      fetchLiveStreamAnalytics({
+        streamId: summary.stream.id,
+        hostSellerId: String(currentSeller?.id || summary.stream.host_seller_id),
+        fallbackStream: summary.stream,
+        fallbackDurationSec: summary.durationSec,
+        fallbackPeakViewers: summary.peakViewers,
+        fallbackLikesCount: summary.likesCount,
+        fallbackCommentsCount: summary.commentsCount,
+      }),
+      fetchStreamAuctions(summary.stream.id),
+    ])
+      .then(([res, auctionRows]) => {
+        if (active) {
+          setAnalytics(res);
+          setAuctions(auctionRows);
+        }
       })
       .finally(() => {
         if (active) setLoading(false);
@@ -126,6 +140,8 @@ export const LiveAnalysisScreen: React.FC<LiveAnalysisScreenProps> = ({
     summary?.commentsCount,
     currentSeller?.id,
   ]);
+
+  const salesSummary = useMemo(() => summarizeLiveSales(auctions), [auctions]);
 
   const sortedViewers = useMemo<LiveViewerRecord[]>(() => {
     const list = analytics?.viewers || [];
@@ -250,6 +266,56 @@ export const LiveAnalysisScreen: React.FC<LiveAnalysisScreenProps> = ({
               </View>
             </View>
           </View>
+
+          {/* Live Sales Card (shown when any bids or live orders occurred) */}
+          {(salesSummary.soldCount > 0 || salesSummary.totalBids > 0) && (
+            <>
+              <Text style={styles.sectionTitleOutside}>Live Sales</Text>
+              <View style={styles.card}>
+                <View style={styles.topMetricsRow}>
+                  <View style={styles.topMetricCol}>
+                    <Text style={styles.topMetricValue}>{salesSummary.soldCount}</Text>
+                    <Text style={styles.topMetricLabel}>Items sold</Text>
+                  </View>
+                  <View style={styles.topMetricCol}>
+                    <Text style={styles.topMetricValue}>{salesSummary.totalBids}</Text>
+                    <Text style={styles.topMetricLabel}>Total bids</Text>
+                  </View>
+                </View>
+
+                <View style={styles.hairline} />
+
+                <View style={styles.salesRevRow}>
+                  <Text style={styles.salesRevLabel}>Live revenue</Text>
+                  <Text style={styles.salesRevValue}>
+                    {formatLiveTzs(salesSummary.totalRevenueTzs)}
+                  </Text>
+                </View>
+
+                {salesSummary.soldItems.length > 0 && (
+                  <>
+                    <View style={styles.hairline} />
+                    {salesSummary.soldItems.map((sold) => (
+                      <View key={sold.id} style={styles.soldItemRow}>
+                        <View style={{ flex: 1, marginRight: 10 }}>
+                          <Text style={styles.soldItemTitle} numberOfLines={1}>
+                            {sold.title}
+                          </Text>
+                          <Text style={styles.soldItemBuyer} numberOfLines={1}>
+                            {sold.mode === 'auction' ? 'Winner' : 'Buyer'}: {sold.buyerName}
+                            {sold.bidsCount > 0 ? ` · ${sold.bidsCount} bids` : ''}
+                          </Text>
+                        </View>
+                        <Text style={styles.soldItemPrice}>
+                          {formatLiveTzs(sold.priceTzs)}
+                        </Text>
+                      </View>
+                    ))}
+                  </>
+                )}
+              </View>
+            </>
+          )}
 
           {/* Viewers List Card */}
           <Text style={styles.sectionTitleOutside}>Viewers</Text>
@@ -627,5 +693,43 @@ const createStyles = (colors: ThemeColors, isDark: boolean) =>
       color: colors.textMuted,
       textAlign: 'center',
       marginTop: 4,
+    },
+    salesRevRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingVertical: 12,
+    },
+    salesRevLabel: {
+      fontSize: 13.5,
+      fontWeight: '600',
+      color: colors.textSecondary,
+    },
+    salesRevValue: {
+      fontSize: 16,
+      fontWeight: '800',
+      color: '#059669',
+    },
+    soldItemRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      paddingVertical: 10,
+    },
+    soldItemTitle: {
+      fontSize: 14,
+      fontWeight: '700',
+      color: colors.textPrimary,
+    },
+    soldItemBuyer: {
+      fontSize: 12,
+      fontWeight: '500',
+      color: colors.textSecondary,
+      marginTop: 2,
+    },
+    soldItemPrice: {
+      fontSize: 13.5,
+      fontWeight: '800',
+      color: colors.textPrimary,
     },
   });

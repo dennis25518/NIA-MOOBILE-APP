@@ -3,6 +3,7 @@ import {
   Animated,
   Dimensions,
   FlatList,
+  LayoutAnimation,
   Linking,
   Platform,
   Pressable,
@@ -13,6 +14,7 @@ import {
   TouchableOpacity,
   View,
 } from 'react-native';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import { Ionicons } from '@expo/vector-icons';
 import { Image } from 'expo-image';
@@ -24,7 +26,7 @@ import { sanitizeDisplayName, sanitizeListingTitle } from '../../../lib/core/tex
 import { POST_TYPOGRAPHY } from '../../../lib/core/typography';
 import { trackListingEvent } from '../../../lib/commerce/analyticsService';
 import { DefaultUserAvatar } from '../../common/DefaultUserAvatar';
-import { SafetyActionsSheet } from '../../common/SafetyActionsSheet';
+import { PostOptionsSheet } from '../../feed/PostOptionsSheet';
 import { StoryVideoLayer } from '../../feed/StoryVideoLayer';
 import { ReelsSkeleton } from '../../skeletons/ReelsSkeleton';
 import { prewarmVideo } from '../../../lib/media/videoPlayerPool';
@@ -49,6 +51,8 @@ interface ReelsTabProps {
   isPagerDragging?: boolean;
   onEndReached?: () => void;
   onOpenListingDetail: (item: any) => void;
+  onOpenCallSeller?: (item: any) => void;
+  onOpenCheckout?: (item: any) => void;
   onOpenSellerProfile: (seller: any) => void;
   onToggleFollow: (sellerId: string, sellerName?: string) => void;
   onToggleSave: (listingId: string) => void;
@@ -65,11 +69,17 @@ const triggerHaptic = (style = Haptics.ImpactFeedbackStyle.Light) => {
   } catch {}
 };
 
-const formatCount = (n?: number | null) => {
-  const num = Number(n || 0);
-  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(1)}M`;
-  if (num >= 1_000) return `${(num / 1_000).toFixed(1)}K`;
-  return String(num);
+const parsePriceNum = (item: any): number => {
+  const raw = item?.price_tzs ?? item?.price ?? 0;
+  if (typeof raw === 'number') return Number.isFinite(raw) ? raw : 0;
+  const parsed = parseInt(String(raw).replace(/[^0-9]/g, ''), 10);
+  return Number.isNaN(parsed) ? 0 : parsed;
+};
+
+const formatTzsAmount = (item: any): string | null => {
+  const num = parsePriceNum(item);
+  if (num <= 0) return null;
+  return num.toLocaleString('en-US');
 };
 
 const LiveSoundwaveBars: React.FC = () => {
@@ -127,6 +137,7 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
   followingListings,
   currentSeller,
   followedSellerIds,
+  savedListingIds,
   isActive,
   loading = false,
   refreshing = false,
@@ -134,8 +145,11 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
   isPagerDragging = false,
   onEndReached,
   onOpenListingDetail,
+  onOpenCallSeller,
+  onOpenCheckout,
   onOpenSellerProfile,
   onToggleFollow,
+  onToggleSave,
   onOpenPostModal,
   onRecordView,
   activeLiveStreams = [],
@@ -145,6 +159,8 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
   const { isMuted, toggleMute, setActivePost } = useAudioPlayer();
 
   const horizontalPagerRef = useRef<React.ComponentRef<typeof ScrollView> | null>(null);
+  const forYouListRef = useRef<FlatList<ReelsForYouEntry> | null>(null);
+  const followingListRef = useRef<FlatList<any> | null>(null);
 
   const bottomTabBarHeight = 52 + Math.max(insets.bottom, 10);
   const [viewportHeight, setViewportHeight] = useState<number>(
@@ -154,28 +170,130 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
   const [forYouActiveIndex, setForYouActiveIndex] = useState<number>(0);
   const [followingActiveIndex, setFollowingActiveIndex] = useState<number>(0);
   const [isManualPaused, setIsManualPaused] = useState<boolean>(false);
-  const [safetyReelItem, setSafetyReelItem] = useState<any | null>(null);
+  const [endedReelKey, setEndedReelKey] = useState<string | null>(null);
+  const [replayCounters, setReplayCounters] = useState<Record<string, number>>({});
+  const progressAnim = useRef(new Animated.Value(0)).current;
+  const [optionsReelItem, setOptionsReelItem] = useState<any | null>(null);
+  const [hiddenListingIds, setHiddenListingIds] = useState<string[]>([]);
+  const [reelToast, setReelToast] = useState<{
+    message: string;
+    undoListingId?: string;
+  } | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const countedViewIdsRef = useRef<Set<string>>(new Set());
+
+  useEffect(() => {
+    if (!isActive) return;
+    let mounted = true;
+    AsyncStorage.getItem('@nia_hidden_feed_posts_v1')
+      .then((raw) => {
+        if (!mounted || !raw) return;
+        const parsed = JSON.parse(raw);
+        if (Array.isArray(parsed)) {
+          setHiddenListingIds(parsed.map(String));
+        }
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
+  }, [isActive]);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current) {
+        clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  const showReelToast = useCallback((message: string, undoListingId?: string) => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
+    setReelToast({ message, undoListingId });
+    toastTimerRef.current = setTimeout(() => {
+      setReelToast(null);
+    }, 3400);
+  }, []);
+
+  const recordInterestSignal = useCallback(async (listing: any, delta: number) => {
+    const cat = String(listing?.category || '').trim();
+    if (!cat) return;
+    try {
+      const raw = await AsyncStorage.getItem('@nia_feed_interest_signals_v1');
+      const map: Record<string, number> = raw ? JSON.parse(raw) : {};
+      map[cat] = (Number(map[cat]) || 0) + delta;
+      await AsyncStorage.setItem('@nia_feed_interest_signals_v1', JSON.stringify(map));
+    } catch {}
+  }, []);
+
+  const handleMarkInterested = useCallback(
+    (listing: any) => {
+      setOptionsReelItem(null);
+      void recordInterestSignal(listing, 1);
+      showReelToast("We'll show more videos like this");
+    },
+    [recordInterestSignal, showReelToast]
+  );
+
+  const handleMarkNotInterested = useCallback(
+    (listing: any) => {
+      setOptionsReelItem(null);
+      const targetId = listing?.id ? String(listing.id) : '';
+      if (!targetId) return;
+      void recordInterestSignal(listing, -1);
+      LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+      setHiddenListingIds((prev) => {
+        const next = prev.includes(targetId) ? prev : [...prev, targetId];
+        AsyncStorage.setItem('@nia_hidden_feed_posts_v1', JSON.stringify(next)).catch(() => {});
+        return next;
+      });
+      showReelToast('Video hidden', targetId);
+    },
+    [recordInterestSignal, showReelToast]
+  );
+
+  const handleUndoHideListing = useCallback((listingId: string) => {
+    if (toastTimerRef.current) {
+      clearTimeout(toastTimerRef.current);
+    }
+    setReelToast(null);
+    LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+    setHiddenListingIds((prev) => {
+      const next = prev.filter((id) => id !== listingId);
+      AsyncStorage.setItem('@nia_hidden_feed_posts_v1', JSON.stringify(next)).catch(() => {});
+      return next;
+    });
+  }, []);
+
+  const hiddenSet = useMemo(() => new Set(hiddenListingIds), [hiddenListingIds]);
 
   const forYouVideos = useMemo(
     () =>
       listings.filter(
-        (item) => item?.media_type === 'video' && Boolean(item?.video_url)
+        (item) =>
+          item?.media_type === 'video' &&
+          Boolean(item?.video_url) &&
+          !hiddenSet.has(String(item.id))
       ),
-    [listings]
+    [listings, hiddenSet]
   );
 
   const followingVideos = useMemo(() => {
     if (Array.isArray(followingListings)) {
       return followingListings.filter(
-        (item) => item?.media_type === 'video' && Boolean(item?.video_url)
+        (item) =>
+          item?.media_type === 'video' &&
+          Boolean(item?.video_url) &&
+          !hiddenSet.has(String(item.id))
       );
     }
     return forYouVideos.filter((item) => {
       const sid = String(item?.sellers?.id || item?.seller_id || '');
       return Boolean(sid) && followedSellerIds.includes(sid);
     });
-  }, [followingListings, forYouVideos, followedSellerIds]);
+  }, [followingListings, forYouVideos, followedSellerIds, hiddenSet]);
 
   // Mix active live streams smoothly into the Deals feed so users discover live sessions while scrolling
   const forYouFeedItems = useMemo<ReelsForYouEntry[]>(() => {
@@ -222,9 +340,26 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
     return mixed;
   }, [forYouVideos, activeLiveStreams]);
 
+  const activeReelKey = useMemo(() => {
+    if (activeFeedTab === 'for_you') {
+      const entry = forYouFeedItems[forYouActiveIndex];
+      return entry?.kind === 'video' && entry.item?.id
+        ? `fy_${String(entry.item.id)}`
+        : null;
+    }
+    const item = followingVideos[followingActiveIndex];
+    return item?.id ? `fl_${String(item.id)}` : null;
+  }, [activeFeedTab, forYouFeedItems, forYouActiveIndex, followingVideos, followingActiveIndex]);
+
+  const isCurrentReelEnded = Boolean(activeReelKey && endedReelKey === activeReelKey);
+  const activeReplayCount = activeReelKey ? replayCounters[activeReelKey] || 0 : 0;
+
   useEffect(() => {
     setIsManualPaused(false);
-  }, [activeFeedTab, forYouActiveIndex, followingActiveIndex, isActive]);
+    setEndedReelKey(null);
+    progressAnim.stopAnimation();
+    progressAnim.setValue(0);
+  }, [activeFeedTab, forYouActiveIndex, followingActiveIndex, isActive, progressAnim]);
 
   useEffect(() => {
     if (forYouActiveIndex >= forYouFeedItems.length && forYouFeedItems.length > 0) {
@@ -260,8 +395,8 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
 
   // Sync active reel music soundtrack (replaces video sound when song is attached)
   useEffect(() => {
-    if (!isActive || isManualPaused) {
-      if (isActive && isManualPaused) {
+    if (!isActive || isManualPaused || isCurrentReelEnded) {
+      if (isActive && (isManualPaused || isCurrentReelEnded)) {
         setActivePost(null);
       }
       return;
@@ -306,6 +441,8 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
   }, [
     isActive,
     isManualPaused,
+    isCurrentReelEnded,
+    activeReplayCount,
     activeFeedTab,
     forYouActiveIndex,
     followingActiveIndex,
@@ -316,7 +453,7 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
 
   // Auto-count a real qualified view after 2.5s of active watch time (deduplicated per session)
   useEffect(() => {
-    if (!isActive || isManualPaused || !onRecordView) return;
+    if (!isActive || isManualPaused || isCurrentReelEnded || !onRecordView) return;
     const activeItem =
       activeFeedTab === 'for_you'
         ? forYouFeedItems[forYouActiveIndex]?.kind === 'video'
@@ -337,6 +474,7 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
   }, [
     isActive,
     isManualPaused,
+    isCurrentReelEnded,
     activeFeedTab,
     forYouActiveIndex,
     followingActiveIndex,
@@ -345,15 +483,97 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
     onRecordView,
   ]);
 
-  const handleSelectFeedTab = (tab: 'for_you' | 'following') => {
-    if (tab === activeFeedTab) return;
-    triggerHaptic();
-    setActiveFeedTab(tab);
-    horizontalPagerRef.current?.scrollTo({
-      x: tab === 'for_you' ? 0 : SCREEN_WIDTH,
-      animated: true,
-    });
-  };
+  const handleSelectFeedTab = useCallback(
+    (tab: 'for_you' | 'following') => {
+      if (tab === activeFeedTab) return;
+      triggerHaptic();
+      setActiveFeedTab(tab);
+      horizontalPagerRef.current?.scrollTo({
+        x: tab === 'for_you' ? 0 : SCREEN_WIDTH,
+        animated: true,
+      });
+    },
+    [activeFeedTab]
+  );
+
+  const handleVideoProgress = useCallback(
+    (currentTimeSec: number, durationSec: number) => {
+      const ratio =
+        durationSec > 0 ? Math.max(0, Math.min(1, currentTimeSec / durationSec)) : 0;
+      Animated.timing(progressAnim, {
+        toValue: ratio,
+        duration: 110,
+        useNativeDriver: true,
+      }).start();
+    },
+    [progressAnim]
+  );
+
+  const handleVideoEnded = useCallback(
+    (reelKey: string) => {
+      progressAnim.stopAnimation();
+      progressAnim.setValue(1);
+      setIsManualPaused(false);
+      setEndedReelKey(reelKey);
+    },
+    [progressAnim]
+  );
+
+  const handleWatchAgain = useCallback(
+    (reelKey: string) => {
+      triggerHaptic();
+      setEndedReelKey(null);
+      setIsManualPaused(false);
+      progressAnim.stopAnimation();
+      progressAnim.setValue(0);
+      setReplayCounters((prev) => ({ ...prev, [reelKey]: (prev[reelKey] || 0) + 1 }));
+    },
+    [progressAnim]
+  );
+
+  const handleWatchMoreVideos = useCallback(
+    (reelKey: string, feedKind: 'for_you' | 'following', currentIndex: number) => {
+      triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+      setEndedReelKey(null);
+      progressAnim.stopAnimation();
+      progressAnim.setValue(0);
+
+      if (feedKind === 'for_you') {
+        if (currentIndex + 1 < forYouFeedItems.length) {
+          forYouListRef.current?.scrollToIndex({
+            index: currentIndex + 1,
+            animated: true,
+          });
+        } else {
+          onEndReached?.();
+          if (forYouFeedItems.length > 1) {
+            forYouListRef.current?.scrollToIndex({ index: 0, animated: true });
+          } else {
+            handleWatchAgain(reelKey);
+          }
+        }
+      } else {
+        if (currentIndex + 1 < followingVideos.length) {
+          followingListRef.current?.scrollToIndex({
+            index: currentIndex + 1,
+            animated: true,
+          });
+        } else if (forYouFeedItems.length > 0) {
+          handleSelectFeedTab('for_you');
+        } else {
+          handleWatchAgain(reelKey);
+        }
+      }
+    },
+    [
+      progressAnim,
+      forYouFeedItems.length,
+      followingVideos.length,
+      onEndReached,
+      handleWatchAgain,
+      handleSelectFeedTab,
+    ]
+  );
 
   const handleHorizontalMomentumEnd = (e: any) => {
     const offsetX = e?.nativeEvent?.contentOffset?.x ?? 0;
@@ -425,10 +645,15 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
         Boolean(currentSeller?.id) &&
         String(currentSeller?.id) === sellerId;
       const isFollowing = followedSellerIds.includes(sellerId);
+      const isSaved = savedListingIds.map(String).includes(String(item.id));
+      const reelKey = `${feedKind === 'for_you' ? 'fy' : 'fl'}_${String(item.id)}`;
       const activeIdxForFeed =
         feedKind === 'for_you' ? forYouActiveIndex : followingActiveIndex;
       const isCurrentReel =
         isActive && activeFeedTab === feedKind && index === activeIdxForFeed;
+      const isEnded = isCurrentReel && endedReelKey === reelKey;
+      const restartKey = replayCounters[reelKey] || 0;
+      const priceAmount = formatTzsAmount(item);
       const posterUri =
         item?.thumbnail_url ||
         (Array.isArray(item?.images) && item.images[0]) ||
@@ -452,6 +677,7 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
           <Pressable
             style={{ width: SCREEN_WIDTH, height: viewportHeight }}
             onPress={() => {
+              if (isEnded) return;
               triggerHaptic();
               setIsManualPaused((prev) => !prev);
             }}
@@ -462,12 +688,16 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
               style={{ width: SCREEN_WIDTH, height: viewportHeight }}
               contentFit="cover"
               surfaceType="textureView"
-              paused={!isCurrentReel || isManualPaused}
+              paused={!isCurrentReel || isManualPaused || isEnded}
               muted={isMuted || hasAttachedMusic}
-              loop={true}
+              loop={false}
+              restartKey={restartKey}
+              resetToStartOnMount={true}
+              onProgress={isCurrentReel && !isEnded ? handleVideoProgress : undefined}
+              onEnded={isCurrentReel ? () => handleVideoEnded(reelKey) : undefined}
             />
 
-            {isCurrentReel && isManualPaused && (
+            {isCurrentReel && isManualPaused && !isEnded && (
               <View style={styles.centerPauseOverlay} pointerEvents="none">
                 <View style={styles.centerPauseCircle}>
                   <Ionicons
@@ -481,6 +711,30 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
             )}
           </Pressable>
 
+          {/* END-OF-VIDEO OVERLAY (NO ENDLESS REPLAY) */}
+          {isEnded && (
+            <View style={styles.endedOverlay}>
+              <TouchableOpacity
+                style={styles.watchMoreBtn}
+                onPress={() => handleWatchMoreVideos(reelKey, feedKind, index)}
+                activeOpacity={0.9}
+              >
+                <View style={styles.watchMoreIconBox}>
+                  <Ionicons name="play" size={13} color="#FFFFFF" style={{ marginLeft: 1.5 }} />
+                </View>
+                <Text style={styles.watchMoreBtnText}>Watch more videos</Text>
+              </TouchableOpacity>
+
+              <TouchableOpacity
+                style={styles.watchAgainBtn}
+                onPress={() => handleWatchAgain(reelKey)}
+                activeOpacity={0.78}
+              >
+                <Text style={styles.watchAgainBtnText}>Watch again</Text>
+              </TouchableOpacity>
+            </View>
+          )}
+
           {/* BOTTOM COMMERCE & ACTION OVERLAY */}
           <LinearGradient
             colors={['transparent', 'rgba(0,0,0,0.42)', 'rgba(0,0,0,0.85)']}
@@ -488,7 +742,7 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
             pointerEvents="box-none"
           >
             <View style={styles.bottomRow} pointerEvents="box-none">
-              {/* LEFT: SELLER ROW -> PRODUCT TITLE */}
+              {/* LEFT: SELLER ROW -> PRODUCT TITLE -> PRICE PILL */}
               <View style={styles.leftStack} pointerEvents="box-none">
                 <View style={styles.sellerRow}>
                   <TouchableOpacity
@@ -553,62 +807,87 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
                     style={styles.productTitleChevron}
                   />
                 </TouchableOpacity>
+
+                {priceAmount ? (
+                  <TouchableOpacity
+                    style={styles.reelPricePill}
+                    onPress={() => {
+                      triggerHaptic();
+                      onOpenListingDetail(item);
+                    }}
+                    activeOpacity={0.82}
+                  >
+                    <Text style={styles.reelPriceText} numberOfLines={1}>
+                      <Text style={styles.reelPriceCurrency}>TZS </Text>
+                      {priceAmount}
+                    </Text>
+                  </TouchableOpacity>
+                ) : null}
               </View>
 
-              {/* RIGHT VERTICAL STRIP (VIEWS, CALL, ORDERS, MUSIC) */}
+              {/* RIGHT VERTICAL ACTION RAIL (OPTION A: CLEAN ACTIONS, NO PUBLIC STATS) */}
               <View style={styles.rightRail}>
                 <TouchableOpacity
                   style={styles.railActionBtn}
                   onPress={() => {
-                    triggerHaptic();
-                    onOpenListingDetail(item);
+                    if (onOpenCallSeller) {
+                      triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+                      onOpenCallSeller(item);
+                    } else {
+                      handleCallSeller(item);
+                    }
                   }}
                   activeOpacity={0.8}
+                  accessibilityLabel="Call seller"
                 >
                   <Ionicons
-                    name="eye-outline"
-                    size={28}
+                    name="call-outline"
+                    size={25}
                     color="#FFFFFF"
                     style={styles.railIconShadow}
                   />
-                  <Text style={styles.railValueText}>
-                    {formatCount(item.views_count || 0)}
-                  </Text>
+                  <Text style={styles.railLabelText}>Call</Text>
                 </TouchableOpacity>
 
                 <TouchableOpacity
                   style={styles.railActionBtn}
-                  onPress={() => handleCallSeller(item)}
+                  onPress={() => {
+                    triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+                    if (onOpenCheckout) {
+                      onOpenCheckout(item);
+                    } else {
+                      onOpenListingDetail(item);
+                    }
+                  }}
                   activeOpacity={0.8}
+                  accessibilityLabel="Order product"
                 >
                   <Ionicons
-                    name="call-outline"
-                    size={26}
+                    name="bag-handle-outline"
+                    size={25}
                     color="#FFFFFF"
                     style={styles.railIconShadow}
                   />
-                  <Text style={styles.railValueText}>
-                    {formatCount(item.calls_count || 0)}
-                  </Text>
+                  <Text style={styles.railLabelText}>Order</Text>
                 </TouchableOpacity>
 
                 <TouchableOpacity
                   style={styles.railActionBtn}
                   onPress={() => {
                     triggerHaptic();
-                    onOpenListingDetail(item);
+                    onToggleSave(String(item.id));
+                    showReelToast(isSaved ? 'Removed from Saved' : 'Saved to your profile');
                   }}
                   activeOpacity={0.8}
+                  accessibilityLabel={isSaved ? 'Remove from saved' : 'Save video'}
                 >
                   <Ionicons
-                    name="bag-handle-outline"
-                    size={26}
+                    name={isSaved ? 'bookmark' : 'bookmark-outline'}
+                    size={25}
                     color="#FFFFFF"
                     style={styles.railIconShadow}
                   />
-                  <Text style={styles.railValueText}>
-                    {formatCount(item.orders_count || item.texts_count || 0)}
-                  </Text>
+                  <Text style={styles.railLabelText}>{isSaved ? 'Saved' : 'Save'}</Text>
                 </TouchableOpacity>
 
                 <TouchableOpacity
@@ -622,7 +901,7 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
                 >
                   <Ionicons
                     name={isMuted ? 'volume-mute-outline' : 'volume-high-outline'}
-                    size={26}
+                    size={25}
                     color="#FFFFFF"
                     style={styles.railIconShadow}
                   />
@@ -633,22 +912,43 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
                     style={styles.railActionBtn}
                     onPress={() => {
                       triggerHaptic();
-                      setSafetyReelItem(item);
+                      setOptionsReelItem(item);
                     }}
                     activeOpacity={0.8}
-                    accessibilityLabel="Report or block options"
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    accessibilityLabel="Video options"
                   >
-                    <Ionicons
-                      name="ellipsis-horizontal"
-                      size={24}
-                      color="#FFFFFF"
-                      style={styles.railIconShadow}
-                    />
+                    <View style={styles.staggeredMenuWrap}>
+                      <View style={[styles.staggeredMenuBar, { width: 18 }]} />
+                      <View style={[styles.staggeredMenuBar, { width: 11 }]} />
+                      <View style={[styles.staggeredMenuBar, { width: 6 }]} />
+                    </View>
                   </TouchableOpacity>
                 )}
               </View>
             </View>
           </LinearGradient>
+
+          {/* THIN WHITE PROGRESS STRIP TRACKER */}
+          {isCurrentReel && (
+            <View style={styles.progressTrack} pointerEvents="none">
+              <Animated.View
+                style={[
+                  styles.progressFill,
+                  {
+                    transform: [
+                      {
+                        translateX: progressAnim.interpolate({
+                          inputRange: [0, 1],
+                          outputRange: [-SCREEN_WIDTH, 0],
+                        }),
+                      },
+                    ],
+                  },
+                ]}
+              />
+            </View>
+          )}
         </View>
       );
     },
@@ -659,9 +959,21 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
       forYouActiveIndex,
       followingActiveIndex,
       isManualPaused,
+      endedReelKey,
+      replayCounters,
       isMuted,
       currentSeller?.id,
       followedSellerIds,
+      savedListingIds,
+      progressAnim,
+      handleVideoProgress,
+      handleVideoEnded,
+      handleWatchAgain,
+      handleWatchMoreVideos,
+      onToggleSave,
+      onOpenCallSeller,
+      onOpenCheckout,
+      showReelToast,
     ]
   );
 
@@ -857,6 +1169,7 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
               </View>
             ) : (
               <FlatList
+                ref={forYouListRef}
                 data={forYouFeedItems}
                 keyExtractor={(item) => item.id}
                 renderItem={renderForYouItem}
@@ -917,6 +1230,7 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
               </View>
             ) : (
               <FlatList
+                ref={followingListRef}
                 data={followingVideos}
                 keyExtractor={(item) => `fl_${String(item.id)}`}
                 renderItem={renderFollowingItem}
@@ -957,19 +1271,50 @@ export const ReelsTab: React.FC<ReelsTabProps> = ({
         </ScrollView>
       </View>
 
-      <SafetyActionsSheet
-        visible={Boolean(safetyReelItem)}
-        onClose={() => setSafetyReelItem(null)}
-        targetType="listing"
-        targetId={String(safetyReelItem?.id || '')}
-        targetSellerId={
-          safetyReelItem?.sellers?.id || safetyReelItem?.seller_id
-            ? String(safetyReelItem?.sellers?.id || safetyReelItem?.seller_id)
-            : null
-        }
-        targetSellerName={safetyReelItem?.sellers?.full_name || null}
+      {reelToast && (
+        <View
+          style={[styles.reelToastWrap, { bottom: bottomTabBarHeight + 14 }]}
+          pointerEvents="box-none"
+        >
+          <View style={styles.reelToastPill}>
+            <Text style={styles.reelToastText} numberOfLines={1}>
+              {reelToast.message}
+            </Text>
+            {reelToast.undoListingId && (
+              <TouchableOpacity
+                onPress={() => handleUndoHideListing(reelToast.undoListingId!)}
+                hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              >
+                <Text style={styles.reelToastUndoText}>Undo</Text>
+              </TouchableOpacity>
+            )}
+          </View>
+        </View>
+      )}
+
+      <PostOptionsSheet
+        visible={Boolean(optionsReelItem)}
+        onClose={() => setOptionsReelItem(null)}
+        listing={optionsReelItem}
         currentSellerId={currentSeller?.id ? String(currentSeller.id) : null}
-        onBlockedSeller={() => setSafetyReelItem(null)}
+        onInterested={handleMarkInterested}
+        onNotInterested={handleMarkNotInterested}
+        onAboutSeller={(targetSeller) => {
+          setOptionsReelItem(null);
+          if (targetSeller) {
+            onOpenSellerProfile(targetSeller);
+          }
+        }}
+        onReported={(listingId) => {
+          if (listingId) {
+            LayoutAnimation.configureNext(LayoutAnimation.Presets.easeInEaseOut);
+            setHiddenListingIds((prev) => {
+              const next = prev.includes(listingId) ? prev : [...prev, listingId];
+              AsyncStorage.setItem('@nia_hidden_feed_posts_v1', JSON.stringify(next)).catch(() => {});
+              return next;
+            });
+          }
+        }}
       />
     </View>
   );
@@ -1035,13 +1380,67 @@ const styles = StyleSheet.create({
     alignItems: 'center',
     justifyContent: 'center',
   },
+  endedOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: 'rgba(0, 0, 0, 0.48)',
+    alignItems: 'center',
+    justifyContent: 'center',
+    paddingBottom: 56,
+    zIndex: 15,
+  },
+  watchMoreBtn: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'center',
+    backgroundColor: '#FFFFFF',
+    paddingHorizontal: 22,
+    paddingVertical: 13,
+    borderRadius: 999,
+    gap: 10,
+    shadowColor: '#000000',
+    shadowOpacity: 0.25,
+    shadowOffset: { width: 0, height: 4 },
+    shadowRadius: 12,
+    elevation: 6,
+  },
+  watchMoreIconBox: {
+    width: 24,
+    height: 24,
+    borderRadius: 7,
+    backgroundColor: '#111827',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  watchMoreBtnText: {
+    fontSize: 16,
+    fontWeight: '800',
+    color: '#111827',
+    letterSpacing: -0.2,
+  },
+  watchAgainBtn: {
+    marginTop: 18,
+    paddingHorizontal: 16,
+    paddingVertical: 8,
+  },
+  watchAgainBtnText: {
+    fontSize: 15,
+    fontWeight: '700',
+    color: '#FFFFFF',
+    textShadowColor: 'rgba(0, 0, 0, 0.5)',
+    textShadowOffset: { width: 0, height: 1 },
+    textShadowRadius: 3,
+  },
   bottomGradient: {
     position: 'absolute',
     left: 0,
     right: 0,
     bottom: 0,
     paddingTop: 48,
-    paddingBottom: 14,
+    paddingBottom: 18,
     paddingHorizontal: 16,
     zIndex: 20,
   },
@@ -1118,6 +1517,27 @@ const styles = StyleSheet.create({
     textShadowOffset: { width: 0, height: 1 },
     textShadowRadius: 3,
   },
+  reelPricePill: {
+    alignSelf: 'flex-start',
+    marginTop: 8,
+    backgroundColor: 'rgba(0, 0, 0, 0.56)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 255, 255, 0.2)',
+    paddingHorizontal: 10,
+    paddingVertical: 4,
+    borderRadius: 8,
+  },
+  reelPriceText: {
+    fontSize: 13.5,
+    fontWeight: '800',
+    color: '#FFFFFF',
+    letterSpacing: -0.1,
+  },
+  reelPriceCurrency: {
+    fontSize: 11.5,
+    fontWeight: '600',
+    color: 'rgba(255, 255, 255, 0.72)',
+  },
   rightRail: {
     alignItems: 'center',
     gap: 18,
@@ -1132,13 +1552,74 @@ const styles = StyleSheet.create({
     textShadowOffset: { width: 0, height: 1 },
     textShadowRadius: 3,
   },
-  railValueText: {
-    fontSize: 12.5,
+  railLabelText: {
+    fontSize: 11,
     fontWeight: '700',
-    color: '#FFFFFF',
+    color: 'rgba(255, 255, 255, 0.94)',
+    letterSpacing: 0.1,
     textShadowColor: 'rgba(0, 0, 0, 0.5)',
     textShadowOffset: { width: 0, height: 1 },
     textShadowRadius: 3,
+  },
+  staggeredMenuWrap: {
+    width: 18,
+    alignItems: 'flex-start',
+    justifyContent: 'center',
+    gap: 3.5,
+    paddingVertical: 2,
+  },
+  staggeredMenuBar: {
+    height: 2,
+    borderRadius: 1,
+    backgroundColor: '#FFFFFF',
+    shadowColor: '#000000',
+    shadowOpacity: 0.45,
+    shadowOffset: { width: 0, height: 1 },
+    shadowRadius: 2,
+  },
+  progressTrack: {
+    position: 'absolute',
+    left: 0,
+    right: 0,
+    bottom: 0,
+    height: 2.5,
+    backgroundColor: 'rgba(255, 255, 255, 0.26)',
+    overflow: 'hidden',
+    zIndex: 30,
+  },
+  progressFill: {
+    width: '100%',
+    height: '100%',
+    backgroundColor: '#FFFFFF',
+  },
+  reelToastWrap: {
+    position: 'absolute',
+    left: 16,
+    right: 16,
+    alignItems: 'center',
+    zIndex: 60,
+  },
+  reelToastPill: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 12,
+    backgroundColor: 'rgba(17, 24, 39, 0.94)',
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: 'rgba(255, 255, 255, 0.18)',
+    paddingHorizontal: 16,
+    paddingVertical: 11,
+    borderRadius: 999,
+  },
+  reelToastText: {
+    fontSize: 13,
+    fontWeight: '600',
+    color: '#FFFFFF',
+    flexShrink: 1,
+  },
+  reelToastUndoText: {
+    fontSize: 13,
+    fontWeight: '800',
+    color: '#60A5FA',
   },
   emptyState: {
     flex: 1,

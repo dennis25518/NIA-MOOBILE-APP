@@ -19,6 +19,7 @@ export interface AccountSwitchResult {
   success: boolean;
   seller?: any;
   expired?: boolean;
+  deleted?: boolean;
   phone?: string | null;
   error?: string;
 }
@@ -32,6 +33,15 @@ function notifyListeners(accounts: SavedAccountEntry[]) {
       listener(accounts);
     } catch {}
   });
+}
+
+function normalizePhoneKey(phone?: string | null): string {
+  let digits = String(phone || '').replace(/\D/g, '');
+  if (!digits || digits.length < 7) return '';
+  if (digits.length === 10 && digits.startsWith('0')) {
+    digits = `255${digits.slice(1)}`;
+  }
+  return digits;
 }
 
 function normalizeEntries(rawList: any[]): SavedAccountEntry[] {
@@ -61,9 +71,23 @@ function normalizeEntries(rawList: any[]): SavedAccountEntry[] {
     }
   }
 
-  return Array.from(byId.values())
-    .sort((a, b) => b.lastActiveAt - a.lastActiveAt)
-    .slice(0, MAX_SAVED_ACCOUNTS);
+  // Deduplicate by normalized phone number, keeping the newest entry
+  const sortedById = Array.from(byId.values()).sort(
+    (a, b) => b.lastActiveAt - a.lastActiveAt
+  );
+  const seenPhones = new Set<string>();
+  const deduped: SavedAccountEntry[] = [];
+
+  for (const entry of sortedById) {
+    const phoneKey = normalizePhoneKey(entry.phone);
+    if (phoneKey) {
+      if (seenPhones.has(phoneKey)) continue;
+      seenPhones.add(phoneKey);
+    }
+    deduped.push(entry);
+  }
+
+  return deduped.slice(0, MAX_SAVED_ACCOUNTS);
 }
 
 async function persistVault(accounts: SavedAccountEntry[]): Promise<SavedAccountEntry[]> {
@@ -105,6 +129,9 @@ export async function getSavedAccounts(): Promise<SavedAccountEntry[]> {
     const parsed = JSON.parse(raw);
     const normalized = Array.isArray(parsed) ? normalizeEntries(parsed) : [];
     cachedAccounts = normalized;
+    if (Array.isArray(parsed) && normalized.length !== parsed.length) {
+      void persistVault(normalized);
+    }
     return normalized;
   } catch {
     cachedAccounts = [];
@@ -239,6 +266,62 @@ export async function removeSavedAccount(userId: string): Promise<SavedAccountEn
   return persistVault(current.filter((a) => a.userId !== uid));
 }
 
+export async function clearDeletedAccountLocalData(
+  userId: string
+): Promise<SavedAccountEntry[]> {
+  const uid = String(userId || '').trim();
+  if (!uid) return getSavedAccounts();
+  const remaining = await removeSavedAccount(uid);
+  try {
+    await AsyncStorage.multiRemove([
+      `@nia_saved_listings_v1_${uid}`,
+      `@nia_blocked_relations_v1_${uid}`,
+    ]);
+  } catch {}
+  return remaining;
+}
+
+/**
+ * Checks all saved accounts against the live `sellers` table and silently
+ * removes any account that was deleted on the server (along with its local caches).
+ * Never removes accounts if offline or if the query returns an error.
+ */
+export async function pruneDeletedSavedAccounts(): Promise<SavedAccountEntry[]> {
+  const accounts = await getSavedAccounts();
+  if (accounts.length === 0) return [];
+
+  try {
+    const ids = accounts.map((a) => a.userId);
+    const { data, error } = await supabase
+      .from('sellers')
+      .select('id')
+      .in('id', ids);
+
+    if (error || !Array.isArray(data)) {
+      return accounts;
+    }
+
+    const liveIds = new Set(data.map((row: any) => String(row.id)));
+    const deadIds = ids.filter((id) => !liveIds.has(id));
+    if (deadIds.length === 0) {
+      return accounts;
+    }
+
+    for (const deadId of deadIds) {
+      try {
+        await AsyncStorage.multiRemove([
+          `@nia_saved_listings_v1_${deadId}`,
+          `@nia_blocked_relations_v1_${deadId}`,
+        ]);
+      } catch {}
+    }
+
+    return persistVault(accounts.filter((a) => liveIds.has(a.userId)));
+  } catch {
+    return accounts;
+  }
+}
+
 export async function switchToSavedAccount(
   targetUserId: string
 ): Promise<AccountSwitchResult> {
@@ -267,7 +350,7 @@ export async function switchToSavedAccount(
   const accounts = await getSavedAccounts();
   const target = accounts.find((a) => a.userId === uid);
   if (!target) {
-    return { success: false, error: 'Account not found on this device.' };
+    return { success: false, deleted: true, error: 'This account is no longer available.' };
   }
 
   try {
@@ -277,6 +360,26 @@ export async function switchToSavedAccount(
     });
 
     if (error || !data?.session) {
+      const errMsg = String(error?.message || '').toLowerCase();
+      const isDeleted =
+        errMsg.includes('user not found') ||
+        errMsg.includes('user_not_found') ||
+        errMsg.includes('does not exist');
+
+      if (isDeleted) {
+        await clearDeletedAccountLocalData(uid);
+        if (previousSession) {
+          try {
+            await supabase.auth.setSession(previousSession);
+          } catch {}
+        }
+        return {
+          success: false,
+          deleted: true,
+          error: 'This account is no longer available.',
+        };
+      }
+
       if (previousSession) {
         try {
           await supabase.auth.setSession(previousSession);
@@ -286,15 +389,33 @@ export async function switchToSavedAccount(
         success: false,
         expired: true,
         phone: target.phone || null,
-        error: 'This session expired. Please verify your phone number again.',
+        error: 'Please sign in again to use this account.',
       };
     }
 
-    const { data: freshSeller } = await supabase
+    const { data: freshSeller, error: sellerErr } = await supabase
       .from('sellers')
       .select('*')
       .eq('id', uid)
       .maybeSingle();
+
+    if (!freshSeller && !sellerErr) {
+      await clearDeletedAccountLocalData(uid);
+      if (previousSession) {
+        try {
+          await supabase.auth.setSession(previousSession);
+        } catch {}
+      } else {
+        try {
+          await supabase.auth.signOut({ scope: 'local' });
+        } catch {}
+      }
+      return {
+        success: false,
+        deleted: true,
+        error: 'This account is no longer available.',
+      };
+    }
 
     const resolvedSeller = freshSeller || {
       id: uid,
@@ -328,4 +449,25 @@ export async function switchToSavedAccount(
       error: err?.message || 'Could not switch accounts right now.',
     };
   }
+}
+
+export async function switchToNextLiveAccount(
+  excludeUserId?: string
+): Promise<{ seller: any; remainingAccounts: SavedAccountEntry[] } | null> {
+  const excluded = String(excludeUserId || '').trim();
+  const candidates = (await getSavedAccounts()).filter(
+    (entry) => entry.userId && entry.userId !== excluded
+  );
+
+  for (const candidate of candidates) {
+    const res = await switchToSavedAccount(candidate.userId);
+    if (res.success && res.seller) {
+      return {
+        seller: res.seller,
+        remainingAccounts: await getSavedAccounts(),
+      };
+    }
+  }
+
+  return null;
 }

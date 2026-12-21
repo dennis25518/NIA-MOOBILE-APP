@@ -36,6 +36,8 @@ interface MediaPreviewScreenProps {
   selectedMusicTrack: MusicTrack | null;
   onSelectMusicTrack: (track: MusicTrack | null) => void;
   allowAddPhotos?: boolean;
+  maxVideoDurationSec?: number;
+  trimModeLabel?: string;
   onBack: () => void;
   onAddMoreMedia: () => void;
   onNext: () => void;
@@ -50,6 +52,8 @@ export const MediaPreviewScreen: React.FC<MediaPreviewScreenProps> = ({
   selectedMusicTrack,
   onSelectMusicTrack,
   allowAddPhotos = true,
+  maxVideoDurationSec = 60,
+  trimModeLabel = 'Product Video',
   onBack,
   onAddMoreMedia,
   onNext,
@@ -389,8 +393,8 @@ export const MediaPreviewScreen: React.FC<MediaPreviewScreenProps> = ({
           inline
           visible={showTrimModal}
           videoUri={selectedVideoUri}
-          maxDurationSec={60}
-          modeLabel="Product Video"
+          maxDurationSec={maxVideoDurationSec}
+          modeLabel={trimModeLabel}
           onCancel={() => setShowTrimModal(false)}
           onConfirm={(trimmedUri) => {
             setSelectedVideoUri?.(trimmedUri);

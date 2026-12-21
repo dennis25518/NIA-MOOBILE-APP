@@ -1,9 +1,21 @@
 import React, { createContext, useContext, useState, useEffect, useMemo, useCallback } from 'react';
+import { ColorSchemeName, useColorScheme } from 'react-native';
 import AsyncStorage from '@react-native-async-storage/async-storage';
 
-export type ThemeMode = 'light' | 'dark';
+export type ThemeMode = 'system' | 'light' | 'dark';
+export type ResolvedTheme = 'light' | 'dark';
 
 export const THEME_STORAGE_KEY = '@nia_theme_mode_v1';
+
+export function resolveThemeMode(
+  mode: ThemeMode,
+  systemScheme: ColorSchemeName | null | undefined
+): ResolvedTheme {
+  if (mode === 'system') {
+    return systemScheme === 'dark' ? 'dark' : 'light';
+  }
+  return mode;
+}
 
 export interface ThemeColors {
   // Core Canvas & Surfaces (Instagram OLED Hierarchy)
@@ -141,6 +153,7 @@ export const DARK_COLORS: ThemeColors = {
 
 interface ThemeContextValue {
   theme: ThemeMode;
+  resolvedTheme: ResolvedTheme;
   isDark: boolean;
   isHydrated: boolean;
   colors: ThemeColors;
@@ -149,7 +162,8 @@ interface ThemeContextValue {
 }
 
 const ThemeContext = createContext<ThemeContextValue>({
-  theme: 'light',
+  theme: 'system',
+  resolvedTheme: 'light',
   isDark: false,
   isHydrated: false,
   colors: LIGHT_COLORS,
@@ -158,14 +172,15 @@ const ThemeContext = createContext<ThemeContextValue>({
 });
 
 export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
-  const [theme, setThemeState] = useState<ThemeMode>('light');
+  const systemColorScheme = useColorScheme();
+  const [theme, setThemeState] = useState<ThemeMode>('system');
   const [isHydrated, setIsHydrated] = useState(false);
 
   useEffect(() => {
     let mounted = true;
     AsyncStorage.getItem(THEME_STORAGE_KEY)
       .then((saved) => {
-        if (mounted && (saved === 'light' || saved === 'dark')) {
+        if (mounted && (saved === 'system' || saved === 'light' || saved === 'dark')) {
           setThemeState(saved);
         }
       })
@@ -180,29 +195,31 @@ export const ThemeProvider: React.FC<{ children: React.ReactNode }> = ({ childre
     };
   }, []);
 
+  const resolvedTheme = resolveThemeMode(theme, systemColorScheme);
+  const isDark = resolvedTheme === 'dark';
+
   const setTheme = useCallback((mode: ThemeMode) => {
     setThemeState(mode);
     AsyncStorage.setItem(THEME_STORAGE_KEY, mode).catch(() => {});
   }, []);
 
   const toggleTheme = useCallback(() => {
-    setThemeState((prev) => {
-      const next: ThemeMode = prev === 'dark' ? 'light' : 'dark';
-      AsyncStorage.setItem(THEME_STORAGE_KEY, next).catch(() => {});
-      return next;
-    });
-  }, []);
+    const next: ThemeMode = isDark ? 'light' : 'dark';
+    setThemeState(next);
+    AsyncStorage.setItem(THEME_STORAGE_KEY, next).catch(() => {});
+  }, [isDark]);
 
   const value = useMemo<ThemeContextValue>(
     () => ({
       theme,
-      isDark: theme === 'dark',
+      resolvedTheme,
+      isDark,
       isHydrated,
-      colors: theme === 'dark' ? DARK_COLORS : LIGHT_COLORS,
+      colors: isDark ? DARK_COLORS : LIGHT_COLORS,
       setTheme,
       toggleTheme,
     }),
-    [theme, isHydrated, setTheme, toggleTheme]
+    [theme, resolvedTheme, isDark, isHydrated, setTheme, toggleTheme]
   );
 
   if (!isHydrated) {

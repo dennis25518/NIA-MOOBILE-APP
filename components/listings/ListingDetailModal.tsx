@@ -124,10 +124,10 @@ const parseReviewTagsAndBody = (
 const triggerHaptic = (style = Haptics.ImpactFeedbackStyle.Light) => Haptics.impactAsync(style);
 
 const formatTzs = (amount: number | string | undefined | null) => {
-  if (amount === undefined || amount === null) return "0 TZS";
+  if (amount === undefined || amount === null) return "TZS 0";
   const num = typeof amount === "number" ? amount : parseInt(String(amount).replace(/[^0-9]/g, ""), 10);
-  if (isNaN(num)) return "0 TZS";
-  return num.toLocaleString() + " TZS";
+  if (isNaN(num)) return "TZS 0";
+  return `TZS ${num.toLocaleString("en-US")}`;
 };
 
 const formatLocation = (loc: string | null | undefined) => {
@@ -219,6 +219,7 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
   const [isTaxonomyExpanded, setIsTaxonomyExpanded] = useState(false);
   const [isDescriptionExpanded, setIsDescriptionExpanded] = useState(false);
   const [detailActiveTab, setDetailActiveTab] = useState<"details" | "reviews">("details");
+  const [isScrolledPastHero, setIsScrolledPastHero] = useState(false);
   const [isDetailVideoPaused, setIsDetailVideoPaused] = useState(false);
   const [isDetailVideoScrolledOut, setIsDetailVideoScrolledOut] = useState(false);
   const [isFullscreenVideoOpen, setIsFullscreenVideoOpen] = useState(false);
@@ -432,6 +433,7 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
       setHasReportedThisListing(false);
       setIsDetailVideoPaused(false);
       setIsDetailVideoScrolledOut(false);
+      setIsScrolledPastHero(false);
       setIsFullscreenVideoOpen(false);
       setShowMoreSheet(false);
       setShowDeletePostConfirm(false);
@@ -540,7 +542,7 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
   const handleToggleSaveListing = () => {
     if (!activeDetailListing) return;
     triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
-    onToggleSave?.(activeDetailListing.id);
+    onToggleSave?.(String(activeDetailListing.id));
   };
 
   const handleDetailCall = () => {
@@ -1140,20 +1142,38 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
               const key = label.toLowerCase();
               if (addedKeys.has(key)) return;
               addedKeys.add(key);
-              fields.push({ label, value: str });
+              const formatted = /^[a-z]/.test(str)
+                ? str.charAt(0).toUpperCase() + str.slice(1)
+                : str;
+              fields.push({ label, value: formatted });
             };
 
-            // 1. Check raw JSON attributes or metadata if provided
+            // 1. Check raw JSON attributes or metadata if provided (skip internal & boolean flags)
+            const HIDDEN_ATTR_KEYS = new Set([
+              'music_track',
+              'media_aspect_ratio',
+              'media_width',
+              'media_height',
+              'is_negotiable',
+              'price_type',
+              'negotiable',
+              'location',
+              'condition',
+              'category',
+              'subcategory',
+              'thumbnail_url',
+              'video_url',
+              'media_type',
+            ]);
             const rawAttrs = item.attributes || item.metadata || item.details || {};
             if (typeof rawAttrs === 'object' && rawAttrs !== null && !Array.isArray(rawAttrs)) {
               Object.entries(rawAttrs).forEach(([k, v]) => {
-                if (
-                  k === 'music_track' ||
-                  k === 'media_aspect_ratio' ||
-                  k === 'media_width' ||
-                  k === 'media_height' ||
-                  typeof v === 'object'
-                ) return;
+                const lowerKey = k.toLowerCase();
+                if (HIDDEN_ATTR_KEYS.has(lowerKey) || typeof v === 'object' || typeof v === 'boolean') {
+                  return;
+                }
+                const strVal = String(v ?? '').trim().toLowerCase();
+                if (strVal === 'true' || strVal === 'false') return;
                 const formattedKey = k.replace(/_/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
                 addField(formattedKey, v);
               });
@@ -1169,83 +1189,6 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
             if (item.year) addField('Year', item.year);
             if (item.transmission) addField('Gearbox', item.transmission);
 
-            // 3. Condition
-            const conditionStr = item.condition
-              ? item.condition.replace(/_/g, ' ').replace(/\b\w/g, (c: string) => c.toUpperCase())
-              : 'Used - Good';
-            addField('Condition', conditionStr);
-
-            // 4. Category
-            if (item.category) {
-              const catFormatted = item.category
-                .replace(/_/g, ' ')
-                .replace(/\b\w/g, (c: string) => c.toUpperCase());
-              addField('Category', catFormatted);
-            }
-
-            // 5. Smart category-specific field deduction from Title / Category / Description
-            const title = (item.title || '').toUpperCase();
-            const desc = (item.description || '').toUpperCase();
-
-            // Brand deduction
-            if (!addedKeys.has('brand')) {
-              if (title.includes('IPHONE') || title.includes('APPLE') || title.includes('MACBOOK') || title.includes('IPAD')) {
-                addField('Brand', 'Apple');
-              } else if (title.includes('SAMSUNG') || title.includes('GALAXY')) {
-                addField('Brand', 'Samsung');
-              } else if (title.includes('TOYOTA')) {
-                addField('Brand', 'Toyota');
-              } else if (title.includes('NISSAN')) {
-                addField('Brand', 'Nissan');
-              } else if (title.includes('SONY') || title.includes('PLAYSTATION') || title.includes('PS5')) {
-                addField('Brand', 'Sony');
-              } else if (title.includes('HP')) {
-                addField('Brand', 'HP');
-              } else if (title.includes('DELL')) {
-                addField('Brand', 'Dell');
-              } else if (title.includes('NIKE')) {
-                addField('Brand', 'Nike');
-              } else if (title.includes('TECNO')) {
-                addField('Brand', 'Tecno');
-              } else if (title.includes('INFINIX')) {
-                addField('Brand', 'Infinix');
-              }
-            }
-
-            // Model deduction
-            if (!addedKeys.has('model')) {
-              const iphoneMatch = title.match(/IPHONE\s+([0-9]{1,2}(?:\s*(?:PRO\s*MAX|PRO|PLUS|MINI))?)/i);
-              const galaxyMatch = title.match(/(?:GALAXY|SAMSUNG)\s+([A-Z0-9]+(?:\s*(?:ULTRA|PLUS|FE))?)/i);
-              if (iphoneMatch && iphoneMatch[0]) {
-                addField('Model', iphoneMatch[0]);
-              } else if (galaxyMatch && galaxyMatch[0]) {
-                addField('Model', galaxyMatch[0]);
-              }
-            }
-
-            // Storage deduction
-            if (!addedKeys.has('storage')) {
-              const storageMatch = (title + ' ' + desc).match(/\b(32GB|64GB|128GB|256GB|512GB|1TB)\b/i);
-              if (storageMatch && storageMatch[1]) {
-                addField('Storage', storageMatch[1].toUpperCase());
-              }
-            }
-
-            // Color deduction
-            if (!addedKeys.has('color')) {
-              const colorMatch = (title + ' ' + desc).match(/\b(BLACK|WHITE|BLUE|RED|GOLD|SILVER|GREY|GRAY|GREEN|PURPLE|MIDNIGHT)\b/i);
-              if (colorMatch && colorMatch[1]) {
-                addField('Color', colorMatch[1].charAt(0).toUpperCase() + colorMatch[1].slice(1).toLowerCase());
-              }
-            }
-
-            // Location
-            const loc = item.sellers?.location || item.location;
-            if (loc) {
-              const locParts = loc.split(',').map((p: string) => p.trim()).filter(Boolean);
-              addField('Location', locParts[0] || 'Tanzania');
-            }
-
             return fields;
           };
 
@@ -1260,7 +1203,7 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                   'https://eoifowuzoskxbsjejqek.supabase.co/storage/v1/object/public/NIA-ASSETS/listing_images/listing-photos/1794419974080-55gg3.webp',
                 ];
 
-          const isSaved = savedListingIds.includes(activeDetailListing.id);
+          const isSaved = savedListingIds.map(String).includes(String(activeDetailListing.id));
           const effectiveStatus: 'active' | 'sold' =
             localStatusOverride || (activeDetailListing.status === 'sold' ? 'sold' : 'active');
           const handleQuickAvailabilityChange = async (nextStatus: 'active' | 'sold') => {
@@ -1329,20 +1272,114 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
 
           return (
             <View style={styles.detailContainer}>
-              <StatusBar style={isVideoListing || isFullscreenVideoOpen ? 'light' : colors.statusBar} />
+              <StatusBar
+                style={
+                  isScrolledPastHero
+                    ? colors.statusBar
+                    : isVideoListing || isFullscreenVideoOpen
+                    ? 'light'
+                    : colors.statusBar
+                }
+              />
+
+              {/* FIXED TOP BAR: transparent floating back button over hero, solid sticky header after scroll */}
+              {isScrolledPastHero ? (
+                <View
+                  style={[
+                    styles.detailStickyHeader,
+                    {
+                      paddingTop: insets.top,
+                      height: insets.top + 50,
+                    },
+                  ]}
+                >
+                  <TouchableOpacity
+                    style={styles.detailStickyBackBtn}
+                    onPress={() => {
+                      triggerHaptic();
+                      onClose();
+                    }}
+                    activeOpacity={0.7}
+                    hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                    accessibilityLabel="Go back"
+                  >
+                    <Ionicons name="chevron-back" size={24} color={colors.textPrimary} />
+                  </TouchableOpacity>
+                  <View style={styles.detailStickyMeta}>
+                    <Text style={styles.detailStickyTitle} numberOfLines={1}>
+                      {sanitizeListingTitle(activeDetailListing.title, 'Product Item')}
+                    </Text>
+                  </View>
+                  {!isMyPost && onToggleSave ? (
+                    <TouchableOpacity
+                      style={styles.detailStickyBackBtn}
+                      onPress={handleToggleSaveListing}
+                      activeOpacity={0.7}
+                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                      accessibilityLabel={isSaved ? 'Remove from saved' : 'Save listing'}
+                    >
+                      <Ionicons
+                        name={isSaved ? 'bookmark' : 'bookmark-outline'}
+                        size={21}
+                        color={colors.textPrimary}
+                      />
+                    </TouchableOpacity>
+                  ) : (
+                    <View style={{ width: 36 }} />
+                  )}
+                </View>
+              ) : (
+                <View
+                  style={[
+                    styles.detailTopFloatingNav,
+                    { top: Math.max(insets.top, Platform.OS === 'android' ? 36 : 48) },
+                  ]}
+                  pointerEvents="box-none"
+                >
+                  <TouchableOpacity
+                    style={styles.detailFloatingBtn}
+                    onPress={() => {
+                      triggerHaptic();
+                      onClose();
+                    }}
+                    activeOpacity={0.8}
+                    accessibilityLabel="Go back"
+                  >
+                    <Ionicons name="chevron-back" size={22} color="#FFFFFF" />
+                  </TouchableOpacity>
+                  {!isMyPost && onToggleSave && (
+                    <TouchableOpacity
+                      style={styles.detailFloatingBtn}
+                      onPress={handleToggleSaveListing}
+                      activeOpacity={0.8}
+                      accessibilityLabel={isSaved ? 'Remove from saved' : 'Save listing'}
+                    >
+                      <Ionicons
+                        name={isSaved ? 'bookmark' : 'bookmark-outline'}
+                        size={20}
+                        color="#FFFFFF"
+                      />
+                    </TouchableOpacity>
+                  )}
+                </View>
+              )}
 
               {/* MAIN SCROLLABLE CONTENT */}
               <ScrollView
                 ref={detailScrollRef}
                 style={styles.detailScroll}
-                contentContainerStyle={{ paddingBottom: 110 + insets.bottom }}
+                contentContainerStyle={{ paddingBottom: 168 + insets.bottom }}
                 showsVerticalScrollIndicator={false}
                 bounces={true}
-                scrollEventThrottle={32}
+                scrollEventThrottle={16}
                 onScroll={(e) => {
-                  if (!isVideoListing) return;
-                  const scrolledPast = e.nativeEvent.contentOffset.y > mediaHeroHeight * 0.72;
-                  setIsDetailVideoScrolledOut((prev) => (prev !== scrolledPast ? scrolledPast : prev));
+                  const y = e.nativeEvent.contentOffset.y;
+                  const passedHero = y > Math.max(40, mediaHeroHeight - (insets.top + 52));
+                  setIsScrolledPastHero((prev) => (prev !== passedHero ? passedHero : prev));
+                  if (isVideoListing) {
+                    const scrolledPast = y > mediaHeroHeight * 0.72;
+                    setIsDetailVideoScrolledOut((prev) => (prev !== scrolledPast ? scrolledPast : prev));
+                  }
                 }}
               >
                 {/* 1. TOP IMAGE / VIDEO PLAYER */}
@@ -1413,33 +1450,20 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                     </ScrollView>
                   )}
 
-                  {/* FLOATING TOP HEADER OVERLAY */}
-                  <View
-                    style={[
-                      styles.detailTopFloatingNav,
-                      { top: Math.max(insets.top, Platform.OS === 'android' ? 36 : 48) },
-                    ]}
-                  >
-                    <TouchableOpacity
-                      style={styles.detailFloatingBtn}
-                      onPress={() => {
-                        triggerHaptic();
-                        onClose();
-                      }}
-                      activeOpacity={0.8}
+                  {/* Instagram-Style Image Counter (e.g. 1/3) scrolling with hero */}
+                  {!isVideoListing && images.length > 1 && (
+                    <View
+                      style={[
+                        styles.detailImageCounterBadge,
+                        styles.detailImageCounterPos,
+                        musicTrack ? { right: 58 } : null,
+                      ]}
                     >
-                      <Ionicons name="chevron-back" size={22} color="#FFFFFF" />
-                    </TouchableOpacity>
-
-                    {/* Instagram-Style Image Counter (e.g. 1/3) */}
-                    {!isVideoListing && images.length > 1 && (
-                      <View style={styles.detailImageCounterBadge}>
-                        <Text style={styles.detailImageCounterText}>
-                          {detailActiveImageIndex + 1}/{images.length}
-                        </Text>
-                      </View>
-                    )}
-                  </View>
+                      <Text style={styles.detailImageCounterText}>
+                        {detailActiveImageIndex + 1}/{images.length}
+                      </Text>
+                    </View>
+                  )}
 
                   {/* Bottom Left Expand + Bottom Right Mute for Video, or Bottom Right Speaker for Photo Music */}
                   {isVideoListing ? (
@@ -1488,35 +1512,14 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
 
                 {/* 2. OVERLAPPING PRODUCT CARD SHEET */}
                 <View style={styles.detailContentSheet}>
-                  {/* Row 1: Product Name */}
+                  {/* Row 1: Clean Product Title */}
                   <View style={styles.detailTitleRow}>
                     <Text style={styles.detailProductTitle}>
                       {sanitizeListingTitle(activeDetailListing.title, 'Product Item')}
                     </Text>
                   </View>
 
-                  {/* Row 2: Product Price (+ SOLD badge if sold) */}
-                  <View style={[styles.detailPriceRow, { flexDirection: 'row', alignItems: 'center', gap: 10 }]}>
-                    <Text style={styles.detailPriceText}>
-                      {formatTzs(activeDetailListing.price_tzs || activeDetailListing.price)}
-                    </Text>
-                    {effectiveStatus === 'sold' && (
-                      <View
-                        style={{
-                          paddingHorizontal: 9,
-                          paddingVertical: 3,
-                          borderRadius: 6,
-                          backgroundColor: 'rgba(220, 38, 38, 0.14)',
-                        }}
-                      >
-                        <Text style={{ fontSize: 11, fontWeight: '800', color: '#DC2626', letterSpacing: 0.5 }}>
-                          SOLD
-                        </Text>
-                      </View>
-                    )}
-                  </View>
-
-                  {/* Row 3: Product Description (Three lines max with Show More) */}
+                  {/* Row 2: Product Description (Directly beneath Title) */}
                   {(() => {
                     const cleanTitle = sanitizeListingTitle(activeDetailListing.title, 'Product Item');
                     const cleanDesc = sanitizeListingText(activeDetailListing.description);
@@ -1550,17 +1553,17 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                     );
                   })()}
 
-                  {/* Row 4: Details Section (Category Taxonomy Grid in 2-Column Flow) */}
+                  {/* Row 3: Unified Borderless 2-Column Specs (Value over Label) */}
                   {taxonomyFields.length > 0 && (
                     <View style={styles.detailDetailsSection}>
                       <View style={styles.detailTaxonomyGrid}>
                         {visibleTaxonomy.map((f, idx) => (
                           <View key={idx} style={styles.detailTaxonomyItem}>
+                            <Text style={styles.detailTaxonomyValue} numberOfLines={2}>
+                              {f.value}
+                            </Text>
                             <Text style={styles.detailTaxonomyLabel} numberOfLines={1}>
                               {f.label}
-                            </Text>
-                            <Text style={styles.detailTaxonomyValue} numberOfLines={1}>
-                              {f.value}
                             </Text>
                           </View>
                         ))}
@@ -1576,12 +1579,12 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                           activeOpacity={0.7}
                         >
                           <Text style={styles.detailTaxonomyToggleText}>
-                            {isTaxonomyExpanded ? 'Show less' : `Show all details (${taxonomyFields.length})`}
+                            {isTaxonomyExpanded ? 'Hide' : 'Show more'}
                           </Text>
                           <Ionicons
                             name={isTaxonomyExpanded ? 'chevron-up' : 'chevron-down'}
                             size={14}
-                            color={colors.textPrimary}
+                            color={colors.textSecondary}
                             style={{ marginLeft: 4 }}
                           />
                         </TouchableOpacity>
@@ -1589,23 +1592,25 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                     </View>
                   )}
 
-                  {/* Activity Stats Bar (Below Taxonomy, Before Contacting) */}
-                  <View style={styles.detailActivityBar}>
-                    <View style={styles.detailStatItem}>
-                      <Ionicons name="eye-outline" size={15} color={colors.textPrimary} style={{ marginRight: 6 }} />
-                      <Text style={styles.detailStatText}>{activeDetailListing.views_count || 0} Views</Text>
+                  {/* Activity Stats Bar (Own Listing Only — avoids discouraging buyers on new listings) */}
+                  {isMyPost && (
+                    <View style={styles.detailActivityBar}>
+                      <View style={styles.detailStatItem}>
+                        <Ionicons name="eye-outline" size={15} color={colors.textPrimary} style={{ marginRight: 6 }} />
+                        <Text style={styles.detailStatText}>{activeDetailListing.views_count || 0} Views</Text>
+                      </View>
+                      <View style={styles.detailStatDivider} />
+                      <View style={styles.detailStatItem}>
+                        <Ionicons name="call-outline" size={14} color={colors.textPrimary} style={{ marginRight: 6 }} />
+                        <Text style={styles.detailStatText}>{activeDetailListing.calls_count || 0} Calls</Text>
+                      </View>
+                      <View style={styles.detailStatDivider} />
+                      <View style={styles.detailStatItem}>
+                        <Ionicons name="bag-handle-outline" size={14} color={colors.textPrimary} style={{ marginRight: 6 }} />
+                        <Text style={styles.detailStatText}>{activeDetailListing.orders_count || activeDetailListing.texts_count || 0} Orders</Text>
+                      </View>
                     </View>
-                    <View style={styles.detailStatDivider} />
-                    <View style={styles.detailStatItem}>
-                      <Ionicons name="call-outline" size={14} color={colors.textPrimary} style={{ marginRight: 6 }} />
-                      <Text style={styles.detailStatText}>{activeDetailListing.calls_count || 0} Calls</Text>
-                    </View>
-                    <View style={styles.detailStatDivider} />
-                    <View style={styles.detailStatItem}>
-                      <Ionicons name="bag-handle-outline" size={14} color={colors.textPrimary} style={{ marginRight: 6 }} />
-                      <Text style={styles.detailStatText}>{activeDetailListing.orders_count || activeDetailListing.texts_count || 0} Orders</Text>
-                    </View>
-                  </View>
+                  )}
 
                   {/* 5. SELLER PROFILE CARD (Opens Seller Profile smoothly ON TOP — no cut-off) */}
                   <View style={styles.detailSellerCard}>
@@ -1866,49 +1871,42 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                         <ScrollView
                           horizontal
                           showsHorizontalScrollIndicator={false}
-                          contentContainerStyle={{ gap: 10, paddingRight: 8 }}
+                          contentContainerStyle={{ gap: 12, paddingRight: 8 }}
                         >
                           {sellerOtherListings.map((rel) => {
+                            const isRelVideo = rel.media_type === 'video' || Boolean(rel.video_url);
                             const thumb =
-                              Array.isArray(rel.images) && rel.images[0]
+                              rel.thumbnail_url ||
+                              (Array.isArray(rel.images) && rel.images[0]
                                 ? rel.images[0]
                                 : rel.image_url ||
-                                  'https://eoifowuzoskxbsjejqek.supabase.co/storage/v1/object/public/NIA-ASSETS/listing_images/listing-photos/1794419974080-55gg3.webp';
+                                  'https://eoifowuzoskxbsjejqek.supabase.co/storage/v1/object/public/NIA-ASSETS/listing_images/listing-photos/1794419974080-55gg3.webp');
                             return (
                               <TouchableOpacity
                                 key={rel.id}
-                                style={{
-                                  width: 142,
-                                  borderRadius: 14,
-                                  backgroundColor: colors.cardBg,
-                                  borderWidth: 1,
-                                  borderColor: colors.border,
-                                  overflow: 'hidden',
-                                }}
+                                style={styles.moreFromCard}
                                 onPress={() => {
                                   triggerHaptic();
                                   setStackedDetailListing(rel);
                                 }}
                                 activeOpacity={0.85}
                               >
-                                <Image
-                                  source={{ uri: thumb }}
-                                  style={{ width: '100%', height: 112 }}
-                                  contentFit="cover"
-                                />
-                                <View style={{ padding: 8 }}>
-                                  <Text
-                                    style={{ fontSize: 12.5, fontWeight: '700', color: colors.textPrimary }}
-                                    numberOfLines={1}
-                                  >
-                                    {sanitizeListingTitle(rel.title, 'Item')}
-                                  </Text>
-                                  <Text
-                                    style={{ fontSize: 12, fontWeight: '800', color: colors.textSecondary, marginTop: 2 }}
-                                    numberOfLines={1}
-                                  >
-                                    {formatTzs(rel.price_tzs || rel.price)}
-                                  </Text>
+                                <View style={styles.moreFromImageWrap}>
+                                  <Image
+                                    source={{ uri: thumb }}
+                                    style={styles.moreFromImage}
+                                    contentFit="cover"
+                                  />
+                                  {isRelVideo && (
+                                    <View style={styles.moreFromVideoBadge}>
+                                      <Ionicons name="play" size={10} color="#FFFFFF" style={{ marginLeft: 1 }} />
+                                    </View>
+                                  )}
+                                  <View style={styles.moreFromPricePill}>
+                                    <Text style={styles.moreFromPriceText} numberOfLines={1}>
+                                      {formatTzs(rel.price_tzs || rel.price)}
+                                    </Text>
+                                  </View>
                                 </View>
                               </TouchableOpacity>
                             );
@@ -1920,8 +1918,22 @@ export const ListingDetailModal: React.FC<ListingDetailModalProps> = ({
                 </View>
               </ScrollView>
 
-              {/* 8. STICKY BOTTOM ACTION BAR */}
+              {/* 8. STICKY BOTTOM ACTION BAR (Price Strip + Action Buttons) */}
               <View style={[styles.detailBottomBar, { paddingBottom: Math.max(insets.bottom, 16) }]}>
+                <View style={styles.detailBottomPriceRow}>
+                  <View style={styles.detailBottomPriceLeft}>
+                    <Text style={styles.detailBottomPriceLabel}>Price</Text>
+                    {effectiveStatus === 'sold' && (
+                      <View style={styles.detailSoldPill}>
+                        <Text style={styles.detailSoldPillText}>SOLD</Text>
+                      </View>
+                    )}
+                  </View>
+                  <Text style={styles.detailBottomPriceText} numberOfLines={1}>
+                    {formatTzs(activeDetailListing.price_tzs || activeDetailListing.price)}
+                  </Text>
+                </View>
+
                 {isMyPost ? (
                   <View style={styles.detailBottomActionsRow}>
                     {/* Left: Black Primary Edit Button */}
@@ -3471,7 +3483,35 @@ const createStyles = (colors: ThemeColors) =>
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'space-between',
-    zIndex: 20,
+    zIndex: 30,
+  },
+  detailStickyHeader: {
+    position: 'absolute',
+    top: 0,
+    left: 0,
+    right: 0,
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingHorizontal: 12,
+    backgroundColor: colors.bg,
+    zIndex: 30,
+  },
+  detailStickyBackBtn: {
+    width: 36,
+    height: 36,
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  detailStickyMeta: {
+    flex: 1,
+    alignItems: 'center',
+    paddingHorizontal: 8,
+  },
+  detailStickyTitle: {
+    fontSize: 15.5,
+    fontWeight: '800',
+    color: colors.textPrimary,
   },
   detailFloatingBtn: {
     width: 40,
@@ -3489,6 +3529,12 @@ const createStyles = (colors: ThemeColors) =>
     alignItems: 'center',
     justifyContent: 'center',
   },
+  detailImageCounterPos: {
+    position: 'absolute',
+    bottom: 14,
+    right: 16,
+    zIndex: 20,
+  },
   detailImageCounterText: {
     fontSize: 12,
     fontWeight: '700',
@@ -3497,7 +3543,7 @@ const createStyles = (colors: ThemeColors) =>
   },
   detailFloatingSpeakerBtn: {
     position: 'absolute',
-    bottom: 34,
+    bottom: 14,
     right: 16,
     width: 32,
     height: 32,
@@ -3638,23 +3684,31 @@ const createStyles = (colors: ThemeColors) =>
     color: colors.danger,
   },
   detailTitleRow: {
-    marginBottom: 6,
+    marginBottom: 4,
   },
   detailProductTitle: {
     ...POST_TYPOGRAPHY.detailTitle,
-    color: colors.textPrimary,
-  },
-  detailPriceRow: {
-    marginBottom: 4,
-  },
-  detailPriceText: {
-    fontSize: 22,
+    fontSize: 20,
     fontWeight: '800',
+    lineHeight: 26,
+    letterSpacing: -0.25,
     color: colors.textPrimary,
+  },
+  detailSoldPill: {
+    paddingHorizontal: 9,
+    paddingVertical: 3,
+    borderRadius: 6,
+    backgroundColor: 'rgba(220, 38, 38, 0.14)',
+  },
+  detailSoldPillText: {
+    fontSize: 11,
+    fontWeight: '800',
+    color: '#DC2626',
+    letterSpacing: 0.5,
   },
   detailDescriptionRow: {
-    marginTop: 6,
-    marginBottom: 6,
+    marginTop: 4,
+    marginBottom: 10,
   },
   detailDescriptionText: {
     ...POST_TYPOGRAPHY.detailDescription,
@@ -3670,48 +3724,92 @@ const createStyles = (colors: ThemeColors) =>
     color: colors.textPrimary,
   },
   detailDetailsSection: {
-    marginTop: 10,
-    marginBottom: 6,
+    marginTop: 8,
+    paddingTop: 14,
+    paddingBottom: 4,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: colors.borderSubtle,
   },
   detailTaxonomyGrid: {
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 10,
+    columnGap: 16,
+    rowGap: 14,
   },
   detailTaxonomyItem: {
-    width: Math.floor((SCREEN_WIDTH - 40 - 10) / 2),
+    width: Math.floor((SCREEN_WIDTH - 40 - 16) / 2),
+    backgroundColor: 'transparent',
+  },
+  moreFromCard: {
+    width: 158,
+    backgroundColor: 'transparent',
+  },
+  moreFromImageWrap: {
+    width: 158,
+    height: 196,
+    borderRadius: 14,
+    overflow: 'hidden',
     backgroundColor: colors.surface,
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: colors.borderSubtle,
+    position: 'relative',
+  },
+  moreFromImage: {
+    width: '100%',
+    height: '100%',
+  },
+  moreFromVideoBadge: {
+    position: 'absolute',
+    top: 8,
+    right: 8,
+    width: 24,
+    height: 24,
     borderRadius: 12,
-    paddingVertical: 10,
-    paddingHorizontal: 12,
-    borderWidth: 1,
-    borderColor: colors.border,
+    backgroundColor: 'rgba(0, 0, 0, 0.62)',
+    alignItems: 'center',
     justifyContent: 'center',
   },
+  moreFromPricePill: {
+    position: 'absolute',
+    bottom: 8,
+    left: 8,
+    maxWidth: '88%',
+    backgroundColor: 'rgba(0, 0, 0, 0.62)',
+    paddingHorizontal: 8,
+    paddingVertical: 4,
+    borderRadius: 6,
+  },
+  moreFromPriceText: {
+    color: '#FFFFFF',
+    fontSize: 11.5,
+    fontWeight: '700',
+    letterSpacing: -0.1,
+  },
   detailTaxonomyLabel: {
-    fontSize: 11,
-    fontWeight: '600',
+    fontSize: 10.5,
+    fontWeight: '500',
     color: colors.textMuted,
     textTransform: 'uppercase',
-    marginBottom: 3,
+    letterSpacing: 0.4,
   },
   detailTaxonomyValue: {
-    fontSize: 13,
-    fontWeight: '700',
+    fontSize: 14.5,
+    fontWeight: '600',
     color: colors.textPrimary,
+    lineHeight: 19,
+    marginBottom: 2,
   },
   detailTaxonomyToggleBtn: {
     flexDirection: 'row',
     alignItems: 'center',
-    justifyContent: 'flex-start',
-    alignSelf: 'flex-start',
+    alignSelf: 'flex-end',
     paddingVertical: 8,
-    marginTop: 4,
+    marginTop: 6,
   },
   detailTaxonomyToggleText: {
     fontSize: 13,
-    fontWeight: '700',
-    color: colors.textPrimary,
+    fontWeight: '600',
+    color: colors.textSecondary,
   },
   detailSellerCard: {
     flexDirection: 'row',
@@ -3719,7 +3817,7 @@ const createStyles = (colors: ThemeColors) =>
     backgroundColor: colors.surface,
     borderRadius: 16,
     padding: 14,
-    marginTop: 20,
+    marginTop: 16,
     borderWidth: 1,
     borderColor: colors.border,
   },
@@ -3791,13 +3889,37 @@ const createStyles = (colors: ThemeColors) =>
     bottom: 0,
     left: 0,
     right: 0,
-    flexDirection: 'row',
-    alignItems: 'center',
+    flexDirection: 'column',
+    alignItems: 'stretch',
+    gap: 14,
     backgroundColor: colors.navBg,
     borderTopWidth: 1,
     borderTopColor: colors.navBorder,
     paddingHorizontal: 20,
-    paddingTop: 12,
+    paddingTop: 16,
+  },
+  detailBottomPriceRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    justifyContent: 'space-between',
+    paddingVertical: 4,
+    gap: 12,
+  },
+  detailBottomPriceLeft: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    gap: 8,
+  },
+  detailBottomPriceLabel: {
+    fontSize: 15,
+    fontWeight: '600',
+    color: colors.textSecondary,
+  },
+  detailBottomPriceText: {
+    fontSize: 20,
+    fontWeight: '800',
+    letterSpacing: -0.3,
+    color: colors.textPrimary,
   },
   detailBottomSellerBox: {
     alignItems: 'center',

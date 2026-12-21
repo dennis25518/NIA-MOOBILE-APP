@@ -41,12 +41,16 @@ import {
 } from '../../lib/commerce/taxonomy';
 import {
   CategorySuggestion,
+  findCategoryByIds,
   loadLastUsedCategory,
   saveLastUsedCategory,
   searchSubcategories,
   suggestCategoriesFromTitle,
 } from '../../lib/commerce/categorySuggest';
-import { getTracksForTab, MusicTrack } from '../../lib/media/musicService';
+import {
+  getMultiGenreSuggestedTracks,
+  MusicTrack,
+} from '../../lib/media/musicService';
 import { uploadListingPhoto } from '../../lib/media/sellerStorage';
 import { inferVideoMimeType, uploadMediaToR2 } from '../../lib/media/r2UploadService';
 import {
@@ -77,7 +81,19 @@ const CONDITION_PILLS: Array<{ key: string; label: string }> = [
   { key: 'used_like_new', label: 'Like New' },
   { key: 'used_good', label: 'Good' },
   { key: 'refurbished', label: 'Refurbished' },
-  { key: '', label: 'None' },
+];
+
+const QUICK_CATEGORY_SUBCATEGORY_IDS: string[] = [
+  'mobile_phones',
+  'mens_clothing',
+  'womens_clothing',
+  'mens_shoes',
+  'laptops',
+  'phone_accessories',
+  'cars',
+  'sofas_living_room',
+  'apartments_for_rent',
+  'skincare',
 ];
 
 interface Step2QuickPostFormProps {
@@ -196,7 +212,7 @@ export const Step2QuickPostForm: React.FC<Step2QuickPostFormProps> = ({
     return true;
   });
   const [condition, setCondition] = useState<string>(
-    initialListing?.condition ?? 'used_good'
+    editMode ? initialListing?.condition ?? '' : ''
   );
   const [description, setDescription] = useState<string>(
     initialListing?.description || ''
@@ -249,9 +265,12 @@ export const Step2QuickPostForm: React.FC<Step2QuickPostFormProps> = ({
   const [isSubmitting, setIsSubmitting] = useState(false);
   const [uploadProgressText, setUploadProgressText] = useState('');
 
+  const [musicSessionSeed] = useState<string>(
+    () => `${Date.now()}_${Math.random().toString(36).slice(2)}`
+  );
   const quickAudioTracks = useMemo(
-    () => getTracksForTab('trending', seller?.id).slice(0, 6),
-    [seller?.id]
+    () => getMultiGenreSuggestedTracks(2, musicSessionSeed),
+    [musicSessionSeed]
   );
   const quickLocations = useMemo(() => POPULAR_LOCATIONS.slice(0, 7), []);
 
@@ -291,7 +310,7 @@ export const Step2QuickPostForm: React.FC<Step2QuickPostFormProps> = ({
     const origMusicId =
       (initialListing.music_track || initialListing.attributes?.music_track)
         ?.id || null;
-    const origCondition = initialListing.condition ?? 'used_good';
+    const origCondition = initialListing.condition ?? '';
     const dirty =
       title.trim() !== origTitle ||
       curPrice !== origPrice ||
@@ -398,10 +417,44 @@ export const Step2QuickPostForm: React.FC<Step2QuickPostFormProps> = ({
     ).length;
   }, [activeFields, attributes]);
 
-  const titleSuggestions = useMemo(() => {
-    if (selectedSubcategory) return [];
-    return suggestCategoriesFromTitle(title, 3);
-  }, [title, selectedSubcategory]);
+  const titleSuggestions = useMemo(
+    () => suggestCategoriesFromTitle(title, 3),
+    [title]
+  );
+
+  const quickCategoryChips = useMemo(() => {
+    const items: Array<{
+      category: MainCategoryItem;
+      subcategory: SubcategoryItem;
+      isRecent?: boolean;
+    }> = [];
+    const seenSubIds = new Set<string>();
+
+    const pushUnique = (
+      category: MainCategoryItem,
+      subcategory: SubcategoryItem,
+      isRecent?: boolean
+    ) => {
+      if (seenSubIds.has(subcategory.id)) return;
+      seenSubIds.add(subcategory.id);
+      items.push({ category, subcategory, isRecent });
+    };
+
+    if (lastUsedCategory) {
+      pushUnique(lastUsedCategory.category, lastUsedCategory.subcategory, true);
+    }
+    for (const s of titleSuggestions) {
+      pushUnique(s.category, s.subcategory);
+    }
+    for (const subId of QUICK_CATEGORY_SUBCATEGORY_IDS) {
+      const found = findCategoryByIds(null, subId);
+      if (found) {
+        pushUnique(found.category, found.subcategory);
+      }
+    }
+
+    return items;
+  }, [lastUsedCategory, titleSuggestions]);
 
   const brandLower = String(attributes.brand || attributes.make || '').toLowerCase();
   const modelLower = String(attributes.model || '').toLowerCase();
@@ -971,7 +1024,74 @@ export const Step2QuickPostForm: React.FC<Step2QuickPostFormProps> = ({
             </View>
           )
         ) : (
-          CANONICAL_CATEGORIES.map((mainCat) => {
+          <>
+            {lastUsedCategory && (
+              <TouchableOpacity
+                style={[
+                  styles.searchCatRow,
+                  selectedSubcategory?.id === lastUsedCategory.subcategory.id &&
+                    styles.searchCatRowSelected,
+                  { marginBottom: 8 },
+                ]}
+                onPress={() =>
+                  handlePickCategoryPair(
+                    lastUsedCategory.category,
+                    lastUsedCategory.subcategory
+                  )
+                }
+                activeOpacity={0.75}
+              >
+                <View
+                  style={[
+                    styles.subCatIconWrap,
+                    selectedSubcategory?.id ===
+                      lastUsedCategory.subcategory.id &&
+                      styles.subCatIconWrapSelected,
+                  ]}
+                >
+                  <Ionicons
+                    name="time-outline"
+                    size={16}
+                    color={
+                      selectedSubcategory?.id ===
+                      lastUsedCategory.subcategory.id
+                        ? colors.primaryText
+                        : colors.textSecondary
+                    }
+                  />
+                </View>
+                <View style={{ flex: 1, marginLeft: 10 }}>
+                  <Text
+                    style={[
+                      styles.searchCatTitle,
+                      selectedSubcategory?.id ===
+                        lastUsedCategory.subcategory.id &&
+                        styles.searchCatTitleSelected,
+                    ]}
+                    numberOfLines={1}
+                  >
+                    Recent · {lastUsedCategory.subcategory.label}
+                  </Text>
+                  <Text style={styles.searchCatParent} numberOfLines={1}>
+                    {lastUsedCategory.category.label}
+                  </Text>
+                </View>
+                <Ionicons
+                  name={
+                    selectedSubcategory?.id === lastUsedCategory.subcategory.id
+                      ? 'checkmark-circle'
+                      : 'chevron-forward'
+                  }
+                  size={18}
+                  color={
+                    selectedSubcategory?.id === lastUsedCategory.subcategory.id
+                      ? colors.textPrimary
+                      : colors.textMuted
+                  }
+                />
+              </TouchableOpacity>
+            )}
+            {CANONICAL_CATEGORIES.map((mainCat) => {
             const isExpanded = expandedMainCatId === mainCat.id;
             return (
               <View key={mainCat.id} style={styles.catGroupWrap}>
@@ -1061,7 +1181,8 @@ export const Step2QuickPostForm: React.FC<Step2QuickPostFormProps> = ({
                 )}
               </View>
             );
-          })
+            })}
+          </>
         )}
       </ScrollView>
     </PostFlowPickerModal>
@@ -1485,10 +1606,7 @@ export const Step2QuickPostForm: React.FC<Step2QuickPostFormProps> = ({
   };
 
   const currentConditionLabel =
-    CONDITION_PILLS.find((p) => p.key === condition)?.label || 'None';
-  const showCategoryChips =
-    !selectedSubcategory &&
-    (titleSuggestions.length > 0 || Boolean(lastUsedCategory));
+    CONDITION_PILLS.find((p) => p.key === condition)?.label || 'Choose';
 
   return (
     <View style={styles.root}>
@@ -1705,43 +1823,44 @@ export const Step2QuickPostForm: React.FC<Step2QuickPostFormProps> = ({
               />
             </TouchableOpacity>
 
-            {showCategoryChips && (
-              <ScrollView
-                horizontal
-                showsHorizontalScrollIndicator={false}
-                keyboardShouldPersistTaps="handled"
-                contentContainerStyle={styles.chipsScrollRow}
-              >
-                {titleSuggestions.map((s) => (
+            <ScrollView
+              horizontal
+              showsHorizontalScrollIndicator={false}
+              keyboardShouldPersistTaps="handled"
+              contentContainerStyle={styles.chipsScrollRow}
+            >
+              {quickCategoryChips.map((item) => {
+                const isSelected =
+                  selectedSubcategory?.id === item.subcategory.id;
+                return (
                   <TouchableOpacity
-                    key={s.subcategory.id}
-                    style={styles.chip}
-                    onPress={() =>
-                      handlePickCategoryPair(s.category, s.subcategory)
-                    }
+                    key={item.subcategory.id}
+                    style={[styles.chip, isSelected && styles.chipActive]}
+                    onPress={() => {
+                      if (isSelected) {
+                        triggerHaptic();
+                        setSelectedCategory(null);
+                        setSelectedSubcategory(null);
+                      } else {
+                        handlePickCategoryPair(item.category, item.subcategory);
+                      }
+                    }}
                     activeOpacity={0.78}
                   >
-                    <Text style={styles.chipText}>{s.subcategory.label}</Text>
-                  </TouchableOpacity>
-                ))}
-                {titleSuggestions.length === 0 && lastUsedCategory && (
-                  <TouchableOpacity
-                    style={styles.chip}
-                    onPress={() =>
-                      handlePickCategoryPair(
-                        lastUsedCategory.category,
-                        lastUsedCategory.subcategory
-                      )
-                    }
-                    activeOpacity={0.78}
-                  >
-                    <Text style={styles.chipText}>
-                      Recent · {lastUsedCategory.subcategory.label}
+                    <Text
+                      style={[
+                        styles.chipText,
+                        isSelected && styles.chipTextActive,
+                      ]}
+                    >
+                      {item.isRecent
+                        ? `Recent · ${item.subcategory.label}`
+                        : item.subcategory.label}
                     </Text>
                   </TouchableOpacity>
-                )}
-              </ScrollView>
-            )}
+                );
+              })}
+            </ScrollView>
 
             {/* 4. LOCATION + QUICK HUB CHIPS UNDERNEATH */}
             <TouchableOpacity
@@ -1812,7 +1931,13 @@ export const Step2QuickPostForm: React.FC<Step2QuickPostFormProps> = ({
                 style={styles.rowIcon}
               />
               <Text style={styles.rowLabel}>Condition</Text>
-              <Text style={styles.rowValue} numberOfLines={1}>
+              <Text
+                style={[
+                  styles.rowValue,
+                  !condition && styles.rowValuePlaceholder,
+                ]}
+                numberOfLines={1}
+              >
                 {currentConditionLabel}
               </Text>
             </View>
@@ -1827,11 +1952,13 @@ export const Step2QuickPostForm: React.FC<Step2QuickPostFormProps> = ({
                 const active = condition === pill.key;
                 return (
                   <TouchableOpacity
-                    key={pill.key || 'none'}
+                    key={pill.key}
                     style={[styles.chip, active && styles.chipActive]}
                     onPress={() => {
                       triggerHaptic();
-                      setCondition(pill.key);
+                      setCondition((prev) =>
+                        prev === pill.key ? '' : pill.key
+                      );
                     }}
                     activeOpacity={0.78}
                   >

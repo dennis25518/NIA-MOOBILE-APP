@@ -53,6 +53,10 @@ type GridEntry =
 interface CustomGalleryPickerProps {
   visible: boolean;
   mediaFilter?: 'photo' | 'video' | 'all';
+  headerTitle?: string;
+  singleSelect?: boolean;
+  maxVideoDurationSec?: number;
+  trimModeLabel?: string;
   existingPhotos: string[];
   existingVideoUri?: string | null;
   additiveMode?: boolean;
@@ -79,6 +83,10 @@ const formatDurationBadge = (sec: number): string => {
 export const CustomGalleryPicker: React.FC<CustomGalleryPickerProps> = ({
   visible,
   mediaFilter = 'all',
+  headerTitle,
+  singleSelect = false,
+  maxVideoDurationSec = 60,
+  trimModeLabel = 'Post',
   existingPhotos,
   existingVideoUri = null,
   additiveMode = false,
@@ -87,7 +95,7 @@ export const CustomGalleryPicker: React.FC<CustomGalleryPickerProps> = ({
   onConfirmMedia,
 }) => {
   const insets = useSafeAreaInsets();
-  const allowMultiSelect = mediaFilter !== 'video';
+  const allowMultiSelect = !singleSelect && mediaFilter !== 'video';
   const initialSnapshot = useMemo(
     () => getCachedGallerySnapshot(mediaFilter),
     [mediaFilter]
@@ -532,7 +540,7 @@ export const CustomGalleryPicker: React.FC<CustomGalleryPickerProps> = ({
 
       if (pickedVideo) {
         const durationMs = Math.round((pickedVideo.durationSec || 0) * 1000);
-        if (durationMs > 60500) {
+        if (durationMs > maxVideoDurationSec * 1000 + 500) {
           setPendingTrimVideo({
             uri: pickedVideo.uri,
             durationMs,
@@ -570,8 +578,8 @@ export const CustomGalleryPicker: React.FC<CustomGalleryPickerProps> = ({
       }
       const result = await ImagePicker.launchImageLibraryAsync({
         mediaTypes: ['images', 'videos'],
-        allowsMultipleSelection: true,
-        selectionLimit: MAX_POST_PHOTOS,
+        allowsMultipleSelection: allowMultiSelect,
+        selectionLimit: allowMultiSelect ? MAX_POST_PHOTOS : 1,
         quality: 0.85,
         videoMaxDuration: 60,
       });
@@ -581,7 +589,7 @@ export const CustomGalleryPicker: React.FC<CustomGalleryPickerProps> = ({
           .filter((a) => a.type !== 'video')
           .map((a) => a.uri);
         if (video) {
-          if (video.duration && video.duration > 60500) {
+          if (video.duration && video.duration > maxVideoDurationSec * 1000 + 500) {
             setPendingTrimVideo({
               uri: video.uri,
               durationMs: video.duration,
@@ -657,11 +665,12 @@ export const CustomGalleryPicker: React.FC<CustomGalleryPickerProps> = ({
         </TouchableOpacity>
 
         <Text style={styles.headerTitle}>
-          {additiveMode
-            ? 'Add photos'
-            : mediaFilter === 'video'
-            ? 'New video'
-            : 'New post'}
+          {headerTitle ||
+            (additiveMode
+              ? 'Add photos'
+              : mediaFilter === 'video'
+              ? 'New video'
+              : 'New post')}
         </Text>
 
         <TouchableOpacity
@@ -1035,8 +1044,8 @@ export const CustomGalleryPicker: React.FC<CustomGalleryPickerProps> = ({
         visible={Boolean(pendingTrimVideo)}
         videoUri={pendingTrimVideo?.uri || null}
         initialDurationMs={pendingTrimVideo?.durationMs}
-        maxDurationSec={60}
-        modeLabel="Post"
+        maxDurationSec={maxVideoDurationSec}
+        modeLabel={trimModeLabel}
         onCancel={() => setPendingTrimVideo(null)}
         onConfirm={(trimmedUri) => {
           setPendingTrimVideo(null);

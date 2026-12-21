@@ -42,6 +42,9 @@ export const PostFlowModal: React.FC<PostFlowModalProps> = ({
   const mediaKind: 'photo' | 'video' = mode === 'video' ? 'video' : 'photo';
   const [storyMediaUri, setStoryMediaUri] = useState<string | null>(null);
   const [storyMediaType, setStoryMediaType] = useState<'image' | 'video'>('image');
+  // Story Flow Stage: gallery -> preview -> editor (or camera -> preview -> editor)
+  const [storyStage, setStoryStage] = useState<'gallery' | 'camera' | 'preview' | 'editor'>('gallery');
+  const [storyOrigin, setStoryOrigin] = useState<'gallery' | 'camera'>('gallery');
 
   // Post Flow Stage: gallery -> preview -> details (or camera -> preview -> details)
   const [postStage, setPostStage] = useState<'gallery' | 'preview' | 'camera' | 'details'>('gallery');
@@ -75,6 +78,8 @@ export const PostFlowModal: React.FC<PostFlowModalProps> = ({
       setMediaOrigin('gallery');
       setStoryMediaUri(null);
       setStoryMediaType('image');
+      setStoryStage('gallery');
+      setStoryOrigin('gallery');
       setSelectedPhotos([]);
       setSelectedVideoUri(null);
       setVideoCoverUri(null);
@@ -99,6 +104,8 @@ export const PostFlowModal: React.FC<PostFlowModalProps> = ({
     setMediaOrigin('gallery');
     setStoryMediaUri(null);
     setStoryMediaType('image');
+    setStoryStage('gallery');
+    setStoryOrigin('gallery');
     setSelectedPhotos([]);
     setSelectedVideoUri(null);
     setVideoCoverUri(null);
@@ -143,34 +150,115 @@ export const PostFlowModal: React.FC<PostFlowModalProps> = ({
   const flowBody = (
       <View style={styles.container}>
         {mode === 'story' ? (
-          storyMediaUri ? (
-            <CreateStoryModal
-              inline={true}
-              visible={true}
-              initialMediaUri={storyMediaUri}
-              initialMediaType={storyMediaType}
-              onClose={handleClose}
-              onBackToCamera={() => setStoryMediaUri(null)}
-              currentSeller={seller}
-              sellerListings={sellerListings}
-              onPublishStory={(newStory) => {
-                onStoryCreated?.(newStory);
-              }}
-            />
-          ) : (
-            <Step1MediaPicker
-              selectedPhotos={[]}
-              setSelectedPhotos={setSelectedPhotos}
-              selectedVideoUri={null}
-              onClose={handleClose}
-              onNext={handleProceedToPreview}
-              mode="story"
-              onStoryMediaCaptured={(uri, mediaType) => {
-                setStoryMediaType(mediaType || 'image');
-                setStoryMediaUri(uri);
-              }}
-            />
-          )
+          <>
+            {storyStage === 'gallery' && (
+              <CustomGalleryPicker
+                visible={visible && storyStage === 'gallery'}
+                mediaFilter="all"
+                singleSelect={true}
+                headerTitle="New story"
+                maxVideoDurationSec={30}
+                trimModeLabel="Story"
+                existingPhotos={[]}
+                existingVideoUri={null}
+                additiveMode={false}
+                onClose={handleClose}
+                onOpenCamera={() => {
+                  triggerHaptic();
+                  setStoryOrigin('camera');
+                  setStoryStage('camera');
+                }}
+                onConfirmMedia={({ photos, videoUri }) => {
+                  triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+                  if (videoUri) {
+                    setStoryMediaType('video');
+                    setStoryMediaUri(videoUri);
+                  } else if (photos.length > 0) {
+                    setStoryMediaType('image');
+                    setStoryMediaUri(photos[0]);
+                  } else {
+                    return;
+                  }
+                  setStoryOrigin('gallery');
+                  setStoryStage('preview');
+                }}
+              />
+            )}
+
+            {storyStage === 'camera' && (
+              <Step1MediaPicker
+                selectedPhotos={[]}
+                setSelectedPhotos={setSelectedPhotos}
+                selectedVideoUri={null}
+                onClose={handleClose}
+                onOpenGallery={() => {
+                  triggerHaptic();
+                  setStoryOrigin('gallery');
+                  setStoryStage('gallery');
+                }}
+                onNext={() => {}}
+                mode="story"
+                onStoryMediaCaptured={(uri, mediaType) => {
+                  setStoryMediaType(mediaType || 'image');
+                  setStoryMediaUri(uri);
+                  setStoryOrigin('camera');
+                  setStoryStage('preview');
+                }}
+              />
+            )}
+
+            {storyStage === 'preview' && (
+              <MediaPreviewScreen
+                visible={visible && storyStage === 'preview'}
+                selectedPhotos={storyMediaType === 'image' && storyMediaUri ? [storyMediaUri] : []}
+                setSelectedPhotos={(updater) => {
+                  const prev = storyMediaType === 'image' && storyMediaUri ? [storyMediaUri] : [];
+                  const next = typeof updater === 'function' ? updater(prev) : updater;
+                  setStoryMediaUri(next[0] || null);
+                }}
+                selectedVideoUri={storyMediaType === 'video' ? storyMediaUri : null}
+                setSelectedVideoUri={(updater) => {
+                  const prev = storyMediaType === 'video' ? storyMediaUri : null;
+                  const next = typeof updater === 'function' ? updater(prev) : updater;
+                  setStoryMediaUri(next || null);
+                }}
+                selectedMusicTrack={selectedMusicTrack}
+                onSelectMusicTrack={setSelectedMusicTrack}
+                allowAddPhotos={false}
+                maxVideoDurationSec={30}
+                trimModeLabel="Story"
+                onBack={() => {
+                  triggerHaptic();
+                  setStoryStage(storyOrigin);
+                }}
+                onAddMoreMedia={() => {
+                  triggerHaptic();
+                  setStoryStage('gallery');
+                }}
+                onNext={() => {
+                  triggerHaptic(Haptics.ImpactFeedbackStyle.Medium);
+                  setStoryStage('editor');
+                }}
+              />
+            )}
+
+            {storyStage === 'editor' && storyMediaUri && (
+              <CreateStoryModal
+                inline={true}
+                visible={true}
+                initialMediaUri={storyMediaUri}
+                initialMediaType={storyMediaType}
+                initialMusicTrack={selectedMusicTrack}
+                onClose={handleClose}
+                onBackToCamera={() => setStoryStage('preview')}
+                currentSeller={seller}
+                sellerListings={sellerListings}
+                onPublishStory={(newStory) => {
+                  onStoryCreated?.(newStory);
+                }}
+              />
+            )}
+          </>
         ) : (
           <>
             {postStage === 'gallery' && (
@@ -333,6 +421,22 @@ export const PostFlowModal: React.FC<PostFlowModalProps> = ({
       animationType="slide"
       presentationStyle="fullScreen"
       onRequestClose={() => {
+        if (mode === 'story') {
+          if (storyStage === 'editor') {
+            triggerHaptic();
+            setStoryStage('preview');
+          } else if (storyStage === 'preview') {
+            triggerHaptic();
+            setStoryStage(storyOrigin);
+          } else if (storyStage === 'camera') {
+            triggerHaptic();
+            setStoryOrigin('gallery');
+            setStoryStage('gallery');
+          } else {
+            handleClose();
+          }
+          return;
+        }
         if (showDiscardDialog) {
           setShowDiscardDialog(false);
         } else if (postStage === 'details') {

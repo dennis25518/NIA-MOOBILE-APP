@@ -29,6 +29,7 @@ import * as ImagePicker from 'expo-image-picker';
 import * as Contacts from 'expo-contacts';
 import { TermsView } from '../settings/profile-settings/subviews/TermsView';
 import { ContactsDisclosureModal } from '../common/ContactsDisclosureModal';
+import { BirthdayWheelSheet } from './BirthdayWheelSheet';
 import {
   CountryConfig,
   SUPPORTED_COUNTRIES,
@@ -78,7 +79,7 @@ const GENDER_OPTIONS: Array<{ id: string; label: string; icon: any }> = [
   { id: 'prefer_not_to_say', label: 'Prefer not to say', icon: 'person-outline' },
 ];
 
-function computeAgeFromParts(yearStr: string, monthNum: number, dayStr: string): {
+function computeAgeFromParts(yearStr: string, monthNum: number | null, dayStr: string): {
   valid: boolean;
   age: number | null;
   isoDate: string | null;
@@ -258,10 +259,10 @@ export const SellerOnboardingScreen: React.FC<SellerOnboardingScreenProps> = ({
   const [fullName, setFullName] = useState('');
 
   // Step 2: Date of Birth
-  const [dobMonth, setDobMonth] = useState<number>(1);
+  const [dobMonth, setDobMonth] = useState<number | null>(null);
   const [dobDay, setDobDay] = useState<string>('');
   const [dobYear, setDobYear] = useState<string>('');
-  const [showMonthPicker, setShowMonthPicker] = useState(false);
+  const [showBirthdayPicker, setShowBirthdayPicker] = useState(false);
 
   // Step 3: Gender
   const [gender, setGender] = useState<string>('');
@@ -1105,7 +1106,9 @@ export const SellerOnboardingScreen: React.FC<SellerOnboardingScreenProps> = ({
   const minFollowsRequired = Math.min(3, suggestedAccounts.length);
   const canFinishFollowStep = selectedFollowIds.length >= minFollowsRequired;
   const remainingFollows = Math.max(0, minFollowsRequired - selectedFollowIds.length);
-  const selectedMonthObj = MONTHS.find((m) => m.num === dobMonth) || MONTHS[0];
+  const selectedMonthObj = dobMonth
+    ? MONTHS.find((m) => m.num === dobMonth) || null
+    : null;
 
   const handleSetupBack = () => {
     triggerHaptic();
@@ -1204,7 +1207,7 @@ export const SellerOnboardingScreen: React.FC<SellerOnboardingScreenProps> = ({
               </Text>
 
               <View style={styles.dobRow}>
-                {/* Month Picker */}
+                {/* Month */}
                 <View style={{ flex: 1.3 }}>
                   <Text style={styles.dobColLabel}>Month</Text>
                   <TouchableOpacity
@@ -1212,45 +1215,70 @@ export const SellerOnboardingScreen: React.FC<SellerOnboardingScreenProps> = ({
                     onPress={() => {
                       triggerHaptic();
                       Keyboard.dismiss();
-                      setShowMonthPicker(true);
+                      setShowBirthdayPicker(true);
                     }}
                     activeOpacity={0.8}
                   >
-                    <Text style={styles.dobMonthBtnText}>{selectedMonthObj.short}</Text>
+                    <Text
+                      style={[
+                        styles.dobMonthBtnText,
+                        !selectedMonthObj && { color: colors.textMuted },
+                      ]}
+                    >
+                      {selectedMonthObj ? selectedMonthObj.short : 'Month'}
+                    </Text>
                     <Ionicons name="chevron-down" size={16} color={colors.textSecondary} />
                   </TouchableOpacity>
                 </View>
 
-                {/* Day Input */}
+                {/* Day */}
                 <View style={{ flex: 0.9 }}>
                   <Text style={styles.dobColLabel}>Day</Text>
-                  <TextInput
-                    style={styles.dobInput}
-                    placeholder="DD"
-                    placeholderTextColor={colors.textMuted}
-                    keyboardType="number-pad"
-                    maxLength={2}
-                    value={dobDay}
-                    onChangeText={(t) => setDobDay(t.replace(/\D/g, ''))}
-                  />
+                  <TouchableOpacity
+                    style={styles.dobMonthBtn}
+                    onPress={() => {
+                      triggerHaptic();
+                      Keyboard.dismiss();
+                      setShowBirthdayPicker(true);
+                    }}
+                    activeOpacity={0.8}
+                  >
+                    <Text
+                      style={[
+                        styles.dobMonthBtnText,
+                        !dobDay && { color: colors.textMuted },
+                      ]}
+                    >
+                      {dobDay || 'DD'}
+                    </Text>
+                  </TouchableOpacity>
                 </View>
 
-                {/* Year Input */}
+                {/* Year */}
                 <View style={{ flex: 1.2 }}>
                   <Text style={styles.dobColLabel}>Year</Text>
-                  <TextInput
-                    style={styles.dobInput}
-                    placeholder="YYYY"
-                    placeholderTextColor={colors.textMuted}
-                    keyboardType="number-pad"
-                    maxLength={4}
-                    value={dobYear}
-                    onChangeText={(t) => setDobYear(t.replace(/\D/g, ''))}
-                  />
+                  <TouchableOpacity
+                    style={styles.dobMonthBtn}
+                    onPress={() => {
+                      triggerHaptic();
+                      Keyboard.dismiss();
+                      setShowBirthdayPicker(true);
+                    }}
+                    activeOpacity={0.8}
+                  >
+                    <Text
+                      style={[
+                        styles.dobMonthBtnText,
+                        !dobYear && { color: colors.textMuted },
+                      ]}
+                    >
+                      {dobYear || 'YYYY'}
+                    </Text>
+                  </TouchableOpacity>
                 </View>
               </View>
 
-              {dobResult.valid && dobResult.age !== null && (
+              {dobResult.valid && dobResult.age !== null && selectedMonthObj && (
                 <View style={styles.dobAgePill}>
                   <Ionicons name="checkmark-circle" size={16} color={colors.success} style={{ marginRight: 6 }} />
                   <Text style={styles.dobAgePillText}>
@@ -1278,51 +1306,20 @@ export const SellerOnboardingScreen: React.FC<SellerOnboardingScreenProps> = ({
               </TouchableOpacity>
             </View>
 
-            {/* Month Selection Sheet */}
-            <Modal
-              visible={showMonthPicker}
-              transparent
-              animationType="fade"
-              onRequestClose={() => setShowMonthPicker(false)}
-            >
-              <TouchableWithoutFeedback onPress={() => setShowMonthPicker(false)}>
-                <View style={styles.modalBackdrop}>
-                  <TouchableWithoutFeedback>
-                    <View style={styles.countrySheetContent}>
-                      <View style={styles.sheetHandle} />
-                      <View style={styles.modalHeaderRow}>
-                        <Text style={styles.sheetTitle}>Select Month</Text>
-                        <TouchableOpacity onPress={() => setShowMonthPicker(false)}>
-                          <Ionicons name="close" size={22} color={colors.textPrimary} />
-                        </TouchableOpacity>
-                      </View>
-                      <ScrollView style={{ maxHeight: 340 }} showsVerticalScrollIndicator={false}>
-                        {MONTHS.map((m) => {
-                          const isSel = dobMonth === m.num;
-                          return (
-                            <TouchableOpacity
-                              key={m.num}
-                              style={[styles.countryRowOption, isSel && styles.countryRowOptionActive]}
-                              onPress={() => {
-                                triggerHaptic();
-                                setDobMonth(m.num);
-                                setShowMonthPicker(false);
-                              }}
-                              activeOpacity={0.75}
-                            >
-                              <Text style={styles.countryRowName}>{m.full}</Text>
-                              {isSel && (
-                                <Ionicons name="checkmark-circle" size={20} color={colors.textPrimary} />
-                              )}
-                            </TouchableOpacity>
-                          );
-                        })}
-                      </ScrollView>
-                    </View>
-                  </TouchableWithoutFeedback>
-                </View>
-              </TouchableWithoutFeedback>
-            </Modal>
+            {/* Instagram / TikTok-style 3-Column Birthday Wheel Picker */}
+            <BirthdayWheelSheet
+              visible={showBirthdayPicker}
+              initialMonth={dobMonth}
+              initialDay={dobDay ? parseInt(dobDay, 10) : null}
+              initialYear={dobYear ? parseInt(dobYear, 10) : null}
+              onCancel={() => setShowBirthdayPicker(false)}
+              onConfirm={(month, day, year) => {
+                setDobMonth(month);
+                setDobDay(String(day));
+                setDobYear(String(year));
+                setShowBirthdayPicker(false);
+              }}
+            />
           </>
         )}
 
@@ -1560,7 +1557,7 @@ export const SellerOnboardingScreen: React.FC<SellerOnboardingScreenProps> = ({
               <TouchableOpacity
                 style={[styles.blackPillButton, savingProfile && styles.buttonDisabled]}
                 disabled={savingProfile}
-                onPress={() => handleSaveProfileAndContinueToFollow(false)}
+                onPress={() => handleSaveProfileAndContinueToFollow(!avatarUri)}
                 activeOpacity={0.88}
               >
                 {savingProfile ? (
@@ -1571,16 +1568,6 @@ export const SellerOnboardingScreen: React.FC<SellerOnboardingScreenProps> = ({
                   </Text>
                 )}
               </TouchableOpacity>
-
-              {!avatarUri && !savingProfile && (
-                <TouchableOpacity
-                  style={styles.skipTextBtn}
-                  onPress={() => handleSaveProfileAndContinueToFollow(true)}
-                  activeOpacity={0.7}
-                >
-                  <Text style={styles.skipTextBtnLabel}>Skip for now</Text>
-                </TouchableOpacity>
-              )}
             </View>
           </>
         )}
@@ -1876,17 +1863,12 @@ const createStyles = (colors: ThemeColors) =>
       justifyContent: 'center',
     },
     stepPillBadge: {
-      backgroundColor: colors.surface,
-      borderWidth: 1,
-      borderColor: colors.border,
-      paddingHorizontal: 11,
-      paddingVertical: 5,
-      borderRadius: 12,
+      paddingRight: 2,
     },
     stepPillBadgeText: {
-      fontSize: 12,
-      fontWeight: '800',
-      color: colors.textPrimary,
+      fontSize: 13,
+      fontWeight: '700',
+      color: colors.textSecondary,
     },
     progressTrack: {
       width: '100%',
@@ -2386,16 +2368,6 @@ const createStyles = (colors: ThemeColors) =>
       fontSize: 14,
       fontWeight: '700',
       color: colors.textPrimary,
-    },
-    skipTextBtn: {
-      alignItems: 'center',
-      paddingTop: 12,
-      paddingBottom: 2,
-    },
-    skipTextBtnLabel: {
-      fontSize: 14,
-      fontWeight: '700',
-      color: colors.textSecondary,
     },
     // Step 6: Suggested Accounts
     suggestRow: {

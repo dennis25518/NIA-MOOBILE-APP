@@ -34,8 +34,7 @@ import { OnlineDot } from '../common/OnlineDot';
 import { useVoiceCall } from '../../lib/calls/voiceCallContext';
 import { useUserPresence } from '../../lib/presence/presenceContext';
 import { useTheme, ThemeColors } from '../../lib/core/themeContext';
-import { sanitizeDisplayName, sanitizeListingTitle, sanitizePlainText } from '../../lib/core/textNormalize';
-import { POST_TYPOGRAPHY } from '../../lib/core/typography';
+import { sanitizeDisplayName, sanitizePlainText } from '../../lib/core/textNormalize';
 import { supabase } from '../../lib/core/supabase';
 import {
   BlockedRelationState,
@@ -102,21 +101,6 @@ const formatJoinedDate = (dateStr?: string) => {
   }
 };
 
-const formatTimeAgo = (dateStr?: string) => {
-  if (!dateStr) return 'Recently';
-  try {
-    const diffMs = Date.now() - new Date(dateStr).getTime();
-    const mins = Math.floor(diffMs / 60000);
-    if (mins < 60) return `${Math.max(1, mins)}m ago`;
-    const hours = Math.floor(mins / 60);
-    if (hours < 24) return `${hours}h ago`;
-    const days = Math.floor(hours / 24);
-    return `${days}d ago`;
-  } catch {
-    return 'Recently';
-  }
-};
-
 export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
   visible,
   onClose,
@@ -138,9 +122,11 @@ export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
   const insets = useSafeAreaInsets();
   const { colors } = useTheme();
   const styles = useMemo(() => createStyles(colors), [colors]);
-  const cardWidth = (SCREEN_WIDTH - 28 - 10) / 2;
+  const GRID_GAP = 1.5;
+  const tileWidth = (SCREEN_WIDTH - GRID_GAP * 2) / 3;
   const scrollViewRef = useRef<any>(null);
-  const [gridY, setGridY] = useState(380);
+  const [gridY, setGridY] = useState(340);
+  const [activeContentTab, setActiveContentTab] = useState<'all' | 'videos' | 'sold'>('all');
   const [connectionsModalVisible, setConnectionsModalVisible] = useState(false);
   const [inlineListing, setInlineListing] = useState<any | null>(null);
   const [showSuggestedTray, setShowSuggestedTray] = useState(false);
@@ -153,8 +139,10 @@ export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
       setShowSuggestedTray(false);
       setDismissedSuggestedIds([]);
       setSessionFollowedIds([]);
+      setActiveContentTab('all');
     } else {
       setSessionFollowedIds([]);
+      setActiveContentTab('all');
     }
   }, [visible, seller?.id]);
 
@@ -824,7 +812,7 @@ export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
                 {seller.avatar_url ? (
                   <Image source={{ uri: seller.avatar_url }} style={styles.profileAvatarImg} />
                 ) : (
-                  <DefaultUserAvatar size={90} />
+                  <DefaultUserAvatar size={78} />
                 )}
               </View>
               {!isMyOwnProfile && sellerPresence.isOnline && (
@@ -1070,119 +1058,163 @@ export const PublicProfileModal: React.FC<PublicProfileModalProps> = ({
             </>
           )}
 
-          {/* 6. SELLER'S LISTINGS GRID */}
-          {displayListings.length === 0 ? (
-            <View style={styles.emptyGrid}>
-              <View style={styles.emptyGridIconCircle}>
-                <Ionicons name="camera-outline" size={30} color={colors.textMuted} />
-              </View>
-              <Text style={styles.emptyGridTitle}>No posts yet</Text>
-            </View>
-          ) : (
-            <View
-              style={styles.gridContainer}
-              onLayout={(e) => setGridY(e.nativeEvent.layout.y)}
-            >
-              {displayListings.map((item: any) => {
-                const isVideo = item.media_type === 'video' || Boolean(item.video_url);
-                const thumb =
-                  item.thumbnail_url ||
-                  (Array.isArray(item.images) && item.images[0]
-                    ? item.images[0]
-                    : item.image_url ||
-                      'https://eoifowuzoskxbsjejqek.supabase.co/storage/v1/object/public/NIA-ASSETS/listing_images/listing-photos/1794419974080-55gg3.webp');
+          {/* 6. SLIM CONTENT TAB BAR (All Posts | Videos | Sold) */}
+          <View
+            style={styles.contentTabsRow}
+            onLayout={(e) => setGridY(e.nativeEvent.layout.y)}
+          >
+            {(
+              [
+                {
+                  key: 'all',
+                  activeIcon: 'grid',
+                  inactiveIcon: 'grid-outline',
+                  label: 'All posts',
+                },
+                {
+                  key: 'videos',
+                  activeIcon: 'play-circle',
+                  inactiveIcon: 'play-circle-outline',
+                  label: 'Videos',
+                },
+                {
+                  key: 'sold',
+                  activeIcon: 'checkmark-done',
+                  inactiveIcon: 'checkmark-done-outline',
+                  label: 'Sold items',
+                },
+              ] as const
+            ).map((tab) => {
+              const isActive = activeContentTab === tab.key;
+              return (
+                <TouchableOpacity
+                  key={tab.key}
+                  style={[styles.contentTabBtn, isActive && styles.contentTabBtnActive]}
+                  onPress={() => {
+                    triggerHaptic();
+                    setActiveContentTab(tab.key);
+                  }}
+                  activeOpacity={0.75}
+                  accessibilityLabel={tab.label}
+                >
+                  <Ionicons
+                    name={isActive ? tab.activeIcon : tab.inactiveIcon}
+                    size={22}
+                    color={isActive ? colors.textPrimary : colors.textMuted}
+                  />
+                </TouchableOpacity>
+              );
+            })}
+          </View>
 
-                const rawPrice = item.price_tzs || item.price;
-                const numPrice =
-                  typeof rawPrice === 'string'
-                    ? parseFloat(rawPrice.replace(/[^0-9.]/g, ''))
-                    : rawPrice;
-                const formattedPriceNum =
-                  !isNaN(numPrice) && numPrice !== undefined && numPrice !== null
-                    ? numPrice.toLocaleString('en-US')
-                    : '0';
+          {/* 7. EDGE-TO-EDGE 3-COLUMN VISUAL GRID */}
+          {(() => {
+            const filteredDisplayListings =
+              activeContentTab === 'videos'
+                ? displayListings.filter(
+                    (item: any) => item.media_type === 'video' || Boolean(item.video_url)
+                  )
+                : activeContentTab === 'sold'
+                ? displayListings.filter((item: any) => item.status === 'sold')
+                : displayListings;
 
-                return (
-                  <TouchableOpacity
-                    key={item.id}
-                    style={[styles.listingCard, { width: cardWidth }]}
-                    onPress={() => {
-                      triggerHaptic();
-                      if (renderInlineListingDetail) {
-                        setInlineListing(item);
-                      } else {
-                        onOpenListingDetail(item);
-                      }
-                    }}
-                    activeOpacity={0.92}
-                  >
-                    <View style={styles.listingImageWrap}>
+            if (filteredDisplayListings.length === 0) {
+              return (
+                <View style={styles.emptyGrid}>
+                  <Ionicons
+                    name={
+                      activeContentTab === 'videos'
+                        ? 'videocam-outline'
+                        : activeContentTab === 'sold'
+                        ? 'checkmark-done-outline'
+                        : 'camera-outline'
+                    }
+                    size={38}
+                    color={colors.textMuted}
+                    style={{ marginBottom: 12 }}
+                  />
+                  <Text style={styles.emptyGridTitle}>
+                    {activeContentTab === 'videos'
+                      ? 'No videos yet'
+                      : activeContentTab === 'sold'
+                      ? 'No sold items yet'
+                      : 'No posts yet'}
+                  </Text>
+                </View>
+              );
+            }
+
+            return (
+              <View style={styles.gridContainer}>
+                {filteredDisplayListings.map((item: any) => {
+                  const isSold = item.status === 'sold';
+                  const isVideo = item.media_type === 'video' || Boolean(item.video_url);
+                  const hasMultiple = Array.isArray(item.images) && item.images.length > 1;
+                  const thumb =
+                    item.thumbnail_url ||
+                    (Array.isArray(item.images) && item.images[0]
+                      ? item.images[0]
+                      : item.image_url ||
+                        'https://eoifowuzoskxbsjejqek.supabase.co/storage/v1/object/public/NIA-ASSETS/listing_images/listing-photos/1794419974080-55gg3.webp');
+
+                  const rawPrice = item.price_tzs || item.price;
+                  const numPrice =
+                    typeof rawPrice === 'string'
+                      ? parseFloat(rawPrice.replace(/[^0-9.]/g, ''))
+                      : rawPrice;
+                  const formattedPriceNum =
+                    !isNaN(numPrice) && numPrice !== undefined && numPrice !== null
+                      ? numPrice.toLocaleString('en-US')
+                      : '0';
+
+                  return (
+                    <TouchableOpacity
+                      key={item.id}
+                      style={[styles.gridTile, { width: tileWidth }]}
+                      onPress={() => {
+                        triggerHaptic();
+                        if (renderInlineListingDetail) {
+                          setInlineListing(item);
+                        } else {
+                          onOpenListingDetail(item);
+                        }
+                      }}
+                      activeOpacity={0.88}
+                    >
                       <SkeletonImage
                         source={{ uri: thumb }}
                         style={styles.listingCardImage}
                         contentFit="cover"
                       />
-                      {isVideo && (
+                      {isVideo ? (
                         <View style={styles.listingVideoBadge}>
                           <Ionicons name="play" size={12} color="#FFFFFF" style={{ marginLeft: 1 }} />
                         </View>
-                      )}
-                    </View>
-
-                    <View style={styles.listingBody}>
-                      <Text style={styles.listingTitle} numberOfLines={1}>
-                        {sanitizeListingTitle(item.title, 'Product Item')}
-                      </Text>
-                      <Text style={styles.listingPrice}>
-                        {formattedPriceNum} <Text style={styles.currencyText}>TZS</Text>
-                      </Text>
-
-                      {/* Stats on Bottom Left | Duration on Bottom Right */}
-                      <View style={styles.listingStatsRow}>
-                        <View style={styles.listingStatsLeft}>
-                          <View style={styles.listingStatItem}>
-                            <Ionicons
-                              name="eye-outline"
-                              size={12}
-                              color={colors.textPrimary}
-                              style={{ marginRight: 3 }}
-                            />
-                            <Text style={styles.listingStatText}>{item.views_count || 0}</Text>
-                          </View>
-
-                          <View style={styles.listingStatItem}>
-                            <Ionicons
-                              name="call-outline"
-                              size={11}
-                              color={colors.textPrimary}
-                              style={{ marginRight: 3 }}
-                            />
-                            <Text style={styles.listingStatText}>{item.calls_count || 0}</Text>
-                          </View>
-
-                          <View style={styles.listingStatItem}>
-                            <Ionicons
-                              name="bag-handle-outline"
-                              size={11}
-                              color={colors.textPrimary}
-                              style={{ marginRight: 3 }}
-                            />
-                            <Text style={styles.listingStatText}>
-                              {item.orders_count || item.texts_count || 0}
-                            </Text>
-                          </View>
+                      ) : hasMultiple ? (
+                        <View style={styles.listingMultiBadge}>
+                          <Ionicons name="copy-outline" size={12} color="#FFFFFF" />
                         </View>
+                      ) : null}
 
-                        <Text style={styles.listingDurationText}>
-                          {formatTimeAgo(item.created_at)}
+                      <View style={styles.gridPricePill}>
+                        <Text style={styles.gridPriceText} numberOfLines={1}>
+                          TZS {formattedPriceNum}
                         </Text>
                       </View>
-                    </View>
-                  </TouchableOpacity>
-                );
-              })}
-            </View>
-          )}
+
+                      {isSold && (
+                        <View style={styles.gridSoldOverlay}>
+                          <View style={styles.gridSoldPill}>
+                            <Text style={styles.gridSoldText}>SOLD</Text>
+                          </View>
+                        </View>
+                      )}
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+            );
+          })()}
             </>
           )}
         </ScrollView>
@@ -1392,25 +1424,25 @@ const createStyles = (colors: ThemeColors) =>
     maxWidth: SCREEN_WIDTH - 110,
   },
   scrollContent: {
-    paddingTop: 16,
+    paddingTop: 10,
   },
 
   /* Center Profile Section */
   profileCenterSection: {
     alignItems: 'center',
     paddingHorizontal: 16,
-    marginBottom: 16,
+    marginBottom: 10,
   },
   profileAvatarOuter: {
     position: 'relative',
-    width: 90,
-    height: 90,
-    marginBottom: 12,
+    width: 86,
+    height: 86,
+    marginBottom: 8,
   },
   profileAvatarWrap: {
-    width: 90,
-    height: 90,
-    borderRadius: 45,
+    width: 86,
+    height: 86,
+    borderRadius: 43,
     backgroundColor: colors.iconBg,
     borderWidth: 2,
     borderColor: colors.border,
@@ -1456,7 +1488,7 @@ const createStyles = (colors: ThemeColors) =>
     flexDirection: 'row',
     alignItems: 'center',
     justifyContent: 'center',
-    marginBottom: 6,
+    marginBottom: 4,
   },
   profileName: {
     fontSize: 19,
@@ -1471,24 +1503,24 @@ const createStyles = (colors: ThemeColors) =>
   },
   profileMetaContainer: {
     alignItems: 'center',
-    gap: 4,
-    marginBottom: 16,
+    gap: 3,
+    marginBottom: 10,
   },
   profileCategoryTag: {
     fontSize: 12,
     fontWeight: '700',
     color: colors.textMuted,
     letterSpacing: 0.4,
-    marginBottom: 2,
+    marginBottom: 1,
   },
   profileBioText: {
     fontSize: 13.5,
-    fontWeight: '500',
-    color: colors.textPrimary,
+    fontWeight: '400',
+    color: colors.textSecondary,
     textAlign: 'center',
     lineHeight: 19,
-    paddingHorizontal: 14,
-    marginBottom: 4,
+    paddingHorizontal: 18,
+    marginBottom: 2,
   },
   profileCompactMetaRow: {
     flexDirection: 'row',
@@ -1520,22 +1552,22 @@ const createStyles = (colors: ThemeColors) =>
     alignItems: 'center',
     justifyContent: 'space-around',
     width: '100%',
-    paddingVertical: 10,
-    marginTop: 4,
+    paddingVertical: 8,
+    marginTop: 2,
   },
   profileStatItem: {
     alignItems: 'center',
     flex: 1,
   },
   profileStatNum: {
-    fontSize: 22,
+    fontSize: 20,
     fontWeight: '800',
     color: colors.textPrimary,
     letterSpacing: -0.5,
   },
   profileStatLabel: {
-    fontSize: 13,
-    fontWeight: '600',
+    fontSize: 12.5,
+    fontWeight: '500',
     color: colors.textSecondary,
     marginTop: 2,
   },
@@ -1589,7 +1621,7 @@ const createStyles = (colors: ThemeColors) =>
     alignItems: 'center',
     paddingHorizontal: 16,
     gap: 10,
-    marginBottom: 26,
+    marginBottom: 14,
   },
   followBtn: {
     flex: 1,
@@ -1646,7 +1678,25 @@ const createStyles = (colors: ThemeColors) =>
     marginBottom: 16,
   },
 
-  /* Grid Heading */
+  /* Content Tab Bar (All | Videos | Sold) */
+  contentTabsRow: {
+    flexDirection: 'row',
+    alignItems: 'center',
+    backgroundColor: colors.bg,
+  },
+  contentTabBtn: {
+    flex: 1,
+    height: 44,
+    alignItems: 'center',
+    justifyContent: 'center',
+    borderBottomWidth: 2,
+    borderBottomColor: 'transparent',
+  },
+  contentTabBtnActive: {
+    borderBottomColor: colors.textPrimary,
+  },
+
+  /* Edge-to-Edge 3-Column Visual Grid */
   gridSectionHeading: {
     fontSize: 15,
     fontWeight: '800',
@@ -1655,102 +1705,85 @@ const createStyles = (colors: ThemeColors) =>
     marginBottom: 12,
   },
   gridContainer: {
-    paddingHorizontal: 14,
+    paddingHorizontal: 0,
     flexDirection: 'row',
     flexWrap: 'wrap',
-    gap: 10,
+    columnGap: 1.5,
+    rowGap: 1.5,
   },
-  listingCard: {
-    backgroundColor: colors.cardBg,
-    borderRadius: 14,
-    borderWidth: 1,
-    borderColor: colors.border,
-    overflow: 'hidden',
-    marginBottom: 10,
-  },
-  listingImageWrap: {
-    width: '100%',
-    aspectRatio: 1.05,
-    backgroundColor: colors.iconBg,
+  gridTile: {
+    aspectRatio: 0.8,
+    backgroundColor: colors.surface,
     position: 'relative',
+    overflow: 'hidden',
+    borderRadius: 0,
+  },
+  listingMultiBadge: {
+    position: 'absolute',
+    top: 6,
+    right: 6,
+    backgroundColor: 'rgba(0, 0, 0, 0.5)',
+    borderRadius: 4,
+    padding: 3,
   },
   listingVideoBadge: {
     position: 'absolute',
-    top: 8,
-    right: 8,
-    width: 24,
-    height: 24,
-    borderRadius: 12,
+    top: 6,
+    right: 6,
+    width: 22,
+    height: 22,
+    borderRadius: 11,
     backgroundColor: 'rgba(0, 0, 0, 0.62)',
     alignItems: 'center',
     justifyContent: 'center',
   },
+  gridPricePill: {
+    position: 'absolute',
+    bottom: 6,
+    left: 6,
+    maxWidth: '90%',
+    backgroundColor: 'rgba(0, 0, 0, 0.58)',
+    paddingHorizontal: 6,
+    paddingVertical: 2.5,
+    borderRadius: 5,
+  },
+  gridPriceText: {
+    color: '#FFFFFF',
+    fontSize: 10.5,
+    fontWeight: '700',
+    letterSpacing: -0.1,
+  },
+  gridSoldOverlay: {
+    position: 'absolute',
+    top: 0,
+    right: 0,
+    bottom: 0,
+    left: 0,
+    backgroundColor: 'rgba(0, 0, 0, 0.36)',
+    alignItems: 'center',
+    justifyContent: 'center',
+  },
+  gridSoldPill: {
+    backgroundColor: 'rgba(15, 23, 42, 0.9)',
+    paddingHorizontal: 8,
+    paddingVertical: 3,
+    borderRadius: 5,
+  },
+  gridSoldText: {
+    color: '#FFFFFF',
+    fontSize: 10,
+    fontWeight: '800',
+    letterSpacing: 0.8,
+  },
   listingCardImage: {
     width: '100%',
     height: '100%',
-  },
-  listingBody: {
-    padding: 10,
-  },
-  listingTitle: {
-    ...POST_TYPOGRAPHY.gridTitle,
-    color: colors.textPrimary,
-    marginBottom: 4,
-  },
-  listingPrice: {
-    fontSize: 14,
-    fontWeight: '800',
-    color: colors.textPrimary,
-  },
-  currencyText: {
-    fontSize: 10,
-    fontWeight: '700',
-    color: colors.textSecondary,
-  },
-  listingStatsRow: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    justifyContent: 'space-between',
-    paddingTop: 8,
-    marginTop: 4,
-    borderTopWidth: StyleSheet.hairlineWidth,
-    borderTopColor: colors.borderSubtle,
-  },
-  listingStatsLeft: {
-    flexDirection: 'row',
-    alignItems: 'center',
-    gap: 7,
-  },
-  listingStatItem: {
-    flexDirection: 'row',
-    alignItems: 'center',
-  },
-  listingStatText: {
-    fontSize: 11,
-    fontWeight: '600',
-    color: colors.textSecondary,
-  },
-  listingDurationText: {
-    fontSize: 10.5,
-    fontWeight: '500',
-    color: colors.textMuted,
   },
   emptyGrid: {
     alignItems: 'center',
     justifyContent: 'center',
     paddingVertical: 44,
     paddingHorizontal: 20,
-  },
-  emptyGridIconCircle: {
-    width: 64,
-    height: 64,
-    borderRadius: 32,
-    borderWidth: 1.5,
-    borderColor: colors.border,
-    backgroundColor: colors.surface,
-    alignItems: 'center',
-    justifyContent: 'center',
-    marginBottom: 14,
   },
   emptyGridTitle: {
     fontSize: 16,
